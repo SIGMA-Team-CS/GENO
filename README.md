@@ -2,9 +2,9 @@
 Ai Asstistant for linux
 
 # To Start Execute These Commands in Your Project Terminal
-chmod 733 setup.sh
-chmod 733 update.sh
-sudo ./setup.sh
+- chmod 733 setup.sh
+- chmod 733 update.sh
+- sudo ./setup.sh
 
 # Then Follow this:
 - Press "ctrl + p" 
