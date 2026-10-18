@@ -1,0 +1,6 @@
+sounddevice
+numpy
+noisereduce
+vosk
+scipy
+requests
