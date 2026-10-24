@@ -1,0 +1,196 @@
+"""GenoController: transcript-driven state machine for the voice agent."""
+
+from __future__ import annotations
+
+import logging
+import time
+from enum import Enum
+from typing import Callable, Optional
+
+from geno.audio.transcriber import VoskTranscriber
+from geno.config import AgentConfig, Config
+from geno.nlu.intent import Intent
+from geno.nlu.parser import LLMIntentParser
+
+log = logging.getLogger(__name__)
+
+
+class State(str, Enum):
+    IDLE = "idle"
+    LISTENING = "listening"
+    CONFIRMING = "confirming"
+
+
+class GenoController:
+    def __init__(
+        self,
+        config: Config,
+        *,
+        transcriber: VoskTranscriber,
+        parser: LLMIntentParser,
+        speaker,
+        confirm,
+        registry,
+        audio_capture,
+        get_transcript: Callable[[], Optional[str]],
+        on_result: Callable[..., None],
+        clock=time.monotonic,
+    ):
+        self.config = config
+        self.transcriber = transcriber
+        self.parser = parser
+        self.speaker = speaker
+        self.confirm = confirm
+        self.registry = registry
+        self.audio = audio_capture
+        self.get_transcript = get_transcript
+        self.on_result = on_result
+        self._clock = clock
+
+        self.state = State.IDLE
+        self.command_text = ""
+        self.listening_since: Optional[float] = None
+        self.current_intent: Optional[Intent] = None
+
+    def _is_wake_word(self, text: str) -> bool:
+        lowered = text.strip().lower()
+        return any(wake in lowered for wake in self.config.agent.wake_words)
+
+    def _strip_wake_word(self, text: str) -> str:
+        lowered = text.strip().lower()
+        for wake in self.config.agent.wake_words:
+            lowered = lowered.replace(wake, " ").strip()
+        return lowered
+
+    def handle_transcript(self, text: str) -> None:
+        if not text:
+            return
+        log.info("transcript: %s", text)
+
+        if self.state == State.CONFIRMING:
+            self._handle_confirm(text)
+            return
+
+        if self.state == State.IDLE:
+            if self._is_wake_word(text):
+                self.state = State.LISTENING
+                self.listening_since = self._clock()
+                self.command_text = ""
+                command = self._strip_wake_word(text)
+                if command:
+                    self.command_text = command
+                    self._execute_command()
+                self.speaker.say("Yes?")
+            return
+
+        command = self._strip_wake_word(text) if self._is_wake_word(text) else text
+        self.command_text = (self.command_text + " " + command).strip()
+        self.listening_since = self._clock()
+        self._execute_command()
+
+    def handle_text(self, text: str) -> None:
+        self.handle_transcript(text)
+
+    def tick(self) -> None:
+        if self.state == State.LISTENING and self.listening_since is not None:
+            if self._clock() - self.listening_since > self.config.agent.command_timeout:
+                log.info("command timeout; returning to idle")
+                self.state = State.IDLE
+                self.listening_since = None
+                self.command_text = ""
+                self.speaker.say("I didn't hear a command.")
+        elif self.state == State.CONFIRMING and self.listening_since is not None:
+            if self._clock() - self.listening_since > self.config.agent.confirm_timeout:
+                log.info("confirmation timeout; cancelling")
+                self.state = State.IDLE
+                self.listening_since = None
+                self.command_text = ""
+                self.current_intent = None
+                self.speaker.say("Cancelled.")
+
+    def _execute_command(self) -> None:
+        if not self.command_text:
+            return
+        if self.config.agent.tts:
+            self.speaker.say("Hold on.")
+        intent = self.parser.parse(self.command_text)
+        self.current_intent = intent
+        log.info("intent: %s (%.2f) %s", intent.name, intent.confidence, intent.entities)
+
+        if intent.name == "unknown":
+            self.on_result(intent)
+            self.state = State.IDLE
+            self.listening_since = None
+            self.command_text = ""
+            self.current_intent = None
+            return
+
+        if self.config.agent.confirm_destructive and intent.requires_confirmation:
+            self.state = State.CONFIRMING
+            self.listening_since = self._clock()
+            question = f"Are you sure you want to {intent.name.replace('_', ' ')}?"
+            self.speaker.say(question)
+            self.on_result(intent, awaiting_confirmation=True)
+            return
+
+        self._run_action(intent)
+
+    def _handle_confirm(self, text: str) -> None:
+        intent = self.current_intent
+        if intent is None:
+            self.state = State.IDLE
+            self.listening_since = None
+            self.command_text = ""
+            return
+        if self.confirm.interpret(text):
+            self._run_action(intent)
+        else:
+            self.on_result(intent, cancelled=True)
+            log.info("user cancelled %s", intent.name)
+        self.state = State.IDLE
+        self.listening_since = None
+        self.command_text = ""
+        self.current_intent = None
+
+    def _run_action(self, intent: Intent) -> None:
+        handler = self.registry.get(intent.name)
+        if handler is None:
+            self.on_result(intent, result="no handler")
+            self.state = State.IDLE
+            self.listening_since = None
+            self.command_text = ""
+            self.current_intent = None
+            return
+        try:
+            result = handler(**intent.entities)
+        except TypeError as exc:
+            log.warning("bad entities for %s: %s", intent.name, exc)
+            self.on_result(intent, result="invalid parameters")
+            self.state = State.IDLE
+            self.listening_since = None
+            self.command_text = ""
+            self.current_intent = None
+            return
+        self.on_result(intent, result=result)
+        self.state = State.IDLE
+        self.listening_since = None
+        self.command_text = ""
+        self.current_intent = None
+
+    def run(self) -> None:
+        self.transcriber.reset()
+        try:
+            with self.audio:
+                while True:
+                    block = self.audio.read_clean_block()
+                    if block is None:
+                        self.tick()
+                        continue
+                    from geno.audio.capture import float_to_int16_bytes
+
+                    final, partial = self.transcriber.process(float_to_int16_bytes(block))
+                    if final:
+                        self.handle_transcript(final)
+                    self.tick()
+        except KeyboardInterrupt:
+            log.info("shutting down")
