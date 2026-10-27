@@ -116,9 +116,20 @@ def run_text_mode(config, no_tts: bool) -> int:
         if not line:
             continue
         controller.handle_text(line)
+        # Pump the state machine until it returns to IDLE (handles confirmations).
+        # In text mode each input line is a complete transcript, so no tick-based
+        # timeout is needed — just process confirmations immediately.
         while controller.state != State.IDLE:
-            controller.tick()
-            time.sleep(0.1)
+            # Re-read the next line as the confirmation response.
+            try:
+                confirm_line = input("> ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            confirm_line = confirm_line.strip()
+            if not confirm_line:
+                continue
+            controller.handle_transcript(confirm_line, require_wake_word=False)
     return 0
 
 

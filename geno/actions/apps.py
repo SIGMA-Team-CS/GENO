@@ -46,8 +46,8 @@ def _normalise(name: str) -> str:
     return ALIASES.get(cleaned, cleaned)
 
 
-def open_app(name: str) -> ActionResult:
-    query = _normalise(name)
+def open_app(app_name: str) -> ActionResult:
+    query = _normalise(app_name)
     if not query or not _SAFE_NAME.match(query):
         return fail("I didn't catch a valid application name.")
 
@@ -61,8 +61,8 @@ def open_app(name: str) -> ActionResult:
     return fail(f"I couldn't find an application called {query}.")
 
 
-def close_app(name: str) -> ActionResult:
-    query = _normalise(name)
+def close_app(app_name: str) -> ActionResult:
+    query = _normalise(app_name)
     if not query or not _SAFE_NAME.match(query):
         return fail("I didn't catch a valid application name.")
 

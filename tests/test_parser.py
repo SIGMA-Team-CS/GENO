@@ -55,8 +55,15 @@ class TestLLMIntentParser(unittest.TestCase):
 
     def test_no_api_key_returns_unknown(self):
         parser = LLMIntentParser(LLMConfig(api_key=""))
-        intent = parser.parse("open firefox")
+        # Gibberish that matches no fallback pattern -> unknown
+        intent = parser.parse("xqzzt plover fnord")
         self.assertEqual(intent.name, "unknown")
+
+    def test_no_api_key_uses_fallback(self):
+        parser = LLMIntentParser(LLMConfig(api_key=""))
+        intent = parser.parse("open firefox")
+        self.assertEqual(intent.name, "app.open")
+        self.assertEqual(intent.entities, {"app_name": "firefox"})
 
     def test_volume_set_entities(self):
         parser, _ = self._parser(['{"name": "volume.set", "entities": {"level": 50}, "confidence": 0.95}'])

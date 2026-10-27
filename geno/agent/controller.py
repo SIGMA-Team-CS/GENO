@@ -62,7 +62,7 @@ class GenoController:
             lowered = lowered.replace(wake, " ").strip()
         return lowered
 
-    def handle_transcript(self, text: str) -> None:
+    def handle_transcript(self, text: str, require_wake_word: bool = True) -> None:
         if not text:
             return
         log.info("transcript: %s", text)
@@ -72,7 +72,7 @@ class GenoController:
             return
 
         if self.state == State.IDLE:
-            if self._is_wake_word(text):
+            if self._is_wake_word(text) or not require_wake_word:
                 self.state = State.LISTENING
                 self.listening_since = self._clock()
                 self.command_text = ""
@@ -89,7 +89,7 @@ class GenoController:
         self._execute_command()
 
     def handle_text(self, text: str) -> None:
-        self.handle_transcript(text)
+        self.handle_transcript(text, require_wake_word=False)
 
     def tick(self) -> None:
         if self.state == State.LISTENING and self.listening_since is not None:
