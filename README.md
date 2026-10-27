@@ -43,3 +43,4 @@ Python packages: `sounddevice numpy noisereduce vosk scipy requests langchain la
 System packages installed by `setup.sh`: `portaudio19-dev python3-venv playerctl
 brightnessctl gnome-screenshot wl-clipboard speech-dispatcher libnotify-bin
 libglib2.0-bin procps`.
+
