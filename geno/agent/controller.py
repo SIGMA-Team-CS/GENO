@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from enum import Enum
 from typing import Callable, Optional
@@ -54,13 +55,18 @@ class GenoController:
 
     def _is_wake_word(self, text: str) -> bool:
         lowered = text.strip().lower()
-        return any(wake in lowered for wake in self.config.agent.wake_words)
+        return any(
+            re.search(rf"\b{re.escape(wake)}\b", lowered)
+            for wake in self.config.agent.wake_words
+        )
 
     def _strip_wake_word(self, text: str) -> str:
         lowered = text.strip().lower()
-        for wake in self.config.agent.wake_words:
-            lowered = lowered.replace(wake, " ").strip()
-        return lowered
+        for wake in sorted(self.config.agent.wake_words, key=len, reverse=True):
+            lowered, count = re.subn(rf"\b{re.escape(wake)}\b", " ", lowered, count=1)
+            if count:
+                break
+        return " ".join(lowered.split())
 
     def handle_transcript(self, text: str, require_wake_word: bool = True) -> None:
         if not text:
@@ -72,18 +78,20 @@ class GenoController:
             return
 
         if self.state == State.IDLE:
-            if self._is_wake_word(text) or not require_wake_word:
+            has_wake = self._is_wake_word(text)
+            if has_wake or not require_wake_word:
                 self.state = State.LISTENING
                 self.listening_since = self._clock()
                 self.command_text = ""
-                command = self._strip_wake_word(text)
+                command = self._strip_wake_word(text) if has_wake else text.strip()
                 if command:
                     self.command_text = command
                     self._execute_command()
-                self.speaker.say("Yes?")
+                else:
+                    self.speaker.say("Yes?")
             return
 
-        command = self._strip_wake_word(text) if self._is_wake_word(text) else text
+        command = self._strip_wake_word(text) if self._is_wake_word(text) else text.strip()
         self.command_text = (self.command_text + " " + command).strip()
         self.listening_since = self._clock()
         self._execute_command()
@@ -171,6 +179,10 @@ class GenoController:
             self.command_text = ""
             self.current_intent = None
             return
+        if self.config.agent.tts and getattr(result, "message", None):
+            self.speaker.say(result.message)
+        if self.audio is not None and hasattr(self.audio, "flush"):
+            self.audio.flush()
         self.on_result(intent, result=result)
         self.state = State.IDLE
         self.listening_since = None
@@ -190,7 +202,10 @@ class GenoController:
 
                     final, partial = self.transcriber.process(float_to_int16_bytes(block))
                     if final:
+                        print(f"\n[Heard]: {final}" + " " * 20, flush=True)
                         self.handle_transcript(final)
+                    elif partial:
+                        print(f"🎤 Listening: {partial}" + " " * 20, end="\r", flush=True)
                     self.tick()
         except KeyboardInterrupt:
             log.info("shutting down")

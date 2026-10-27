@@ -5,7 +5,7 @@ AI Assistant for Linux — control your desktop with your voice.
 ## Features
 - Wake-word listening ("Hey Geno") with continuous speech recognition (Vosk, offline).
 - Noise reduction from a short room-noise sample.
-- Intent parsing via an OpenAI-compatible LLM API.
+- Agent & intent parsing built on **LangChain** (`ChatOpenAI` + `@tool` desktop tools) over any OpenAI or OpenRouter-compatible LLM API, with offline keyword fallback.
 - Confirmation before destructive actions (close app, volume, brightness, lock, suspend, …).
 - Speech feedback via `spd-say` and desktop notifications.
 - Keyboard mode (`--text`) for testing without a microphone.
@@ -39,7 +39,7 @@ python -m unittest discover -s tests -t .
 ```
 
 ## Requirements
-Python packages: `sounddevice numpy noisereduce vosk scipy requests` (in `requirements.txt`).
+Python packages: `sounddevice numpy noisereduce vosk scipy requests langchain langchain-core langchain-openai pydantic` (in `requirements.txt`).
 System packages installed by `setup.sh`: `portaudio19-dev python3-venv playerctl
 brightnessctl gnome-screenshot wl-clipboard speech-dispatcher libnotify-bin
 libglib2.0-bin procps`.

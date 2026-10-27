@@ -32,7 +32,7 @@ def build_default_registry() -> "ActionRegistry":
     from geno.actions.audio import adjust_volume, get_volume, set_mute, set_volume
     from geno.actions.display import adjust_brightness, get_brightness, set_brightness, take_screenshot
     from geno.actions.media import media_command
-    from geno.actions.system import clipboard_read, clipboard_write, lock_screen, notify, suspend
+    from geno.actions.system import clipboard_read, clipboard_write, get_time, lock_screen, notify, suspend
 
     registry.register("app.open", open_app)
     registry.register("app.close", close_app)
@@ -60,6 +60,7 @@ def build_default_registry() -> "ActionRegistry":
     registry.register("system.suspend", suspend)
     registry.register("system.shutdown", lambda **kw: _shutdown_action())
     registry.register("system.reboot", lambda **kw: _reboot_action())
+    registry.register("system.time", lambda **kw: get_time())
     return registry
 
 

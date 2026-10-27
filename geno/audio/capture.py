@@ -5,11 +5,15 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 import noisereduce as nr
-import sounddevice as sd
+
+try:
+    import sounddevice as sd
+except Exception:  # pragma: no cover - headless / no-audio environments
+    sd = None  # type: ignore[assignment]
 
 from geno.config import AudioConfig
 
@@ -26,24 +30,34 @@ def float_to_int16_bytes(audio_float: np.ndarray) -> bytes:
 class AudioCapture:
     def __init__(self, config: AudioConfig):
         self.config = config
-        self._stream: Optional[sd.InputStream] = None
+        self._stream: Optional[Any] = None
         self._q: queue.Queue[np.ndarray] = queue.Queue()
         self._lock = threading.Lock()
         self._noise_profile: Optional[np.ndarray] = None
+
+    @staticmethod
+    def _require_sd() -> Any:
+        global sd
+        if sd is None:
+            import sounddevice as _sd
+
+            sd = _sd
+        return sd
 
     # ------------------------------------------------------------- noise profile
 
     def capture_noise_profile(self) -> np.ndarray:
         """Record a short sample of room noise for noisereduce."""
+        backend = self._require_sd()
         log.info("capturing noise profile (%ss)", self.config.noise_profile_seconds)
         frames = int(self.config.rate * self.config.noise_profile_seconds)
-        profile = sd.rec(
+        profile = backend.rec(
             frames,
             samplerate=self.config.rate,
             channels=1,
             dtype="float32",
         )
-        sd.wait()
+        backend.wait()
         self._noise_profile = profile.flatten()
         return self._noise_profile
 
@@ -55,7 +69,8 @@ class AudioCapture:
         self._q.put(indata.copy())
 
     def start_stream(self) -> None:
-        self._stream = sd.InputStream(
+        backend = self._require_sd()
+        self._stream = backend.InputStream(
             samplerate=self.config.rate,
             channels=1,
             dtype="float32",

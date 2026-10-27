@@ -1,6 +1,9 @@
-"""Notifications, clipboard, lock screen and suspend."""
+"""Notifications, clipboard, lock screen, time and suspend."""
 
 from __future__ import annotations
+
+from datetime import datetime
+from typing import Optional
 
 from geno.actions.base import ActionResult, fail, ok
 from geno.desktop import shell
@@ -8,10 +11,13 @@ from geno.desktop import shell
 MAX_CLIPBOARD_CHARS = 2000
 
 
-def notify(message: str, title: str = "Geno") -> ActionResult:
+def notify(message: str = "", title: str = "Geno", body: Optional[str] = None) -> ActionResult:
+    text = (message or body or "").strip()
+    if not text:
+        return fail("There is no notification message to send.")
     if not shell.tool_exists("notify-send"):
         return fail("notify-send is not installed.")
-    res = shell.run(["notify-send", "--app-name=Geno", "--", title or "Geno", message], timeout=5)
+    res = shell.run(["notify-send", "--app-name=Geno", "--", title or "Geno", text], timeout=5)
     if res.ok:
         return ok("Notification sent.")
     return fail("I couldn't send the notification.", error=res.stderr.strip())
@@ -72,3 +78,8 @@ def suspend() -> ActionResult:
     if shell.tool_exists("systemctl") and shell.run(["systemctl", "suspend"], timeout=10).ok:
         return ok("Suspending.")
     return fail("I couldn't suspend the system.")
+
+
+def get_time() -> ActionResult:
+    now = datetime.now().strftime("%I:%M %p").lstrip("0")
+    return ok(f"The time is {now}.", time=now)

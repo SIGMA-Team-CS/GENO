@@ -6,7 +6,11 @@ import json
 import unittest
 from unittest.mock import MagicMock
 
-from geno.config import LLMConfig
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
+
+from geno.agent.langchain_agent import GenoLangChainAgent
+from geno.config import LLMConfig, OPENROUTER_BASE_URL, load_config
 from geno.nlu.intent import Intent
 from geno.nlu.parser import LLMIntentParser
 
@@ -76,6 +80,40 @@ class TestLLMIntentParser(unittest.TestCase):
         parser, _ = self._parser(['```json\n{"name": "media.play", "entities": {}, "confidence": 0.9}\n```'])
         intent = parser.parse("play music")
         self.assertEqual(intent.name, "media.play")
+
+    def test_langchain_runnable_json_output(self):
+        fake_llm = RunnableLambda(
+            lambda _prompt: AIMessage(content='{"name": "app.open", "entities": {"app_name": "terminal"}, "confidence": 0.92}')
+        )
+        parser = LLMIntentParser(LLMConfig(api_key="test-key"), llm=fake_llm, bind_tools=False)
+        intent = parser.parse("open terminal")
+        self.assertEqual(intent.name, "app.open")
+        self.assertEqual(intent.entities, {"app_name": "terminal"})
+
+    def test_langchain_tool_call_output(self):
+        fake_llm = RunnableLambda(
+            lambda _prompt: AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "set_volume",
+                        "args": {"level": 65},
+                        "id": "call_1",
+                        "type": "tool_call",
+                    }
+                ],
+            )
+        )
+        agent = GenoLangChainAgent(LLMConfig(api_key="test-key"), llm=fake_llm)
+        parser = LLMIntentParser(LLMConfig(api_key="test-key"), agent=agent)
+        intent = parser.parse("set volume to 65")
+        self.assertEqual(intent.name, "volume.set")
+        self.assertEqual(intent.entities, {"level": 65})
+        self.assertTrue(intent.requires_confirmation)
+
+    def test_openrouter_key_auto_detects_base_url(self):
+        cfg = load_config({"GENO_LLM_API_KEY": "sk-or-v1-test123"})
+        self.assertEqual(cfg.llm.base_url, OPENROUTER_BASE_URL)
 
 
 if __name__ == "__main__":

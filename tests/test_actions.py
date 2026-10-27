@@ -9,7 +9,7 @@ from geno.actions import apps, audio, media, system
 from geno.actions.apps import open_app, close_app
 from geno.actions.audio import set_volume, adjust_volume, set_mute, get_volume
 from geno.actions.media import media_command
-from geno.actions.system import notify, clipboard_write, clipboard_read, lock_screen
+from geno.actions.system import notify, clipboard_write, clipboard_read, lock_screen, get_time
 
 
 class _FakeModule:
@@ -140,6 +140,19 @@ class TestSystem(unittest.TestCase):
         shell_mock.tool_exists.return_value = False
         result = lock_screen()
         self.assertFalse(result.success)
+
+
+    @patch("geno.actions.system.shell")
+    def test_notify_with_body_kwarg(self, shell_mock):
+        shell_mock.tool_exists.return_value = True
+        shell_mock.run.return_value = type("R", (), {"ok": True, "stdout": "", "stderr": ""})()
+        result = notify(body="dinner is ready", title="Geno")
+        self.assertTrue(result.success)
+
+    def test_get_time(self):
+        result = get_time()
+        self.assertTrue(result.success)
+        self.assertIn("time", result.data)
 
 
 if __name__ == "__main__":

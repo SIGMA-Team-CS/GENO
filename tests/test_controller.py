@@ -99,6 +99,7 @@ class TestController(unittest.TestCase):
         c.handle_transcript("hey geno what is the volume")
         self.assertEqual(c.state, State.IDLE)
         self.assertEqual(p.calls[-1], "what is the volume")
+        self.assertNotIn("Yes?", s.spoken)
 
     def test_unknown_intent_returns_idle(self):
         c, p, s, conf, reg, res = _make_controller(intent=Intent.unknown("gibberish"))

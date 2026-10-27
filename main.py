@@ -14,6 +14,7 @@ import sys
 import time
 from typing import Optional
 
+from geno.agent.langchain_agent import GenoLangChainAgent
 from geno.agent.registry import build_default_registry
 from geno.audio.capture import AudioCapture
 from geno.audio.transcriber import VoskTranscriber
@@ -28,9 +29,8 @@ log = logging.getLogger("geno")
 
 
 def _make_parser(config) -> LLMIntentParser:
-    import requests
-
-    return LLMIntentParser(config.llm, session=requests.Session())
+    agent = GenoLangChainAgent(config.llm)
+    return LLMIntentParser(config.llm, agent=agent)
 
 
 class _ConsoleIO:
@@ -57,11 +57,11 @@ class _ConsoleIO:
 class _VoiceIO:
     """Real hardware: microphone capture + spd-say TTS + console confirm."""
 
-    def __init__(self, config):
+    def __init__(self, config, no_tts: bool = False):
         self.config = config
         self.audio = AudioCapture(config.audio)
         self.transcriber = VoskTranscriber(config.audio.model_path, config.audio.rate)
-        self.speaker = Speaker(enabled=config.agent.tts)
+        self.speaker = Speaker(enabled=config.agent.tts and not no_tts)
 
     def get_transcript(self) -> Optional[str]:
         return None  # transcripts arrive inside controller.run via read_clean_block
@@ -95,7 +95,7 @@ def run_text_mode(config, no_tts: bool) -> int:
 
     controller = GenoController(
         config,
-        transcriber=VoskTranscriber(config.audio.model_path, config.audio.rate),
+        transcriber=None,
         parser=parser,
         speaker=speaker,
         confirm=confirm,
@@ -134,7 +134,7 @@ def run_text_mode(config, no_tts: bool) -> int:
 
 
 def run_voice_mode(config, no_tts: bool) -> int:
-    io = _VoiceIO(config)
+    io = _VoiceIO(config, no_tts=no_tts)
     parser = _make_parser(config)
     registry = build_default_registry()
     confirm = ConfirmationManager(prompt=io.prompt, timeout=config.agent.confirm_timeout)

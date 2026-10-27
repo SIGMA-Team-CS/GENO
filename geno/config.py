@@ -19,7 +19,17 @@ DEFAULT_WAKE_WORDS: Tuple[str, ...] = (
     "hey geeno",
     "ok geno",
     "okay geno",
+    "ok gino",
+    "okay gino",
+    "hey you know",
+    "hey jean",
+    "hey dino",
+    "hey gina",
+    "geno",
+    "gino",
 )
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 
 @dataclass(frozen=True)
@@ -107,10 +117,23 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         prop_decrease=_get_float(env, "GENO_NOISE_PROP_DECREASE", 0.8),
     )
 
+    api_key = (
+        env.get("GENO_LLM_API_KEY")
+        or env.get("OPENROUTER_API_KEY")
+        or env.get("OPENAI_API_KEY", "")
+    ).strip()
+    raw_base_url = env.get("GENO_LLM_BASE_URL", "").strip()
+    if raw_base_url:
+        base_url = raw_base_url
+    elif api_key.startswith("sk-or-"):
+        base_url = OPENROUTER_BASE_URL
+    else:
+        base_url = LLMConfig.base_url
+
     llm = LLMConfig(
-        base_url=env.get("GENO_LLM_BASE_URL", LLMConfig.base_url),
+        base_url=base_url,
         model=env.get("GENO_LLM_MODEL", LLMConfig.model),
-        api_key=env.get("GENO_LLM_API_KEY") or env.get("OPENAI_API_KEY", ""),
+        api_key=api_key,
         temperature=_get_float(env, "GENO_LLM_TEMPERATURE", 0.0),
         timeout=_get_float(env, "GENO_LLM_TIMEOUT", 20.0),
         max_tokens=_get_int(env, "GENO_LLM_MAX_TOKENS", 200),
