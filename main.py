@@ -21,6 +21,7 @@ from geno.config import load_config
 from geno.nlu.parser import LLMIntentParser
 from geno.safety.confirm import ConfirmationManager
 from geno.tts.speaker import Speaker
+from geno.agent.controller import GenoController, State
 from geno.utils.logging import setup_logging
 
 log = logging.getLogger("geno")
@@ -91,8 +92,6 @@ def run_text_mode(config, no_tts: bool) -> int:
     parser = _make_parser(config)
     registry = build_default_registry()
     confirm = ConfirmationManager(prompt=io.prompt, timeout=config.agent.confirm_timeout)
-
-    from geno.agent.controller import GenoController, State
 
     controller = GenoController(
         config,
