@@ -74,7 +74,7 @@ class TestLLMIntentParser(unittest.TestCase):
         intent = parser.parse("set volume to 50 percent")
         self.assertEqual(intent.name, "volume.set")
         self.assertEqual(intent.entities["level"], 50)
-        self.assertTrue(intent.requires_confirmation)
+        self.assertFalse(intent.requires_confirmation)
 
     def test_code_fence_tolerated(self):
         parser, _ = self._parser(['```json\n{"name": "media.play", "entities": {}, "confidence": 0.9}\n```'])
@@ -96,8 +96,8 @@ class TestLLMIntentParser(unittest.TestCase):
                 content="",
                 tool_calls=[
                     {
-                        "name": "set_volume",
-                        "args": {"level": 65},
+                        "name": "close_app",
+                        "args": {"app_name": "firefox"},
                         "id": "call_1",
                         "type": "tool_call",
                     }
@@ -106,9 +106,9 @@ class TestLLMIntentParser(unittest.TestCase):
         )
         agent = GenoLangChainAgent(LLMConfig(api_key="test-key"), llm=fake_llm)
         parser = LLMIntentParser(LLMConfig(api_key="test-key"), agent=agent)
-        intent = parser.parse("set volume to 65")
-        self.assertEqual(intent.name, "volume.set")
-        self.assertEqual(intent.entities, {"level": 65})
+        intent = parser.parse("close firefox")
+        self.assertEqual(intent.name, "app.close")
+        self.assertEqual(intent.entities, {"app_name": "firefox"})
         self.assertTrue(intent.requires_confirmation)
 
     def test_openrouter_key_auto_detects_base_url(self):

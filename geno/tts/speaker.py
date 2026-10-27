@@ -18,14 +18,9 @@ class Speaker:
     def say(self, text: str) -> None:
         if not self.enabled:
             return
-        # Run async; never block the assistant on speech.
-        subprocess.Popen(
-            ["spd-say", "-w", text],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        # Block until spd-say finishes (-w) so the microphone queue can be
+        # flushed afterward without recording Geno's own voice.
+        shell.run(["spd-say", "-w", text], timeout=8)
         log.debug("tts: %s", text)
 
     def silence(self) -> None:

@@ -5,22 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet
 
-# Intents that change state or close apps and therefore need a yes/no confirmation
-# when GENO_CONFIRM_DESTRUCTIVE=true.
+# Intents that close apps or power-state the system and therefore need a yes/no
+# confirmation when GENO_CONFIRM_DESTRUCTIVE=true.
 CONFIRM_INTENTS: FrozenSet[str] = frozenset({
     "app.close",
-    "volume.mute",
-    "volume.unmute",
-    "volume.set",
-    "media.stop",
-    "media.next",
-    "media.previous",
-    "display.brightness_set",
     "system.lock",
     "system.suspend",
     "system.shutdown",
     "system.reboot",
-    "system.clipboard_write",
 })
 
 class IntentParseError(ValueError):

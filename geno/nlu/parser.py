@@ -192,10 +192,9 @@ class LLMIntentParser:
 
         try:
             if self._agent is not None:
-                intent = self._agent.invoke_for_intent(text)
-                if intent is not None:
-                    return intent
-            response = self.chain.invoke({"text": text})
+                response = self._agent.invoke_raw(text)
+            else:
+                response = self.chain.invoke({"text": text})
         except Exception as exc:
             log.warning("LangChain LLM call failed: %s; falling back to keyword parser", exc)
             return _fallback_parse(text)
@@ -214,7 +213,12 @@ class LLMIntentParser:
         else:
             content = str(response)
 
-        return self._validate(content, text)
+        parsed = self._validate(content, text)
+        if parsed.name == "unknown":
+            fallback = _fallback_parse(text)
+            if fallback.name != "unknown":
+                return fallback
+        return parsed
 
     def _parse_via_session(self, text: str) -> Intent:
         assert self.session is not None

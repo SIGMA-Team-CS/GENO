@@ -68,6 +68,14 @@ class GenoController:
                 break
         return " ".join(lowered.split())
 
+    def _say(self, text: str) -> None:
+        """Speak text and flush microphone/transcriber buffers so Geno ignores its own voice."""
+        self.speaker.say(text)
+        if self.audio is not None and hasattr(self.audio, "flush"):
+            self.audio.flush()
+        if self.transcriber is not None and hasattr(self.transcriber, "reset"):
+            self.transcriber.reset()
+
     def handle_transcript(self, text: str, require_wake_word: bool = True) -> None:
         if not text:
             return
@@ -88,10 +96,13 @@ class GenoController:
                     self.command_text = command
                     self._execute_command()
                 else:
-                    self.speaker.say("Yes?")
+                    self._say("Yes?")
             return
 
         command = self._strip_wake_word(text) if self._is_wake_word(text) else text.strip()
+        if not command:
+            self.listening_since = self._clock()
+            return
         self.command_text = (self.command_text + " " + command).strip()
         self.listening_since = self._clock()
         self._execute_command()
@@ -106,7 +117,7 @@ class GenoController:
                 self.state = State.IDLE
                 self.listening_since = None
                 self.command_text = ""
-                self.speaker.say("I didn't hear a command.")
+                self._say("I didn't hear a command.")
         elif self.state == State.CONFIRMING and self.listening_since is not None:
             if self._clock() - self.listening_since > self.config.agent.confirm_timeout:
                 log.info("confirmation timeout; cancelling")
@@ -114,13 +125,11 @@ class GenoController:
                 self.listening_since = None
                 self.command_text = ""
                 self.current_intent = None
-                self.speaker.say("Cancelled.")
+                self._say("Cancelled.")
 
     def _execute_command(self) -> None:
         if not self.command_text:
             return
-        if self.config.agent.tts:
-            self.speaker.say("Hold on.")
         intent = self.parser.parse(self.command_text)
         self.current_intent = intent
         log.info("intent: %s (%.2f) %s", intent.name, intent.confidence, intent.entities)
@@ -137,7 +146,7 @@ class GenoController:
             self.state = State.CONFIRMING
             self.listening_since = self._clock()
             question = f"Are you sure you want to {intent.name.replace('_', ' ')}?"
-            self.speaker.say(question)
+            self._say(question)
             self.on_result(intent, awaiting_confirmation=True)
             return
 
@@ -180,8 +189,8 @@ class GenoController:
             self.current_intent = None
             return
         if self.config.agent.tts and getattr(result, "message", None):
-            self.speaker.say(result.message)
-        if self.audio is not None and hasattr(self.audio, "flush"):
+            self._say(result.message)
+        elif self.audio is not None and hasattr(self.audio, "flush"):
             self.audio.flush()
         self.on_result(intent, result=result)
         self.state = State.IDLE
@@ -190,7 +199,8 @@ class GenoController:
         self.current_intent = None
 
     def run(self) -> None:
-        self.transcriber.reset()
+        if self.transcriber is not None:
+            self.transcriber.reset()
         try:
             with self.audio:
                 while True:
@@ -203,7 +213,7 @@ class GenoController:
                     final, partial = self.transcriber.process(float_to_int16_bytes(block))
                     if final:
                         print(f"\n[Heard]: {final}" + " " * 20, flush=True)
-                        self.handle_transcript(final)
+                        self.handle_transcript(final, require_wake_word=False)
                     elif partial:
                         print(f"🎤 Listening: {partial}" + " " * 20, end="\r", flush=True)
                     self.tick()

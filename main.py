@@ -155,7 +155,7 @@ def run_voice_mode(config, no_tts: bool) -> int:
     # Initial noise-profile pass.
     print("🤫 Stay quiet for a couple of seconds while Geno samples room noise...")
     io.audio.capture_noise_profile()
-    print("🎤 Listening for wake word (e.g. 'hey geno')...")
+    print("🎤 Listening for voice commands (speak directly or say 'hey geno <command>')...")
     controller.run()
     return 0
 

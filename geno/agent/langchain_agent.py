@@ -20,7 +20,8 @@ log = logging.getLogger(__name__)
 AGENT_SYSTEM_PROMPT = """You are Geno, a Linux desktop voice assistant.
 Use the provided tools to fulfill the user's spoken desktop command.
 Rules:
-- Call exactly the single best matching tool when the user gives a supported desktop command (opening/closing apps, volume, media playback, screen brightness, screenshot, notifications, clipboard, lock/suspend/shutdown/reboot, or current time).
+- Speech-to-text may include leading wake words or misheard prefixes (such as "hey geno", "he know", "hey gene", "okay", "please"). Ignore any wake/filler words and focus on the desktop command.
+- Call the single best matching tool when the user gives a supported desktop command (opening/closing apps, volume, media playback, screen brightness, screenshot, notifications, clipboard, lock/suspend/shutdown/reboot, or current time).
 - If the transcript is unclear, conversational chatter, or does not match any available tool, do NOT call a tool; instead respond with a JSON object: {{"name": "unknown", "entities": {{}}, "confidence": 0.3}}."""
 
 
@@ -70,9 +71,13 @@ class GenoLangChainAgent:
             self._chain = self.prompt | bound_llm
         return self._chain
 
+    def invoke_raw(self, text: str) -> Any:
+        """Run the LangChain prompt | tool-bound LLM chain and return the raw AIMessage."""
+        return self.chain.invoke({"input": text})
+
     def invoke_for_intent(self, text: str) -> Optional[Intent]:
         """Run the LangChain prompt | tool-bound LLM chain and extract a validated Intent."""
-        response = self.chain.invoke({"input": text})
+        response = self.invoke_raw(text)
         return self._message_to_intent(response, raw_text=text)
 
     def execute_tool(self, tool_name: str, args: Dict[str, Any]) -> Optional[str]:
