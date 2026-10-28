@@ -37,12 +37,12 @@ class Engine:
 
                     if self.__listener.is_recording:
                         self.__listener.stop_recording()
-                        self.__player.play_file("public/geno_stop_listening.mp3")
+                        self.__player.play_file("public/stop_listening.mp3")
                         continue
 
                     if any(geno.lower() in text.lower() for geno in self.__keyword_variations):
                         log(f"\n======= YOU SAID GENO, Final Result: {text}")
-                        self.__player.play_file("public/geno_listening.mp3")
+                        self.__player.play_file("public/listening.mp3")
                         self.__listener.start_recording()
 
                 else:
