@@ -1,14 +1,29 @@
 #!/bin/bash
+set -e
 
 echo "1. Installing system dependencies..."
 sudo apt update
-sudo apt install -y portaudio19-dev python3-venv
+sudo apt install -y \
+  portaudio19-dev \
+  python3-venv \
+  playerctl \
+  brightnessctl \
+  gnome-screenshot \
+  wl-clipboard \
+  speech-dispatcher \
+  libnotify-bin \
+  libglib2.0-bin \
+  procps
 
 echo "2. Creating virtual environment..."
 python3 -m venv venv
 
 echo "3. Activating virtual environment & installing Python packages..."
 source venv/bin/activate
+pip install --upgrade pip
 pip install -r requirements.txt
 
-echo "Setup complete! Now you can run the assistant."
+echo "Setup complete!"
+echo "  - Copy .env.example to .env and add your LLM API key."
+echo "  - Run: python main.py          (voice mode)"
+echo "  - Run: python main.py --text   (keyboard mode)"
