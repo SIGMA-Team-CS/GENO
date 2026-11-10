@@ -8,7 +8,7 @@ import time
 from enum import Enum
 from typing import Callable, Optional
 
-from geno.audio.transcriber import VoskTranscriber
+from geno.audio_ai.transcriber import VoskTranscriber
 from geno.config import AgentConfig, Config
 from geno.nlu.intent import Intent
 from geno.nlu.parser import LLMIntentParser
@@ -208,7 +208,7 @@ class GenoController:
                     if block is None:
                         self.tick()
                         continue
-                    from geno.audio.capture import float_to_int16_bytes
+                    from geno.audio_ai.capture import float_to_int16_bytes
 
                     final, partial = self.transcriber.process(float_to_int16_bytes(block))
                     if final:
