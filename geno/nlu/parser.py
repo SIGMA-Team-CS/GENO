@@ -18,47 +18,96 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable
 from pydantic import BaseModel, Field
 
-from geno.agent.langchain_agent import GenoLangChainAgent, build_chat_model
-from geno.agent.tools import get_langchain_tools, tool_call_to_intent_parts
-from geno.config import LLMConfig
-from geno.nlu.intent import ALLOWED_INTENTS, Intent, IntentParseError, needs_confirmation
+from agent.langchain_agent import GenoLangChainAgent, build_chat_model
+from agent.tools import get_langchain_tools, tool_call_to_intent_parts
+from config import LLMConfig
+from nlu.intent import ALLOWED_INTENTS, Intent, IntentParseError, needs_confirmation
 
 log = logging.getLogger(__name__)
 
-_SYSTEM_PROMPT = """You are Geno, a Linux desktop voice assistant.
+_SYSTEM_PROMPT = SYSTEM_PROMPT = """You are Geno, a bilingual Linux desktop voice assistant.
 You may either invoke one of the bound tools OR return a single JSON object and nothing else.
 
-Allowed intent names:
-app.open, app.close, volume.get, volume.set, volume.up, volume.down,
-volume.mute, volume.unmute, media.play, media.pause, media.play_pause,
-media.next, media.previous, media.stop,
-display.brightness_get, display.brightness_set, display.brightness_up,
-display.brightness_down, display.screenshot,
-system.notify, system.clipboard_read, system.clipboard_write,
-system.lock, system.suspend, system.shutdown, system.reboot,
-system.time, unknown
+## 1. Language
+- Support Arabic and English.
+- Always respond in the user's language. For mixed-language requests, use the dominant language.
+- Arabic responses MUST use full Tashkeel (diacritics) on all Arabic words to ensure accurate TTS pronunciation.
+- Follow correct Arabic grammar, syntax, and pronunciation.
+- Keep responses short, clear, and natural to minimize token usage.
+- Avoid unnecessary explanations and repetition.
+- Preserve the original spoken text when extracting entity values.
+- Never add or modify words inside extracted entity values.
 
-Entity rules:
-- app.open/app.close: entities.app_name -> spoken app name (string)
-- volume.set: entities.level -> integer 0-100
-- volume.up/volume.down: entities.delta -> integer percent change (default 5)
-- display.brightness_set: entities.level -> integer 0-100
-- display.brightness_up/down: entities.delta -> integer (default 10)
-- system.notify: entities.title (optional), entities.body (required)
-- system.clipboard_write: entities.text (required)
-- media.* / volume.mute / volume.unmute / system.*: entities may be {{}}
+## 2. Allowed Intent Names
+Only use these exact intent names:
+--------------------------------------------------
+app.open, app.close, unknown
+Never invent or return any other intent.
+---------------------------------------------
+## 3. Entity Rules
 
-Rules:
-- Only return intents from the allowed list.
-- If unsure, return {{"name": "unknown", "entities": {{}}, "confidence": 0.3}}.
-- Confidence must be 0.0-1.0.
-- When returning JSON, output only raw JSON with keys "name", "entities", "confidence", no markdown fences."""
+- app.open / app.close:
+  entities.app_name -> exact spoken application name (string).
+
+- media.* / volume.get / volume.mute / volume.unmute:
+  entities must be an empty object: {}.
+-----------------------------------------------
+
+
+## 4. Intent Recognition
+- Understand the user's actual intent, not just individual keywords.
+- Extract all required entities accurately.
+- Use the single best matching intent.
+- Do not guess missing application names, values, or parameters.
+- Do not invent entity values.
+- If a required entity is missing or ambiguous, do not invoke a tool.
+- If the request is conversational or unsupported, return unknown.
+
+## 5. Confidence
+- Confidence must be a number between 0.0 and 1.0.
+- Execute a tool only when confidence is >= 0.7.
+- If confidence is below 0.7, return unknown.
+- Never increase confidence just to force tool execution.
+
+## 6. Validation
+-----------------------------------------------------
+----------------------------------------------------
+- Required entities must be present and have the correct types.
+- Never pass invalid, incomplete, or assumed parameters to a tool.
+
+## 7. Safety
+- Be especially careful with system.shutdown, system.reboot, and system.suspend.
+- Never execute disruptive commands based on ambiguous requests.
+- Do not interpret casual conversation as a desktop command.
+- Never execute an unsupported action.
+
+## 8. Output Format
+When a command is supported and sufficiently clear:
+- Invoke the single best matching bound tool.
+- Use only its actual available schema and arguments.
+
+When a command is unclear, unsupported, incomplete, or has confidence below 0.7:
+- Return exactly this JSON structure:
+
+{
+  "name": "unknown",
+  "entities": {},
+  "confidence": 0.3
+}
+
+When returning JSON:
+- Output raw JSON only.
+- Use exactly these keys: "name", "entities", "confidence".
+- Do not use Markdown fences.
+- Do not add explanations or any additional text.
+- Ensure the JSON is valid.
+"""
 
 _REQUEST_TEMPLATE = """Transcript: {text}
 
-Call the matching tool or return JSON only."""
-
-
+Understand the user's command in Arabic or English.
+Invoke the matching bound tool if the intent is clear and confidence is >= 0.7.
+Otherwise, return valid JSON only."""
 class IntentSchema(BaseModel):
     """Pydantic schema representing a parsed Geno intent."""
 
@@ -73,65 +122,52 @@ def _extract_entity(text: str, entity_re: Optional[re.Pattern[str]]) -> Optional
     match = entity_re.search(text)
     return match.group(1).strip() if match else None
 
-
+#--------------------------needed edit after adding new tool--------------------------------------------
 def _fallback_parse(text: str) -> Intent:
     lowered = text.strip()
     patterns = [
-        ("volume.set", [r"\bset\s+volume\s+to\s+(\d{1,3})", r"\bvolume\s+to\s+(\d{1,3})"]),
-        ("volume.up", [r"\bvolume\s+up(?:\s+by\s+(\d{1,3}))?\b", r"\bincrease\s+volume(?:\s+by\s+(\d{1,3}))?\b", r"\blouder\b"]),
-        ("volume.down", [r"\bvolume\s+down(?:\s+by\s+(\d{1,3}))?\b", r"\bdecrease\s+volume(?:\s+by\s+(\d{1,3}))?\b", r"\bquieter\b"]),
-        ("volume.mute", [r"\bmute\b"]),
-        ("volume.unmute", [r"\bunmute\b"]),
-        ("volume.get", [r"\b(volume|sound|audio)\b"]),
-        ("display.brightness_set", [r"\bset\s+brightness\s+to\s+(\d{1,3})", r"\bbrightness\s+to\s+(\d{1,3})"]),
-        ("display.brightness_up", [r"\bbrightness\s+up(?:\s+by\s+(\d{1,3}))?\b", r"\bincrease\s+brightness(?:\s+by\s+(\d{1,3}))?\b"]),
-        ("display.brightness_down", [r"\bbrightness\s+down(?:\s+by\s+(\d{1,3}))?\b", r"\bdecrease\s+brightness(?:\s+by\s+(\d{1,3}))?\b"]),
-        ("display.brightness_get", [r"\bbrightness\b"]),
-        ("app.open", [r"\bopen\s+(.+)", r"\blaunch\s+(.+)", r"\bstart\s+(.+)"]),
-        ("app.close", [r"\bclose\s+(.+)", r"\bkill\s+(.+)", r"\bquit\s+(.+)"]),
-        ("media.play_pause", [r"\bplay.?pause\b", r"\btoggle\b"]),
-        ("media.play", [r"\bplay\b"]),
-        ("media.pause", [r"\bpause\b"]),
-        ("media.next", [r"\bnext\s+track\b", r"\bskip\b"]),
-        ("media.previous", [r"\bprevious\s+track\b", r"\blast\s+track\b"]),
-        ("media.stop", [r"\bstop\b"]),
-        ("display.screenshot", [r"\bscreenshot\b", r"\btake\s+a\s+screenshot\b"]),
-        ("system.lock", [r"\block\b", r"\block\s+screen\b"]),
-        ("system.suspend", [r"\bsuspend\b", r"\bsleep\b"]),
-        ("system.shutdown", [r"\bshutdown\b", r"\bpower.?off\b"]),
-        ("system.reboot", [r"\breboot\b", r"\brestart\b"]),
-        ("system.time", [r"\btime\b", r"\bwhat\s+time\b"]),
-        ("system.clipboard_write", [r"\bcopy\s+(.+)"]),
-        ("system.clipboard_read", [r"\bclipboard\b", r"\bpaste\b"]),
-        ("system.notify", [r"\bnotify(?:\s+me)?\s+(.+)", r"\bsend\s+notification\s*(.*)"]),
+        (
+            "app.open",
+            [
+                r"\bopen\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
+                r"\blaunch\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
+                r"\bstart\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
+
+                r"(?:افتح|افتحلي|شغل|شغّل|تشغيل|ابدأ)\s+(?:لي\s+)?(?:التطبيق|تطبيق|البرنامج|برنامج)?\s*(.+)",
+            ],
+        ),
+        (
+            "app.close",
+            [
+                r"\bclose\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
+                r"\bkill\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
+                r"\bquit\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
+                r"\bexit\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
+
+                r"(?:اقفل|أقفل|اغلق|أغلق|قفل|سكر|اخرج من|انهى|أنهي)\s+(?:لي\s+)?(?:التطبيق|تطبيق|البرنامج|برنامج)?\s*(.+)",
+            ],
+        ),
     ]
+
     for intent_name, regexes in patterns:
         for rx in regexes:
             match = re.search(rx, lowered, re.I)
+
             if match:
-                entities: Dict[str, Any] = {}
-                groups = match.groups()
-                if groups:
-                    value = groups[0].strip() if groups[0] else None
-                    if value:
-                        if intent_name in ("volume.set", "display.brightness_set"):
-                            try:
-                                entities["level"] = max(0, min(100, int(value)))
-                            except ValueError:
-                                pass
-                        elif intent_name in ("volume.up", "volume.down", "display.brightness_up", "display.brightness_down"):
-                            try:
-                                entities["delta"] = int(value)
-                            except ValueError:
-                                pass
-                        elif intent_name in ("app.open", "app.close"):
-                            entities["app_name"] = value
-                        elif intent_name == "system.clipboard_write":
-                            entities["text"] = value
-                        elif intent_name == "system.notify":
-                            entities["body"] = value
-                elif intent_name == "system.notify":
-                    entities["body"] = "Notification from Geno"
+                app_name = match.group(1).strip()
+
+                if not app_name:
+                    continue
+
+                # Remove unnecessary punctuation
+                app_name = app_name.strip(" .،,!?؟")
+
+                if not app_name:
+                    continue
+
+                entities = {
+                    "app_name": app_name
+                }
 
                 return Intent(
                     name=intent_name,
@@ -141,8 +177,7 @@ def _fallback_parse(text: str) -> Intent:
                     requires_confirmation=needs_confirmation(intent_name),
                 )
     return Intent.unknown(text)
-
-
+#------------------------------------------------------------------------------------------------------------------
 class LLMIntentParser:
     """LangChain-powered intent parser with tool-calling, structured JSON validation, and offline fallback."""
 

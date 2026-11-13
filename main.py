@@ -16,8 +16,8 @@ from typing import Optional
 
 from geno.agent.langchain_agent import GenoLangChainAgent
 from geno.agent.registry import build_default_registry
-from geno.audio.capture import AudioCapture
-from geno.audio.transcriber import VoskTranscriber
+from geno.audio_ai.capture import AudioCapture
+from geno.audio_ai.transcriber import VoskTranscriber
 from geno.config import load_config
 from geno.nlu.parser import LLMIntentParser
 from geno.safety.confirm import ConfirmationManager

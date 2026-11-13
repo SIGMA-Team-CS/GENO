@@ -5,8 +5,8 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
-from geno.audio.capture import AudioCapture, float_to_int16_bytes
-from geno.audio.transcriber import VoskTranscriber
+from geno.audio_ai.capture import AudioCapture, float_to_int16_bytes
+from geno.audio_ai.transcriber import VoskTranscriber
 from geno.config import AudioConfig
 
 
