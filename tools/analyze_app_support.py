@@ -5,8 +5,6 @@ import subprocess
 import time
 from dogtail.tree import root
 
-
-
 # Description: Detects dynamically if an application is built on Electron/Chromium
 # Inputs: app_name (str)
 # Outputs: boolean (True if it is an Electron app, False otherwise)
@@ -47,8 +45,6 @@ def _is_electron_app(app_name: str) -> bool:
             pass
 
     return False
-
-
 
 # Description: Relaunch an Electron app with remote-debugging-port if it's not enabled
 # Inputs: app_name_lower (str), port (int)
@@ -96,22 +92,17 @@ def _ensure_debugging_port(app_name_lower: str, port: int = 9222) -> str:
         time.sleep(3)
         return "Launched with port."
 
-
-
 # Description: This tool determines if an app supports AT-SPI2, Playwright, or both
 # Inputs: app_name (str)
 # Outputs: String containing message to AI Agent
 def analyze_app_support(app_name: str) -> str:
-    """
-    This tool determines if an app supports AT-SPI2, Playwright, or both.
-    Call this tool FIRST before trying to control any Linux application.
-    """
     app_name_lower = app_name.lower()
     
     supports_atspi = False
     detected_atspi_name = ""
     supports_playwright = False
     is_running_in_os = False
+    launched_native_process = None
     
     # 1. Check AT-SPI2
     try:
@@ -132,7 +123,7 @@ def analyze_app_support(app_name: str) -> str:
             if cmdline:
                 cmd_str = ' '.join(cmdline).lower()
                 if app_name_lower in name or app_name_lower in cmd_str:
-                    is_running_in_os = True # البرنامج شغال وموجود في الرامات
+                    is_running_in_os = True 
                     if '--remote-debugging-port' in cmd_str:
                         supports_playwright = True
     except Exception:
@@ -142,13 +133,24 @@ def analyze_app_support(app_name: str) -> str:
     is_electron = _is_electron_app(app_name_lower)
     
     if is_electron and not supports_playwright:
-        print(f"DEBUG - Auto-launching/relaunching '{app_name}' (Electron) to enable Playwright port...")
+        print(f"DEBUG - Auto-launching '{app_name}' (Electron) to enable Playwright port...")
         _ensure_debugging_port(app_name_lower)
         supports_playwright = True
         is_running_in_os = True
+        
+    elif not is_electron and not supports_atspi and not is_running_in_os:
+        exec_cmd = app_name_lower if shutil.which(app_name_lower) else f"gnome-{app_name_lower}"
+        if shutil.which(exec_cmd):
+            print(f"DEBUG - App '{app_name}' is closed. Launching for AT-SPI2 test...")
+            try:
+                launched_native_process = subprocess.Popen([exec_cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(3)
+                is_running_in_os = True
+            except Exception:
+                pass
 
     # Re-check AT-SPI2 after auto-launching
-    if not supports_atspi:
+    if not supports_atspi and is_running_in_os:
         try:
             atspi_apps = [app.name.lower() for app in root.applications()]
             for atspi_name in atspi_apps:
@@ -158,6 +160,15 @@ def analyze_app_support(app_name: str) -> str:
                     break
         except Exception:
             pass
+
+    if launched_native_process and not supports_atspi:
+        print(f"DEBUG - App '{app_name}' does not support AT-SPI2. Closing it to clean up...")
+        try:
+            launched_native_process.terminate()
+            launched_native_process.wait(timeout=3)
+        except Exception:
+            pass
+        is_running_in_os = False
 
     # 4. Final Response for the AI
     if supports_atspi and supports_playwright:
@@ -172,11 +183,9 @@ def analyze_app_support(app_name: str) -> str:
         return f"Target '{app_name}' supports Playwright ONLY. Use 'web_app_controller'."
     else:
         if not is_running_in_os:
-            return f"Target '{app_name}' is currently CLOSED. Launch it first so I can analyze its AT-SPI2 support."
+            return f"Target '{app_name}' is not accessible. It either doesn't support AT-SPI2/Playwright, or it is not installed."
         else:
             return f"Target '{app_name}' is RUNNING, but it doesn't support Playwright and is not visible to AT-SPI2 (Accessibility might be disabled or unsupported)."
-
-
 
 if __name__=="__main__":    
     print("Testing Calculator:")
