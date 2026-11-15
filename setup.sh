@@ -16,8 +16,7 @@ sudo apt install -y \
   procps
 
 echo "2. Creating virtual environment..."
-python3 -m venv venv
-python -m venv myenv --system-site-packages
+python3 -m venv venv --system-site-packages
 
 echo "3. Activating virtual environment & installing Python packages..."
 source venv/bin/activate
@@ -25,7 +24,7 @@ pip install --upgrade pip
 pip install -r requirements.txt
 
 echo "installing pyatspi2 and ponytail to control apps"
-sudo apt install python3-pyatspi python3-gi gnome-ponytail-daemon python3-gnome-ponytail-daemon
+sudo apt install python3-pyatspi python3-gi gnome-ponytail-daemon
 
 echo "installing pyatspi2 and ponytail to control apps"
 sudo apt install python3-pyatspi python3-gi gnome-ponytail-daemon python3-gnome-ponytail-daemon
