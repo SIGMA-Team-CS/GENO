@@ -3,7 +3,7 @@ import math
 import tkinter as tk
 import customtkinter as ctk
 from PIL import Image
-
+from help_page import HelpPage
 # =====================================================================
 # 1. إعدادات المظهر والنافذة (Window Setup)
 # =====================================================================
@@ -31,29 +31,50 @@ pulse_phase = 0.0
 sidebar_buttons = {}
 sidebar_indicators = {}
 
-# دالة صغيرة بتحاول تفتح الصورة، لو ملقيتهاش بترجع None عشان البرنامج ميقفلش وتطلع Error
+
+# دالة ذكية لتحميل الأيقونات: بتجيب مكان ملف الكود الحقيقي على الجهاز وتدمجه مع مسار الصورة
+# عشان الصور تشتغل معاك من أي مكان (سواء من جوه VS Code أو دبل كليك من بره) من غير ما تضرب Error
 def load_safe_icon(path, size=(20, 20)):
-    if os.path.exists(path):
-        img = Image.open(path)
+    # 1. تحديد مسار الفولدر اللي موجود فيه ملف البايثون ده حالياً
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    
+    # 2. دمج مسار الفولدر مع مسار الصورة عشان يطلع المسار الكامل المظبوط
+    full_path = os.path.join(base_dir, path)
+    
+    # 3. التأكد إن الصورة موجودة فعلاً قبل ما يفتحها عشان البرنامج ميقفلش فجأة
+    if os.path.exists(full_path):
+        img = Image.open(full_path)
         return ctk.CTkImage(light_image=img, dark_image=img, size=size)
     return None
-
 
 # =====================================================================
 # 3. الدوال التفاعلية (Functions & Logic)
 # =====================================================================
 
+pages = {}  #  (home, help, settings, history, terminal)قاموس هيشيل كل صفحات البرنامج 
+
 def switch_sidebar_tab(selected_name):
-    """دي الدالة اللي بتنور الزرار اللي بتدوس عليه في القائمة اللي على الشمال وتطفي الباقي"""
+    """بتنور الزرار في السايد بار وبتبدل الصفحة المعروضة في نص الشاشة"""
     for name, btn in sidebar_buttons.items():
         if name == selected_name:
-            # لو ده الزرار اللي دوسنا عليه: نور خلفيته وطلع الخط الأحمر جنبه
             btn.configure(fg_color="#1A1A1F", text_color="#FFFFFF")
             sidebar_indicators[name].configure(fg_color="#FF453A")
         else:
-            # لو زرار تاني: رجعه شفاف وخفي الخط الأحمر
             btn.configure(fg_color="transparent", text_color="#6E6E77")
             sidebar_indicators[name].configure(fg_color="transparent")
+
+    # لو الصفحة المطلوبة متسجلة في القاموس، اخفي كل الصفحات التانية واظهرها هي
+    if selected_name in pages:
+        for page_name, frame in pages.items():
+            if page_name == selected_name:
+                if page_name == "home":
+                    frame.place(relx=0.5, rely=0.5, anchor="center")
+                else:
+                    frame.pack(fill="both", expand=True, padx=32, pady=20)
+            else:
+                frame.place_forget()
+                frame.pack_forget()
+
 
 def toggle_listening():
     """عقل النظام: بتبدل بين وضع الاستماع ووضع الإيقاف (وبتغير لون زرار اللينكس)"""
@@ -101,11 +122,11 @@ def select_command(cmd_text):
 def animate_home_orb():
     global angle, pulse_phase
     orb_canvas.delete("all") # مسح الشاشة القديمة
-    cx, cy = 190, 145 # إحداثيات مركز الدائرة
+    cx, cy = 210, 155 # إحداثيات مركز الدائرة
 
     # لو النظام بيسمع، بنخلي الموجات تتغير وتنبض بسرعة
     if is_listening:
-        angle += 0.03
+        angle += 0.012
         pulse_phase += 0.12
         pulse = math.sin(pulse_phase) * 4.5
 
@@ -129,10 +150,18 @@ def animate_home_orb():
     r_mid = 86 + (pulse * 0.65)
     orb_canvas.create_oval(cx - r_mid, cy - r_mid, cx + r_mid, cy + r_mid, fill=mid_halo_fill, outline=mid_halo_border, width=1)
 
-    # الكلمات اللي حوالين المدار (MIND, VOICE, ACTION)
-    orb_canvas.create_text(cx - 78, cy - 88, text="MIND", fill="#52525B", font=("Segoe UI", 8, "bold"))
-    orb_canvas.create_text(cx + 105, cy - 42, text="VOICE", fill="#52525B", font=("Segoe UI", 8, "bold"))
-    orb_canvas.create_text(cx + 82, cy + 88, text="ACTION", fill=action_col, font=("Segoe UI", 8, "bold"))
+    #  (MIND, VOICE, ACTION)الكلمات اللي حوالين المدار 
+    # بزاوية 120 درجة بين كل كلمة والتانية
+    r_text = r_outer + 26  # مسافة المدار الخاص بالكلمات بره الهالة الخارجية
+    orbit_words = [
+        ("MIND", "#52525B", 0),
+        ("VOICE", "#52525B", (2 * math.pi) / 3),
+        ("ACTION", action_col, (4 * math.pi) / 3)
+    ]
+    for word, col, offset in orbit_words:
+        wx = cx + r_text * math.cos(angle + offset)
+        wy = cy + r_text * math.sin(angle + offset)
+        orb_canvas.create_text(wx, wy, text=word, fill=col, font=("Segoe UI", 8, "bold"))
 
     # النقاط اللي بتلف في المدارات الدائرية
     d1_x, d1_y = cx + r_outer * math.cos(angle), cy + r_outer * math.sin(angle)
@@ -181,12 +210,14 @@ v_divider = ctk.CTkFrame(app,
                          fg_color="#18181C")
 v_divider.pack(side="left", fill="y")
 
-# اللوجو 
+#  (يمين قد شمال وفوق قد تحت)
+logo_box = ctk.CTkFrame(sidebar, fg_color="transparent", width=68, height=68)
+logo_box.pack(side="top")
+logo_box.pack_propagate(False)
+
 main_logo = load_safe_icon("icons/logo.png", size=(80, 80))
-logo = ctk.CTkLabel(sidebar, 
-                    text="", 
-                    image=main_logo)
-logo.pack(pady=(16, 22))
+logo = ctk.CTkLabel(logo_box, text="", image=main_logo)
+logo.place(relx=0.5, rely=0.5, anchor="center")
 
 # خط فاصل تحت اللوجو
 sidebar_sep = ctk.CTkFrame(sidebar, 
@@ -330,25 +361,14 @@ user_input.bind("<FocusIn>", on_click)
 user_input.bind("<KeyPress>", on_type)
 user_input.bind("<FocusOut>", on_leave)
 
-# كبسولة اللينكس واللغة على اليمين
-lang_btn = ctk.CTkButton(header, 
-                         text="AR", 
-                         width=32, 
-                         height=30, 
-                         corner_radius=6, 
-                         fg_color="#F4F4F5", 
-                         text_color="#09090B", 
-                         hover_color="#E4E4E7", 
-                         font=("Segoe UI", 10, "bold"))
-lang_btn.pack(side="right", padx=(8, 28))
-
+# (يمين قد شمال وفوق قد تحت)
 linux_badge = ctk.CTkFrame(header, 
                            fg_color="#111315", 
                            corner_radius=14, 
                            border_width=1, 
                            border_color="#1F2421", 
-                           height=28)
-linux_badge.pack(side="right", padx=6)
+                           height=28) 
+linux_badge.place(relx=1.0, rely=0.5, x=-25, anchor="e")
 
 # >>> هدول المتغيرين اللي الفانكشن بتغير لونهم للـ أحمر أو الأخضر <<<
 linux_dot = ctk.CTkLabel(linux_badge, 
@@ -410,8 +430,8 @@ inner_center.place(relx=0.5, rely=0.5, anchor="center")
 
 # لوحة الدائرة (Canvas) اللي هترسم فيها الدالة animate_home_orb
 orb_canvas = tk.Canvas(inner_center, 
-                       width=380, 
-                       height=280, 
+                       width=420, 
+                       height=310, 
                        bg="#0B0B0D", 
                        highlightthickness=0, 
                        cursor="hand2")
@@ -448,7 +468,7 @@ ctk.CTkLabel(suggestions_bar,
              font=("Segoe UI", 9, "bold"), 
              text_color="#52525B").pack(side="left", padx=(0, 12))
 
-# عمل أزرار الكلمات الـ 3 برمجياً وربطها بدالة select_command
+#  select_command عمل أزرار الكلمات الـ 3 برمجياً وربطها بدالة 
 for cmd in ['"Open Firefox"', '"Read this screen"', '"What time is it?"']:
     chip = ctk.CTkButton(suggestions_bar, 
                          text=cmd, 
@@ -463,6 +483,9 @@ for cmd in ['"Open Firefox"', '"Read this screen"', '"What time is it?"']:
                          command=lambda c=cmd: select_command(c)
                          )
     chip.pack(side="left", padx=5)
+
+pages["home"] = inner_center
+pages["help"] = HelpPage(center_frame)
 
 # =====================================================================
 # 8. ربط الكيبورد وتشغيل النظام
