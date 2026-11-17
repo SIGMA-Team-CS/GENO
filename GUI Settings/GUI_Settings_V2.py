@@ -1,5 +1,6 @@
 import customtkinter as ctk
 
+
 def create_settings_page(parent, on_theme_change=None):
   # خزنت الالوان ف متغيرات عشان مش كل شوية اكتبهم
   PAGE_BG = ("#F4F4F5", "#0D0D0F")
@@ -51,6 +52,7 @@ def create_settings_page(parent, on_theme_change=None):
       text_color=TEXT_SUB,
   )
   sub_lbl.pack(anchor="w", pady=(0, 22))
+
   # 2. شبكة الكروت الثلاثة (Grid Layout for 3 Cards)
   cards_grid = ctk.CTkFrame(container, fg_color="transparent")
   cards_grid.pack(fill="both", expand=True)
@@ -68,7 +70,9 @@ def create_settings_page(parent, on_theme_change=None):
       border_width=1,
       border_color=CARD_BORDER,
   )
-  voice_card.grid(row=0, column=0, sticky="new", padx=(0, 10), ipadx=10, ipady=12)
+  voice_card.grid(
+      row=0, column=0, sticky="new", padx=(0, 10), ipadx=10, ipady=12
+  )
 
   voice_header = ctk.CTkLabel(
       voice_card,
@@ -90,22 +94,19 @@ def create_settings_page(parent, on_theme_change=None):
   tone_box.grid_columnconfigure(0, weight=1)
   tone_box.grid_columnconfigure(1, weight=1)
   tone_box.grid_columnconfigure(2, weight=1)
-  #لحفظ أزرار النبرة في قاموس لتسهيل التبديل بينهم
+
+  # لحفظ أزرار النبرة في قاموس لتسهيل التبديل بينهم
   tone_buttons = {}
 
   def select_tone(selected_name):
     for name, btn in tone_buttons.items():
       if name == selected_name:
-        # الزرار المختار: خلفية حمراء
-        # النص: أبيض في وضع Light (#FFFFFF) وأسود في وضع Dark (#0D0D0F)
         btn.configure(
             fg_color=ACCENT_RED,
             text_color=("#FFFFFF", "#0D0D0F"),
             hover_color="#E04840",
         )
       else:
-        # الأزرار غير المختارة: شفافة
-        # النص يأخذ TEXT_MAIN: أسود في وضع Light (#18181B) وأبيض في وضع Dark (#FFFFFF)
         btn.configure(
             fg_color="transparent",
             text_color=TEXT_MAIN,
@@ -126,7 +127,7 @@ def create_settings_page(parent, on_theme_change=None):
 
   select_tone("Calm")
 
-# --- شريط سرعة التحدث (Speaking speed) ---
+  # --- شريط سرعة التحدث (Speaking speed) ---
   speed_top_row = ctk.CTkFrame(voice_card, fg_color="transparent")
   speed_top_row.pack(fill="x", padx=22, pady=(0, 6))
 
@@ -153,10 +154,12 @@ def create_settings_page(parent, on_theme_change=None):
       button_color=ACCENT_RED,
       button_hover_color="#FF736B",
       fg_color=SLIDER_BG,
-      height=18,                # ارتفاع يسمح بظهور الدائرة كاملة
-      button_length=18,         # عرض مساوٍ للارتفاع لتكوين دائرة
-      button_corner_radius=9,   # نصف القطر لتدوير الزر بالكامل
-      corner_radius=10,         # تدوير حواف الشريط نفسه
+      height=18,  # قطر الدائرة 18 بيكسل
+      border_width=5,  # يجعل الشريط الخلفي رفيعاً لتبرز الدائرة فوقه وتحته
+      border_color="transparent",
+      button_length=0,  # صفر ليمنع تمدد الزر لمستطيل وتغلق نصفي الدائرة على بعضهما
+      button_corner_radius=9,  # نصف القطر (9 + 9 = 18) لتكوين دائرة مثالية
+      corner_radius=9,
       command=on_speed_change,
   )
   speed_slider.set(55)
@@ -186,14 +189,17 @@ def create_settings_page(parent, on_theme_change=None):
       button_color=ACCENT_RED,
       button_hover_color="#FF736B",
       fg_color=SLIDER_BG,
-      height=18,                # ارتفاع يسمح بظهور الدائرة كاملة
-      button_length=18,         # عرض مساوٍ للارتفاع لتكوين دائرة
-      button_corner_radius=9,   # نصف القطر لتدوير الزر بالكامل
-      corner_radius=10,         # تدوير حواف الشريط نفسه
+      height=18,  # قطر الدائرة 18 بيكسل
+      border_width=5,  # يجعل الشريط الخلفي رفيعاً لتبرز الدائرة فوقه وتحته
+      border_color="transparent",
+      button_length=0,  # صفر ليمنع تمدد الزر لمستطيل وتغلق نصفي الدائرة على بعضهما
+      button_corner_radius=9,  # نصف القطر (9 + 9 = 18) لتكوين دائرة مثالية
+      corner_radius=9,
       command=on_vol_change,
   )
   vol_slider.set(70)
   vol_slider.pack(fill="x", padx=20, pady=(0, 12))
+
   # دالة مساعدة لإنشاء صف يحتوي على (عنوان + وصف + Switch)
   def create_switch_item(
       parent_card, title_text, sub_text, default_on=True, show_divider=True
@@ -223,8 +229,8 @@ def create_settings_page(parent, on_theme_change=None):
         switch_height=22,
         progress_color=ACCENT_RED,
         fg_color=SLIDER_BG,
-        button_color=("#18181B", "#FFFFFF"),       # ← التعديل هنا: أسود في الفاتح، أبيض في الغامق
-        button_hover_color=("#27272A", "#E4E4E7"), # ← لونها لما تقف عليها بالماوس
+        button_color=("#18181B", "#FFFFFF"),
+        button_hover_color=("#27272A", "#E4E4E7"),
     )
     sw.pack(side="right", padx=(10, 0))
 
@@ -236,12 +242,12 @@ def create_settings_page(parent, on_theme_change=None):
     if show_divider:
       divider = ctk.CTkFrame(
           parent_card,
-          height=2,  # سمك 2 بيكسل لضمان الرسم على كل الشاشات
-          corner_radius=0,  # حواف مستقيمة تماماً
-          fg_color=("#D4D4D8", "#27272A"),  # لون رمادي واضح في الوضعين
+          height=2,
+          corner_radius=0,
+          fg_color=("#D4D4D8", "#27272A"),
       )
       divider.pack(fill="x", padx=22, pady=4)
-      divider.pack_propagate(False)  # منع الإطار من الانكماش أو الاختفاء
+      divider.pack_propagate(False)
 
     return sw
 
@@ -293,7 +299,9 @@ def create_settings_page(parent, on_theme_change=None):
       border_width=1,
       border_color=CARD_BORDER,
   )
-  system_card.grid(row=0, column=2, sticky="new", padx=(10, 0), ipadx=10, ipady=12)
+  system_card.grid(
+      row=0, column=2, sticky="new", padx=(10, 0), ipadx=10, ipady=12
+  )
 
   system_header = ctk.CTkLabel(
       system_card,
@@ -318,7 +326,7 @@ def create_settings_page(parent, on_theme_change=None):
       show_divider=True,
   )
 
-  # صف زر تغيير المود (Appearance Mode: Dark / Light) 
+  # صف زر تغيير المود (Appearance Mode: Dark / Light)
   mode_row = ctk.CTkFrame(system_card, fg_color="transparent")
   mode_row.pack(fill="x", padx=22, pady=10)
 
@@ -332,7 +340,10 @@ def create_settings_page(parent, on_theme_change=None):
       text_color=TEXT_MAIN,
   ).pack(anchor="w")
   mode_status_lbl = ctk.CTkLabel(
-      mode_text_col, text="Dark theme active", font=("Arial", 11), text_color=TEXT_SUB
+      mode_text_col,
+      text="Dark theme active",
+      font=("Arial", 11),
+      text_color=TEXT_SUB,
   )
   mode_status_lbl.pack(anchor="w", pady=(2, 0))
 
@@ -378,6 +389,8 @@ def create_settings_page(parent, on_theme_change=None):
   mode_btn.pack(side="right", padx=(10, 0))
 
   return settings_frame
+
+
 # هذا الجزء هو المسؤول عن فتح النافذة عند تشغيل الملف بمفرده
 if __name__ == "__main__":
   print("Starting Settings Page GUI...")
