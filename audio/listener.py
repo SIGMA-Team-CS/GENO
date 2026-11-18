@@ -66,6 +66,7 @@ class Listener:
         self.__recorded_frames = []
 
         if save_path and full_audio_bytes:
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
             with wave.open(save_path, 'wb') as wf:
                 wf.setnchannels(self.__channels)
                 wf.setsampwidth(2)

@@ -7,16 +7,23 @@ import os
 load_dotenv()
 
 #----------------------conect to the model------------------------------
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+_client = None
+
+def _get_client():
+    global _client
+    if _client is None:
+        _client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+    return _client
 
 #----------------------speech to text-----------------------------------
 def sound_to_text(path_file):
+    client = _get_client()
     with open(path_file, "rb") as audio_file:
         transcription = client.audio.transcriptions.create(
             file=audio_file,
             model="whisper-large-v3",
             response_format="json",
-            language=None
+            language="ar"
         )
     return transcription.text
 

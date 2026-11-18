@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import sys
 import time
@@ -30,7 +31,8 @@ from geno.audio_ai.audio_convert import (
     say,
     delete_audio,
 )
-from audio import player
+from audio.player import Player
+from audio.engine import Engine
 
 # Logging
 from geno.utils.logging import setup_logging
@@ -43,7 +45,7 @@ log = logging.getLogger("geno")
 # Configuration
 # =========================
 
-INPUT_AUDIO = Path("temp/input.wav")
+controller=None
 
 LANGUAGE = "ar"
 
@@ -79,12 +81,12 @@ def speak(text: str):
 
     try:
         # Convert text to an audio file
-        audio_path = say(text,LANGUAGE)
+        audio_path = asyncio.run(say(text, LANGUAGE))
 
         if not audio_path:
             log.warning("TTS did not return an audio path.")
             return
-        player=player()
+        player=Player()
         # Play generated audio
         player.play_file(audio_path)
 
@@ -142,8 +144,10 @@ def on_result(
 # Voice Mode
 # =========================
 
-def run_voice_mode(controller):
+def run_voice_mode(INPUT_AUDIO):
     """Watch for an audio file, transcribe it, then delete it."""
+
+    INPUT_AUDIO = Path(INPUT_AUDIO)
 
     print("[Geno] Voice mode started.")
     print(f"[Geno] Watching: {INPUT_AUDIO}")
@@ -166,11 +170,13 @@ def run_voice_mode(controller):
 
             # Process transcript
             if not transcript or not transcript.strip():
-                continue
+                return
 
             print(f"\n[You] {transcript}")
 
-            controller.handle_text(transcript)
+            if controller is not None:
+                controller.handle_text(transcript)
+            return
 
         except KeyboardInterrupt:
             print("\n[Geno] Shutting down...")
@@ -232,6 +238,7 @@ def create_controller(config):
 # =========================
 
 def main(argv=None):
+    global controller
 
     arg_parser = argparse.ArgumentParser(
         description="Geno - Voice-controlled assistant"
@@ -258,7 +265,8 @@ def main(argv=None):
     if args.text:
         run_text_mode(controller)
     else:
-        run_voice_mode(controller)
+        engine = Engine(run_voice_mode)
+        engine.start_streaming()
 
     return 0
 

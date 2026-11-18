@@ -3,15 +3,22 @@ from __future__ import annotations
 from typing import Any, Dict, List, Tuple
 from langchain_core.tools import BaseTool, tool
 
+def open_app(app_name: str):
+    """Opens an application by name."""
+    pass
 
+def close_app(app_name: str):
+    """Closes an application by name."""
+    pass
 
 # ----------Mapping from LangChain tool function name -> Geno canonical intent name-----------------
 TOOL_TO_INTENT: Dict[str, str] = {
     "open_app": "app.open",
-    "close_app":"app.close"}
+    "close_app": "app.close",
+}
 #---------------------- tool loading and description----------------------
-open_app_tool=tool(description="opens an application by name.")(open_app)# for example 
-close_app_tool=tool(description="opens an application by name.")(close_app)#for example too
+open_app_tool = tool(description="Opens an application by name.")(open_app)
+close_app_tool = tool(description="Closes an application by name.")(close_app)
 #------------------------------------------------------------------------------
 def get_langchain_tools() -> List[BaseTool]:
     """Return the complete list of LangChain tools available to the Geno agent."""

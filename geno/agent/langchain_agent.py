@@ -9,9 +9,9 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
-from agent.tools import get_langchain_tools, tool_call_to_intent_parts
-from config import LLMConfig
-from nlu.intent import ALLOWED_INTENTS, Intent, needs_confirmation
+from geno.agent.tools import get_langchain_tools, tool_call_to_intent_parts
+from geno.config import LLMConfig
+from geno.nlu.intent import ALLOWED_INTENTS, Intent, needs_confirmation
 
 log = logging.getLogger(__name__)
 
@@ -56,11 +56,11 @@ AGENT_SYSTEM_PROMPT = """You are Geno, a bilingual Linux desktop voice assistant
 - For supported commands, call the appropriate tool with correct arguments.
 - For unclear, conversational, or unsupported requests, return EXACTLY:
 
-{
+{{
 "name": "unknown",
-"entities": {},
+"entities": {{}},
 "confidence": 0.3
-}
+}}
 
 - Do not add explanations or Markdown to the unknown JSON.
 - After successful execution, provide a brief confirmation in the user's language when needed."""

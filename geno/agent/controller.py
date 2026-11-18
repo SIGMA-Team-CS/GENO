@@ -6,15 +6,18 @@ import logging
 from enum import Enum
 from typing import Callable, Optional
 
-from config import Config
-from nlu.intent import Intent
-from nlu.parser import LLMIntentParser
-from safety.confirmation import (
+from geno.config import Config
+from geno.nlu.intent import Intent
+from geno.nlu.parser import LLMIntentParser
+from geno.safety.confirmation import (
     ConfirmationHandler,
     ConfirmationResult,
 )
 
 log = logging.getLogger(__name__)
+
+def start(path):
+    print(path)
 
 
 class State(str, Enum):
