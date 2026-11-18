@@ -14,6 +14,7 @@ import sys
 import time
 from typing import Optional
 
+from database import DatabaseManager
 from geno.agent.langchain_agent import GenoLangChainAgent
 from geno.agent.registry import build_default_registry
 from geno.audio.capture import AudioCapture
@@ -170,9 +171,13 @@ def main(argv=None) -> int:
     config = load_config()
     setup_logging(config.agent.log_level)
 
-    if args.text:
-        return run_text_mode(config, args.no_tts)
-    return run_voice_mode(config, args.no_tts)
+    DatabaseManager.connect()
+    try:
+        if args.text:
+            return run_text_mode(config, args.no_tts)
+        return run_voice_mode(config, args.no_tts)
+    finally:
+        DatabaseManager.close()
 
 
 if __name__ == "__main__":
