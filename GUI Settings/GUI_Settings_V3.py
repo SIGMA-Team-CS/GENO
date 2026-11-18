@@ -1,5 +1,4 @@
 import customtkinter as ctk
-import os
 
 def create_settings_page(parent, on_theme_change=None):
   # خزنت الالوان ف متغيرات عشان مش كل شوية اكتبهم
@@ -51,92 +50,6 @@ def create_settings_page(parent, on_theme_change=None):
       text_color=TEXT_SUB,
   )
   sub_lbl.pack(anchor="w")
-
-  # --- ب) الجزء الأيمن: خانة الترحيب وحفظ الاسم الدائم ---
-  NAME_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_name.txt")
-
-  def load_saved_name():
-    if os.path.exists(NAME_FILE):
-      with open(NAME_FILE, "r", encoding="utf-8") as f:
-        saved = f.read().strip()
-        if saved:
-          return saved
-    return "Enter your name..."
-
-  def save_name_to_file(name_val):
-    with open(NAME_FILE, "w", encoding="utf-8") as f:
-      f.write(name_val)
-
-  welcome_box = ctk.CTkFrame(
-      top_header_row,
-      fg_color=CARD_BG,
-      corner_radius=12,
-      border_width=1,
-      border_color=CARD_BORDER,
-  )
-  welcome_box.pack(side="right", anchor="ne", ipadx=14, ipady=8)
-
-  ctk.CTkLabel(
-      welcome_box,
-      text="VOICE CONTROL",
-      font=("Arial", 9, "bold"),
-      text_color=TEXT_SUB,
-  ).pack(anchor="w", padx=14, pady=(6, 0))
-
-  name_row = ctk.CTkFrame(welcome_box, fg_color="transparent")
-  name_row.pack(anchor="w", padx=14, pady=(0, 6))
-
-  greeting_label = ctk.CTkLabel(
-      name_row,
-      text="Welcome Aboard ",
-      font=("Arial", 15),
-      text_color=TEXT_SUB,
-  )
-  greeting_label.pack(side="left")
-
-  NAME_HINT_COLOR = ("#9CA3AF", "#71717A")
-
-  user_input = ctk.CTkEntry(
-      name_row,
-      font=("Arial", 15, "bold"),
-      text_color=TEXT_MAIN,
-      fg_color="transparent",
-      border_width=0,
-      width=140,
-      height=28,
-  )
-  user_input.pack(side="left")
-  user_input.insert(0, load_saved_name())
-
-  def on_click(event):
-    current = user_input.get()
-    if current in ("Visionary", "Enter your name..."):
-      user_input.delete(0, "end")
-    else:
-      user_input.select_range(0, "end")
-
-  def on_type(event):
-    if user_input.get() == "Enter your name..." and event.char:
-      user_input.delete(0, "end")
-    user_input.configure(text_color=TEXT_MAIN)
-
-  def on_save_enter(event=None):
-    val = user_input.get().strip()
-    if not val or val == "Enter your name...":
-      saved = load_saved_name()
-      user_input.delete(0, "end")
-      user_input.insert(0, saved)
-      user_input.configure(text_color=TEXT_MAIN)
-    else:
-      save_name_to_file(val)
-      user_input.configure(text_color=TEXT_MAIN)
-    # إزالة مؤشر الكتابة من الخانة بعد الحفظ بـ Enter
-    settings_frame.focus_set()
-
-  user_input.bind("<FocusIn>", on_click)
-  user_input.bind("<KeyPress>", on_type)
-  user_input.bind("<Return>", on_save_enter)   # يحفظ عند الضغط على Enter
-  user_input.bind("<FocusOut>", on_save_enter) # يحفظ أيضاً لو ضغط بالماوس خارج الخانة
 
   # 2. شبكة الكروت الثلاثة (Grid Layout for 3 Cards)
   cards_grid = ctk.CTkFrame(container, fg_color="transparent")
