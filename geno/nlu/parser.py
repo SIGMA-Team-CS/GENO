@@ -18,10 +18,10 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable
 from pydantic import BaseModel, Field
 
-from agent.langchain_agent import GenoLangChainAgent, build_chat_model
-from agent.tools import get_langchain_tools, tool_call_to_intent_parts
-from config import LLMConfig
-from nlu.intent import ALLOWED_INTENTS, Intent, IntentParseError, needs_confirmation
+from geno.agent.langchain_agent import GenoLangChainAgent, build_chat_model
+from geno.agent.tools import get_langchain_tools, tool_call_to_intent_parts
+from geno.config import LLMConfig
+from geno.nlu.intent import ALLOWED_INTENTS, Intent, IntentParseError, needs_confirmation
 
 log = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ Never invent or return any other intent.
   entities.app_name -> exact spoken application name (string).
 
 - media.* / volume.get / volume.mute / volume.unmute:
-  entities must be an empty object: {}.
+  entities must be an empty object: {{}}.
 -----------------------------------------------
 
 
@@ -89,11 +89,11 @@ When a command is supported and sufficiently clear:
 When a command is unclear, unsupported, incomplete, or has confidence below 0.7:
 - Return exactly this JSON structure:
 
-{
+{{
   "name": "unknown",
-  "entities": {},
+  "entities": {{}},
   "confidence": 0.3
-}
+}}
 
 When returning JSON:
 - Output raw JSON only.

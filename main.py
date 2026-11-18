@@ -1,180 +1,275 @@
 """Geno entry point.
 
 Usage:
-  python main.py            # voice mode (wake word -> command)
-  python main.py --text     # keyboard mode: type commands, press Enter
-  python main.py --no-tts   # disable speech feedback
+    python main.py          # Voice mode
+    python main.py --text   # Text mode
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import sys
 import time
-from typing import Optional
+from pathlib import Path
 
+# Agent components
 from geno.agent.langchain_agent import GenoLangChainAgent
 from geno.agent.registry import build_default_registry
-from geno.audio_ai.capture import AudioCapture
-from geno.audio_ai.transcriber import VoskTranscriber
+from geno.agent.controller import GenoController
+
+# Configuration
 from geno.config import load_config
+
+# NLU
 from geno.nlu.parser import LLMIntentParser
-from geno.safety.confirm import ConfirmationManager
-from geno.tts.speaker import Speaker
-from geno.agent.controller import GenoController, State
+
+# Audio functions
+from geno.audio_ai.audio_convert import (
+    sound_to_text,
+    say,
+    delete_audio,
+)
+from audio.player import Player
+from audio.engine import Engine
+
+# Logging
 from geno.utils.logging import setup_logging
+
 
 log = logging.getLogger("geno")
 
 
-def _make_parser(config) -> LLMIntentParser:
+# =========================
+# Configuration
+# =========================
+
+controller=None
+
+LANGUAGE = "ar"
+
+CHECK_INTERVAL = 0.5
+
+
+# =========================
+# Parser Initialization
+# =========================
+
+def make_parser(config):
+    """Create the LLM parser and its agent."""
+
     agent = GenoLangChainAgent(config.llm)
-    return LLMIntentParser(config.llm, agent=agent)
 
-
-class _ConsoleIO:
-    """Keyboard-driven transcript source + prompt for --text mode."""
-
-    def __init__(self):
-        self.pending: Optional[str] = None
-
-    def get_transcript(self) -> Optional[str]:
-        line = self.pending
-        self.pending = None
-        return line
-
-    def feed(self, text: str) -> None:
-        self.pending = text
-
-    def prompt(self, message: str) -> Optional[str]:
-        try:
-            return input(f"{message} (yes/no): ")
-        except EOFError:
-            return None
-
-
-class _VoiceIO:
-    """Real hardware: microphone capture + spd-say TTS + console confirm."""
-
-    def __init__(self, config, no_tts: bool = False):
-        self.config = config
-        self.audio = AudioCapture(config.audio)
-        self.transcriber = VoskTranscriber(config.audio.model_path, config.audio.rate)
-        self.speaker = Speaker(enabled=config.agent.tts and not no_tts)
-
-    def get_transcript(self) -> Optional[str]:
-        return None  # transcripts arrive inside controller.run via read_clean_block
-
-    def prompt(self, message: str) -> Optional[str]:
-        try:
-            return input(f"{message} (yes/no): ")
-        except EOFError:
-            return None
-
-
-def _on_result(intent, *, result=None, awaiting_confirmation=False, cancelled=False):
-    if cancelled:
-        print(f"[Geno] Cancelled: {intent.name}")
-        return
-    if awaiting_confirmation:
-        print(f"[Geno] Please confirm: {intent.name} {intent.entities}")
-        return
-    if result is not None:
-        print(f"[Geno] {getattr(result, 'message', result)}")
-    else:
-        print(f"[Geno] {intent.name} {intent.entities}")
-
-
-def run_text_mode(config, no_tts: bool) -> int:
-    io = _ConsoleIO()
-    speaker = Speaker(enabled=config.agent.tts and not no_tts)
-    parser = _make_parser(config)
-    registry = build_default_registry()
-    confirm = ConfirmationManager(prompt=io.prompt, timeout=config.agent.confirm_timeout)
-
-    controller = GenoController(
-        config,
-        transcriber=None,
-        parser=parser,
-        speaker=speaker,
-        confirm=confirm,
-        registry=registry,
-        audio_capture=None,
-        get_transcript=io.get_transcript,
-        on_result=_on_result,
-        clock=time.monotonic,
+    return LLMIntentParser(
+        config.llm,
+        agent=agent,
     )
-    print("Geno text mode. Type commands (wake word optional). Ctrl+D to quit.")
+
+
+# =========================
+# Text To Speech
+# =========================
+
+def speak(text: str):
+    """Convert text to audio, play it, then delete the audio file."""
+
+    if not text:
+        return
+
+    audio_path = None
+
+    try:
+        # Convert text to an audio file
+        audio_path = asyncio.run(say(text, LANGUAGE))
+
+        if not audio_path:
+            log.warning("TTS did not return an audio path.")
+            return
+        player=Player()
+        # Play generated audio
+        player.play_file(audio_path)
+
+    except Exception:
+        log.exception("Audio playback error")
+
+    finally:
+        # Delete audio file after playback
+        if audio_path:
+            try:
+                delete_audio(audio_path)
+            except Exception:
+                log.exception("Audio deletion error")
+
+
+# =========================
+# Controller Result Handler
+# =========================
+
+def on_result(
+    intent,
+    *,
+    result=None,
+    message=None,
+    awaiting_confirmation=False,
+    cancelled=False,
+):
+    """Display and speak controller responses."""
+
+    response = None
+
+    if message:
+        response = str(message)
+
+    elif cancelled:
+        response = "Operation cancelled."
+
+    elif awaiting_confirmation:
+        response = "Waiting for confirmation."
+
+    elif result is not None:
+        response = str(
+            getattr(result, "message", result)
+        )
+
+    elif intent is not None:
+        response = f"{intent.name} {intent.entities}"
+
+    if response:
+        print(f"\n[Geno] {response}")
+        speak(response)
+
+
+# =========================
+# Voice Mode
+# =========================
+
+def run_voice_mode(INPUT_AUDIO):
+    """Watch for an audio file, transcribe it, then delete it."""
+
+    INPUT_AUDIO = Path(INPUT_AUDIO)
+
+    print("[Geno] Voice mode started.")
+    print(f"[Geno] Watching: {INPUT_AUDIO}")
+
     while True:
         try:
-            line = input("> ")
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        line = line.strip()
-        if not line:
-            continue
-        controller.handle_text(line)
-        # Pump the state machine until it returns to IDLE (handles confirmations).
-        # In text mode each input line is a complete transcript, so no tick-based
-        # timeout is needed — just process confirmations immediately.
-        while controller.state != State.IDLE:
-            # Re-read the next line as the confirmation response.
-            try:
-                confirm_line = input("> ")
-            except (EOFError, KeyboardInterrupt):
-                print()
-                return 0
-            confirm_line = confirm_line.strip()
-            if not confirm_line:
+            # Check if audio file exists
+            if not INPUT_AUDIO.is_file():
+                time.sleep(CHECK_INTERVAL)
                 continue
-            controller.handle_transcript(confirm_line, require_wake_word=False)
-    return 0
+
+            # Convert audio to text
+            transcript = sound_to_text(str(INPUT_AUDIO))
+
+            # Delete audio file immediately after transcription
+            try:
+                delete_audio(str(INPUT_AUDIO))
+            except Exception:
+                log.exception("Audio deletion error")
+
+            # Process transcript
+            if not transcript or not transcript.strip():
+                return
+
+            print(f"\n[You] {transcript}")
+
+            if controller is not None:
+                controller.handle_text(transcript)
+            return
+
+        except KeyboardInterrupt:
+            print("\n[Geno] Shutting down...")
+            break
+
+        except FileNotFoundError:
+            continue
+
+        except Exception:
+            log.exception("Voice processing error")
+            time.sleep(CHECK_INTERVAL)
+# =========================
+# Text Mode
+# =========================
+
+def run_text_mode(controller):
+    """Receive commands from keyboard."""
+
+    print("[Geno] Text mode started.")
+    print("[Geno] Type 'exit' to quit.")
+
+    while True:
+        try:
+            text = input("\nYou: ").strip()
+
+            if text.lower() == "exit":
+                break
+
+            if text:
+                controller.handle_text(text)
+
+        except (KeyboardInterrupt, EOFError):
+            print("\n[Geno] Shutting down...")
+            break
 
 
-def run_voice_mode(config, no_tts: bool) -> int:
-    io = _VoiceIO(config, no_tts=no_tts)
-    parser = _make_parser(config)
+# =========================
+# Application Initialization
+# =========================
+
+def create_controller(config):
+    """Initialize and return GenoController."""
+
+    parser = make_parser(config)
+
     registry = build_default_registry()
-    confirm = ConfirmationManager(prompt=io.prompt, timeout=config.agent.confirm_timeout)
 
-    controller = GenoController(
+    return GenoController(
         config,
-        transcriber=io.transcriber,
         parser=parser,
-        speaker=io.speaker,
-        confirm=confirm,
         registry=registry,
-        audio_capture=io.audio,
-        get_transcript=io.get_transcript,
-        on_result=_on_result,
-        clock=time.monotonic,
+        on_result=on_result,
+        language=LANGUAGE,
     )
 
-    # Initial noise-profile pass.
-    print("🤫 Stay quiet for a couple of seconds while Geno samples room noise...")
-    io.audio.capture_noise_profile()
-    print("🎤 Listening for voice commands (speak directly or say 'hey geno <command>')...")
-    controller.run()
-    return 0
 
+# =========================
+# Main
+# =========================
 
-def main(argv=None) -> int:
-    arg_parser = argparse.ArgumentParser(description="Geno - voice-controlled Linux assistant")
-    arg_parser.add_argument("--text", action="store_true", help="keyboard/text mode")
-    arg_parser.add_argument("--no-tts", action="store_true", help="disable speech feedback")
+def main(argv=None):
+    global controller
+
+    arg_parser = argparse.ArgumentParser(
+        description="Geno - Voice-controlled assistant"
+    )
+
+    arg_parser.add_argument(
+        "--text",
+        action="store_true",
+        help="Run in text mode",
+    )
+
     args = arg_parser.parse_args(argv)
 
-    load_config()  # reads .env if present
+    # Load configuration
     config = load_config()
+
+    # Setup logging
     setup_logging(config.agent.log_level)
 
+    # Initialize controller
+    controller = create_controller(config)
+
+    # Start application
     if args.text:
-        return run_text_mode(config, args.no_tts)
-    return run_voice_mode(config, args.no_tts)
+        run_text_mode(controller)
+    else:
+        engine = Engine(run_voice_mode)
+        engine.start_streaming()
+
+    return 0
 
 
 if __name__ == "__main__":
     sys.exit(main())
-
