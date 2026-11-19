@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 
+from database import DatabaseManager
 # Agent components
 from geno.agent.langchain_agent import GenoLangChainAgent
 from geno.agent.registry import build_default_registry
