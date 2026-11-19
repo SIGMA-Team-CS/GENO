@@ -1,4 +1,8 @@
-"""Static CRUD operations for voice notes and reminders (`reminders`) table."""
+"""Static CRUD operations for voice notes and reminders (`reminders`) table.
+
+Fields: `id`, `title`, `description`, `due_time`, `is_completed`,
+`created_at`, `updated_at` (timestamps managed automatically by SQLite).
+"""
 
 from __future__ import annotations
 
@@ -10,6 +14,10 @@ except ImportError:
     from db_manager import DatabaseManager, utc_now_iso  # type: ignore[no-redef]
 
 _UNSET = object()
+
+_SELECT_COLUMNS = (
+    "id, title, description, due_time, is_completed, created_at, updated_at"
+)
 
 
 def _normalize_reminder(row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -29,32 +37,27 @@ class TaskManager:
     @staticmethod
     def create_reminder(
         title: str,
+        description: Optional[str] = None,
         due_time: Optional[str] = None,
         is_completed: bool = False,
-        created_at: Optional[str] = None,
     ) -> dict[str, Any]:
         """Insert a new reminder/voice note and return it as a dict."""
         cleaned_title = title.strip()
         if not cleaned_title:
             raise ValueError("title must be a non-empty string.")
 
-        created_timestamp = created_at or utc_now_iso()
         completed_flag = 1 if is_completed else 0
         with DatabaseManager.get_connection() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO reminders (title, due_time, is_completed, created_at)
+                INSERT INTO reminders (title, description, due_time, is_completed)
                 VALUES (?, ?, ?, ?)
                 """,
-                (cleaned_title, due_time, completed_flag, created_timestamp),
+                (cleaned_title, description, due_time, completed_flag),
             )
             reminder_id = cursor.lastrowid
             row = conn.execute(
-                """
-                SELECT id, title, due_time, is_completed, created_at
-                FROM reminders
-                WHERE id = ?
-                """,
+                f"SELECT {_SELECT_COLUMNS} FROM reminders WHERE id = ?",
                 (reminder_id,),
             ).fetchone()
         return _normalize_reminder(row)  # type: ignore[return-value]
@@ -67,11 +70,7 @@ class TaskManager:
         """Retrieve a single reminder by ID, or None if not found."""
         with DatabaseManager.get_connection() as conn:
             row = conn.execute(
-                """
-                SELECT id, title, due_time, is_completed, created_at
-                FROM reminders
-                WHERE id = ?
-                """,
+                f"SELECT {_SELECT_COLUMNS} FROM reminders WHERE id = ?",
                 (reminder_id,),
             ).fetchone()
         return _normalize_reminder(row)
@@ -84,9 +83,7 @@ class TaskManager:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         """List reminders with optional completion status filter and pagination."""
-        query = (
-            "SELECT id, title, due_time, is_completed, created_at FROM reminders"
-        )
+        query = f"SELECT {_SELECT_COLUMNS} FROM reminders"
         params: list[Any] = []
 
         if is_completed is not None:
@@ -119,8 +116,8 @@ class TaskManager:
         cutoff = before_time or utc_now_iso()
         with DatabaseManager.get_connection() as conn:
             rows = conn.execute(
-                """
-                SELECT id, title, due_time, is_completed, created_at
+                f"""
+                SELECT {_SELECT_COLUMNS}
                 FROM reminders
                 WHERE is_completed = 0
                   AND due_time IS NOT NULL
@@ -139,10 +136,14 @@ class TaskManager:
         reminder_id: int,
         *,
         title: Optional[str] = None,
+        description: Any = _UNSET,
         due_time: Any = _UNSET,
         is_completed: Optional[bool] = None,
     ) -> Optional[dict[str, Any]]:
-        """Update fields of a reminder. Pass `due_time=None` to clear due_time."""
+        """Update fields of a reminder. SQLite auto-updates `updated_at`.
+
+        Pass `description=None` or `due_time=None` to explicitly clear them.
+        """
         updates: list[str] = []
         params: list[Any] = []
 
@@ -152,6 +153,10 @@ class TaskManager:
                 raise ValueError("title must be a non-empty string.")
             updates.append("title = ?")
             params.append(cleaned_title)
+
+        if description is not _UNSET:
+            updates.append("description = ?")
+            params.append(description)
 
         if due_time is not _UNSET:
             updates.append("due_time = ?")
@@ -173,11 +178,7 @@ class TaskManager:
             if cursor.rowcount == 0:
                 return None
             row = conn.execute(
-                """
-                SELECT id, title, due_time, is_completed, created_at
-                FROM reminders
-                WHERE id = ?
-                """,
+                f"SELECT {_SELECT_COLUMNS} FROM reminders WHERE id = ?",
                 (reminder_id,),
             ).fetchone()
         return _normalize_reminder(row)

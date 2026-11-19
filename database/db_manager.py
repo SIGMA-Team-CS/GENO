@@ -1,12 +1,10 @@
 """Centralized SQLite database manager for GENO.
 
 Lifecycle:
-    1. Call `DatabaseManager.connect()` ONCE when the application starts
-       (already wired in `main.py`).
+    1. Call `DatabaseManager.connect()` ONCE when the application starts.
     2. Use any static CRUD method in `HistoryManager`, `UserPreferenceManager`,
        or `TaskManager` directly — they all reuse `DatabaseManager._connection`.
-    3. Call `DatabaseManager.close()` ONCE when the application shuts down
-       (already wired in `main.py`'s `finally:` block).
+    3. Call `DatabaseManager.close()` ONCE when the application shuts down.
 """
 
 from __future__ import annotations
@@ -21,32 +19,40 @@ from typing import Any, Iterator, Optional
 DEFAULT_DB_PATH: Path = Path.home() / ".local" / "share" / "geno" / "geno.db"
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
+    # ------------------------------------------------------------------
+    # Tables
+    # ------------------------------------------------------------------
     """
     CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        role TEXT NOT NULL,
-        content TEXT NOT NULL,
-        timestamp TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        user_request TEXT NOT NULL,
+        tools_used TEXT NOT NULL DEFAULT '[]',
+        ai_response TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
     """,
     """
-    CREATE INDEX IF NOT EXISTS idx_messages_timestamp
-    ON messages (timestamp);
+    CREATE INDEX IF NOT EXISTS idx_messages_created_at
+    ON messages (created_at);
     """,
     """
     CREATE TABLE IF NOT EXISTS preferences (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
-        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
     """,
     """
     CREATE TABLE IF NOT EXISTS reminders (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL,
+        description TEXT,
         due_time TEXT,
         is_completed INTEGER NOT NULL DEFAULT 0 CHECK (is_completed IN (0, 1)),
-        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
     """,
     """
@@ -57,12 +63,48 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_reminders_is_completed
     ON reminders (is_completed);
     """,
+    # ------------------------------------------------------------------
+    # Triggers to automatically maintain `updated_at` in SQLite
+    # ------------------------------------------------------------------
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_messages_updated_at
+    AFTER UPDATE ON messages
+    FOR EACH ROW
+    WHEN NEW.updated_at = OLD.updated_at
+    BEGIN
+        UPDATE messages
+        SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = OLD.id;
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_preferences_updated_at
+    AFTER UPDATE ON preferences
+    FOR EACH ROW
+    WHEN NEW.updated_at = OLD.updated_at
+    BEGIN
+        UPDATE preferences
+        SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE key = OLD.key;
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_reminders_updated_at
+    AFTER UPDATE ON reminders
+    FOR EACH ROW
+    WHEN NEW.updated_at = OLD.updated_at
+    BEGIN
+        UPDATE reminders
+        SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = OLD.id;
+    END;
+    """,
 )
 
 
 def utc_now_iso() -> str:
-    """Return the current UTC timestamp in ISO-8601 format."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """Return the current UTC timestamp in ISO-8601 format with milliseconds."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def dict_factory(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> dict[str, Any]:
@@ -105,14 +147,52 @@ class DatabaseManager:
             return cls._db_path
 
     @classmethod
+    def _table_columns(cls, connection: sqlite3.Connection, table_name: str) -> set[str]:
+        rows = connection.execute(f"PRAGMA table_info({table_name});").fetchall()
+        return {row["name"] for row in rows}
+
+    @classmethod
+    def _migrate_existing_tables(cls, connection: sqlite3.Connection) -> None:
+        """Upgrade older local GENO schemas cleanly if they already exist on disk."""
+        msg_cols = cls._table_columns(connection, "messages")
+        if msg_cols and "user_request" not in msg_cols:
+            connection.execute("DROP TABLE messages;")
+
+        pref_cols = cls._table_columns(connection, "preferences")
+        if pref_cols and "created_at" not in pref_cols:
+            connection.execute("ALTER TABLE preferences ADD COLUMN created_at TEXT;")
+            connection.execute(
+                """
+                UPDATE preferences
+                SET created_at = COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                WHERE created_at IS NULL;
+                """
+            )
+
+        rem_cols = cls._table_columns(connection, "reminders")
+        if rem_cols:
+            if "description" not in rem_cols:
+                connection.execute("ALTER TABLE reminders ADD COLUMN description TEXT;")
+            if "updated_at" not in rem_cols:
+                connection.execute("ALTER TABLE reminders ADD COLUMN updated_at TEXT;")
+                connection.execute(
+                    """
+                    UPDATE reminders
+                    SET updated_at = COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                    WHERE updated_at IS NULL;
+                    """
+                )
+
+    @classmethod
     def _create_tables(cls, connection: sqlite3.Connection) -> None:
         with connection:
+            cls._migrate_existing_tables(connection)
             for statement in _SCHEMA_STATEMENTS:
                 connection.execute(statement)
 
     @classmethod
     def connect(cls) -> sqlite3.Connection:
-        """Open the shared SQLite connection once and initialize all tables."""
+        """Open the shared SQLite connection once and initialize all tables & triggers."""
         with cls._lock:
             if cls._connection is None:
                 cls._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -131,7 +211,7 @@ class DatabaseManager:
 
     @classmethod
     def init_db(cls) -> Path:
-        """Ensure the database connection is open and all tables exist."""
+        """Ensure the database connection is open and all tables & triggers exist."""
         with cls._lock:
             connection = cls.connect()
             cls._create_tables(connection)

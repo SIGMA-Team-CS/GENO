@@ -1,13 +1,20 @@
-"""Static CRUD operations for user settings and facts (`preferences`) table."""
+"""Static CRUD operations for user settings and facts (`preferences`) table.
+
+`created_at` and `updated_at` are maintained automatically by SQLite defaults
+and the `trg_preferences_updated_at` trigger.
+"""
 
 from __future__ import annotations
 
 from typing import Any, Optional
 
 try:
-    from .db_manager import DatabaseManager, utc_now_iso
+    from .db_manager import DatabaseManager
 except ImportError:
-    from db_manager import DatabaseManager, utc_now_iso  # type: ignore[no-redef]
+    from db_manager import DatabaseManager  # type: ignore[no-redef]
+
+
+_SELECT_COLUMNS = "key, value, created_at, updated_at"
 
 
 class UserPreferenceManager:
@@ -27,18 +34,17 @@ class UserPreferenceManager:
         if not cleaned_key:
             raise ValueError("key must be a non-empty string.")
 
-        now = utc_now_iso()
         stored_value = str(value)
         with DatabaseManager.get_connection() as conn:
             conn.execute(
                 """
-                INSERT INTO preferences (key, value, updated_at)
-                VALUES (?, ?, ?)
+                INSERT INTO preferences (key, value)
+                VALUES (?, ?)
                 """,
-                (cleaned_key, stored_value, now),
+                (cleaned_key, stored_value),
             )
             row = conn.execute(
-                "SELECT key, value, updated_at FROM preferences WHERE key = ?",
+                f"SELECT {_SELECT_COLUMNS} FROM preferences WHERE key = ?",
                 (cleaned_key,),
             ).fetchone()
         return row  # type: ignore[return-value]
@@ -50,21 +56,19 @@ class UserPreferenceManager:
         if not cleaned_key:
             raise ValueError("key must be a non-empty string.")
 
-        now = utc_now_iso()
         stored_value = str(value)
         with DatabaseManager.get_connection() as conn:
             conn.execute(
                 """
-                INSERT INTO preferences (key, value, updated_at)
-                VALUES (?, ?, ?)
+                INSERT INTO preferences (key, value)
+                VALUES (?, ?)
                 ON CONFLICT(key) DO UPDATE SET
-                    value = excluded.value,
-                    updated_at = excluded.updated_at
+                    value = excluded.value
                 """,
-                (cleaned_key, stored_value, now),
+                (cleaned_key, stored_value),
             )
             row = conn.execute(
-                "SELECT key, value, updated_at FROM preferences WHERE key = ?",
+                f"SELECT {_SELECT_COLUMNS} FROM preferences WHERE key = ?",
                 (cleaned_key,),
             ).fetchone()
         return row  # type: ignore[return-value]
@@ -74,10 +78,10 @@ class UserPreferenceManager:
     # ------------------------------------------------------------------
     @staticmethod
     def get_preference(key: str) -> Optional[dict[str, Any]]:
-        """Retrieve a preference record (`key`, `value`, `updated_at`) or None."""
+        """Retrieve a preference record (`key`, `value`, `created_at`, `updated_at`) or None."""
         with DatabaseManager.get_connection() as conn:
             return conn.execute(
-                "SELECT key, value, updated_at FROM preferences WHERE key = ?",
+                f"SELECT {_SELECT_COLUMNS} FROM preferences WHERE key = ?",
                 (key,),
             ).fetchone()
 
@@ -92,7 +96,7 @@ class UserPreferenceManager:
         """Return all preference records ordered alphabetically by key."""
         with DatabaseManager.get_connection() as conn:
             return conn.execute(
-                "SELECT key, value, updated_at FROM preferences ORDER BY key ASC"
+                f"SELECT {_SELECT_COLUMNS} FROM preferences ORDER BY key ASC"
             ).fetchall()
 
     @staticmethod
@@ -108,22 +112,21 @@ class UserPreferenceManager:
     # ------------------------------------------------------------------
     @staticmethod
     def update_preference(key: str, value: Any) -> Optional[dict[str, Any]]:
-        """Update an existing preference's value. Returns updated dict or None."""
-        now = utc_now_iso()
+        """Update an existing preference's value. SQLite auto-updates `updated_at`."""
         stored_value = str(value)
         with DatabaseManager.get_connection() as conn:
             cursor = conn.execute(
                 """
                 UPDATE preferences
-                SET value = ?, updated_at = ?
+                SET value = ?
                 WHERE key = ?
                 """,
-                (stored_value, now, key),
+                (stored_value, key),
             )
             if cursor.rowcount == 0:
                 return None
             return conn.execute(
-                "SELECT key, value, updated_at FROM preferences WHERE key = ?",
+                f"SELECT {_SELECT_COLUMNS} FROM preferences WHERE key = ?",
                 (key,),
             ).fetchone()
 
