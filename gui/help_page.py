@@ -1,5 +1,5 @@
 
-        # وبنظبط ألوان السكرول (  في الملف الرئيسي center_frame اللي هو) parent بنمرر الـ  
+# وبنظبط ألوان السكرول (  في الملف الرئيسي center_frame اللي هو) parent بنمرر الـ  
 import customtkinter as ctk
 
 class HelpPage(ctk.CTkScrollableFrame):
@@ -39,8 +39,8 @@ class HelpPage(ctk.CTkScrollableFrame):
         self.create_help_card(badge_text="CONTROLS & PRIVACY",
                               title_text="Shortcuts & Audio Processing",
                               items_list=[
-                                            ("Spacebar / Center Orb", "Toggle voice listening between active and paused modes"),
-                                            ("Local Processing", "All voice recognition runs locally on your Linux machine")
+                                            ('"Spacebar / Center Orb"', "Toggle voice listening between active and paused modes"),
+                                            ('"Local Processing"', "All voice recognition runs locally on your Linux machine")
                                          ]
                                          )
 

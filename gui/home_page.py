@@ -4,9 +4,14 @@ import tkinter as tk
 import customtkinter as ctk
 from PIL import Image
 from help_page import HelpPage
+from terminal_page import TerminalPage
+from history_page import HistoryPage
+from settings_page import SettingsPage
+
 # =====================================================================
 # 1. إعدادات المظهر والنافذة (Window Setup)
 # =====================================================================
+
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("dark-blue")
 
@@ -51,7 +56,7 @@ def load_safe_icon(path, size=(20, 20)):
 # 3. الدوال التفاعلية (Functions & Logic)
 # =====================================================================
 
-pages = {}  #  (home, help, settings, history, terminal)قاموس هيشيل كل صفحات البرنامج 
+pages = {}
 
 def switch_sidebar_tab(selected_name):
     """بتنور الزرار في السايد بار وبتبدل الصفحة المعروضة في نص الشاشة"""
@@ -63,17 +68,69 @@ def switch_sidebar_tab(selected_name):
             btn.configure(fg_color="transparent", text_color="#6E6E77")
             sidebar_indicators[name].configure(fg_color="transparent")
 
-    # لو الصفحة المطلوبة متسجلة في القاموس، اخفي كل الصفحات التانية واظهرها هي
-    if selected_name in pages:
-        for page_name, frame in pages.items():
-            if page_name == selected_name:
-                if page_name == "home":
-                    frame.place(relx=0.5, rely=0.5, anchor="center")
+        # لو الصفحة المطلوبة متسجلة في القاموس، اخفي كل الصفحات التانية واظهرها هي
+        if selected_name in pages:
+            for page_name, frame in pages.items():
+                if page_name == selected_name:
+                    if page_name == "home":
+                        frame.place(relx=0.5, rely=0.5, anchor="center")
+                    else:
+                        # تحديث صفحة الهيستوري كل ما تفتحها عشان تعرض أحدث أوامر
+                        if page_name == "history":
+                            pages["history"].destroy()
+                            pages["history"] = HistoryPage(center_frame, app)
+                            pages["history"].pack(fill="both", expand=True)
+                            continue
+                        frame.pack(fill="both", expand=True)
                 else:
-                    frame.pack(fill="both", expand=True, padx=32, pady=20)
-            else:
-                frame.place_forget()
-                frame.pack_forget()
+                    frame.place_forget()
+                    frame.pack_forget()
+    
+# =====================================================================
+#   بالنافذة الرئيسية(Terminal, History, Settings) ربط دوال الصفحات   
+# =====================================================================
+app.command_history = []  # Historyقائمة لحفظ سجل الأوامر لصفحة 
+def _write_boot_log():
+    if hasattr(app, "terminal_log_box"):
+        app.terminal_log_box.configure(state="normal")
+        app.terminal_log_box.insert("end", "[GENO OS] Voice & CLI Subsystem Initialized...\n", "ok")
+        app.terminal_log_box.insert("end", "Type a command below or click a quick chip above.\n\n", "dim")
+        app.terminal_log_box.configure(state="disabled")
+
+def run_command(cmd):
+    cmd = cmd.strip()
+    if not cmd:
+        return
+    # تسجيل الأمر في الهيستوري
+    app.command_history.append(f"> {cmd}")
+    
+    # طباعة الأمر في شاشة التيرمينال
+    if hasattr(app, "terminal_log_box"):
+        app.terminal_log_box.configure(state="normal")
+        app.terminal_log_box.insert("end", f"geno › {cmd}\n", "text")
+        app.terminal_log_box.insert("end", f"  ✔ Executing: {cmd}...\n\n", "muted")
+        app.terminal_log_box.see("end")
+        app.terminal_log_box.configure(state="disabled")
+    
+    # تحديث شاشة الهوم الرئيسية لو الأمر جالها
+    select_command(f'"{cmd}"')
+
+def submit_terminal_command(event=None):
+    if hasattr(app, "terminal_entry"):
+        cmd = app.terminal_entry.get()
+        app.terminal_entry.delete(0, "end")
+        run_command(cmd)
+
+def on_theme_change(new_mode):
+    # تقدر تربط تغيير ألوان الهيدر والسايد بار هنا مستقبلاً لو حبيت تدعم الـ Light Mode
+    pass
+
+#  ربط الدوال بـ app عشان ملفات صاحبك تشوفها وتشتغل بيها علطول
+app._write_boot_log = _write_boot_log
+app.run_command = run_command
+app.submit_terminal_command = submit_terminal_command
+app.on_theme_change = on_theme_change  
+
 
 
 def toggle_listening():
@@ -486,6 +543,9 @@ for cmd in ['"Open Firefox"', '"Read this screen"', '"What time is it?"']:
 
 pages["home"] = inner_center
 pages["help"] = HelpPage(center_frame)
+pages["history"] = HistoryPage(center_frame, app)
+pages["terminal"] = TerminalPage(center_frame, app)
+pages["settings"] = SettingsPage(center_frame, app)
 
 # =====================================================================
 # 8. ربط الكيبورد وتشغيل النظام
