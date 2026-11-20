@@ -38,8 +38,9 @@ async def say(text: str, language: str) -> str:
     tts = edge_tts.Communicate(
         text,
         voice,
-        rate="-10%",
-        pitch="-20Hz"
+         rate="-10%",
+                pitch="-20Hz" 
+
     )
 
     output_file = "audio.mp3"

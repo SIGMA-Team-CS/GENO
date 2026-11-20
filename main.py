@@ -13,6 +13,7 @@ import logging
 import sys
 import time
 from pathlib import Path
+import re
 
 # Agent components
 from geno.agent.langchain_agent import GenoLangChainAgent
@@ -31,6 +32,7 @@ from geno.audio_ai.audio_convert import (
     say,
     delete_audio,
 )
+
 from audio.player import Player
 from audio.engine import Engine
 
@@ -45,7 +47,7 @@ log = logging.getLogger("geno")
 # Configuration
 # =========================
 
-controller=None
+controller = None
 
 LANGUAGE = "ar"
 
@@ -57,14 +59,32 @@ CHECK_INTERVAL = 0.5
 # =========================
 
 def make_parser(config):
-    """Create the LLM parser and its agent."""
+    """Create one shared LLM agent and parser."""
 
     agent = GenoLangChainAgent(config.llm)
 
-    return LLMIntentParser(
+    parser = LLMIntentParser(
         config.llm,
         agent=agent,
     )
+
+    return parser
+
+
+# =========================
+# Language Detection
+# =========================
+
+def get_current_language() -> str:
+    """Get the language detected for the current request."""
+
+    if controller is not None:
+        language = controller.current_language
+
+        if language in ("ar", "en"):
+            return language
+
+    return LANGUAGE
 
 
 # =========================
@@ -72,32 +92,44 @@ def make_parser(config):
 # =========================
 
 def speak(text: str):
-    """Convert text to audio, play it, then delete the audio file."""
+    """Generate and play speech using the detected language."""
 
     if not text:
         return
 
     audio_path = None
 
+    language = get_current_language()
+
     try:
-        # Convert text to an audio file
-        audio_path = asyncio.run(say(text, LANGUAGE))
+        while True:
+            try:
+              text=re.sub(r'[^\w\s]','',text)
+              audio_path = asyncio.run(
+            say(text, language)
+               )
+              if audio_path :
+                  break
+            except Exception as e:
+                log.warning(f"tts faild: {e}")
+            time.sleep(1)      
 
         if not audio_path:
             log.warning("TTS did not return an audio path.")
             return
-        player=Player()
-        # Play generated audio
-        player.play_file(audio_path)
 
+        player = Player()
+
+        player.play_file(audio_path)
+        delete_audio(audio_path)
     except Exception:
         log.exception("Audio playback error")
 
     finally:
-        # Delete audio file after playback
         if audio_path:
             try:
                 delete_audio(audio_path)
+
             except Exception:
                 log.exception("Audio deletion error")
 
@@ -114,30 +146,27 @@ def on_result(
     awaiting_confirmation=False,
     cancelled=False,
 ):
-    """Display and speak controller responses."""
+    """
+    Display and speak LLM-generated responses.
 
-    response = None
+    No hardcoded conversational or execution responses.
+    """
 
-    if message:
-        response = str(message)
-
-    elif cancelled:
-        response = "Operation cancelled."
-
-    elif awaiting_confirmation:
-        response = "Waiting for confirmation."
-
-    elif result is not None:
-        response = str(
-            getattr(result, "message", result)
+    if not message:
+        log.warning(
+            "No LLM-generated response received for intent: %s",
+            getattr(intent, "name", "unknown"),
         )
+        return
 
-    elif intent is not None:
-        response = f"{intent.name} {intent.entities}"
+    response = str(message).strip()
 
-    if response:
-        print(f"\n[Geno] {response}")
-        speak(response)
+    if not response:
+        return
+
+    print(f"\n[Geno] {response}")
+
+    speak(response)
 
 
 # =========================
@@ -145,7 +174,7 @@ def on_result(
 # =========================
 
 def run_voice_mode(INPUT_AUDIO):
-    """Watch for an audio file, transcribe it, then delete it."""
+    """Watch for audio, transcribe it and process the transcript."""
 
     INPUT_AUDIO = Path(INPUT_AUDIO)
 
@@ -154,35 +183,43 @@ def run_voice_mode(INPUT_AUDIO):
 
     while True:
         try:
-            # Check if audio file exists
+
+            # Wait for audio file.
             if not INPUT_AUDIO.is_file():
-                time.sleep(CHECK_INTERVAL)
-                continue
+               time.sleep(CHECK_INTERVAL)
+               continue
 
-            # Convert audio to text
-            transcript = sound_to_text(str(INPUT_AUDIO))
+            # Convert audio to text.
+            transcript = sound_to_text(
+                str(INPUT_AUDIO)
+            )
 
-            # Delete audio file immediately after transcription
+            # Delete audio after transcription.
             try:
                 delete_audio(str(INPUT_AUDIO))
-            except Exception:
-                log.exception("Audio deletion error")
 
-            # Process transcript
+            except Exception:
+                #log.exception("Audio deletion error")
+
+
+            # Ignore empty transcripts without stopping voice mode.
             if not transcript or not transcript.strip():
-                return
+                continue
 
             print(f"\n[You] {transcript}")
 
+            # Send transcript to controller.
             if controller is not None:
                 controller.handle_text(transcript)
-            return
+
+            # Stop after one test request.
 
         except KeyboardInterrupt:
             print("\n[Geno] Shutting down...")
             break
 
         except FileNotFoundError:
+            time.sleep(CHECK_INTERVAL)
             continue
 
         except Exception:
@@ -200,6 +237,7 @@ def run_text_mode(controller):
 
     while True:
         try:
+
             text = input("\nYou: ").strip()
 
             if text.lower() == "exit":
@@ -218,11 +256,16 @@ def run_text_mode(controller):
 # =========================
 
 def create_controller(config):
-    """Initialize and return GenoController."""
+    """Initialize and connect all Geno components."""
 
+    # Create parser and shared agent.
     parser = make_parser(config)
 
+    # Build desktop action registry.
     registry = build_default_registry()
+
+    # Use the exact same agent instance.
+    agent = parser.agent
 
     return GenoController(
         config,
@@ -230,6 +273,7 @@ def create_controller(config):
         registry=registry,
         on_result=on_result,
         language=LANGUAGE,
+        agent=agent,
     )
 
 
@@ -241,7 +285,7 @@ def main(argv=None):
     global controller
 
     arg_parser = argparse.ArgumentParser(
-        description="Geno - Voice-controlled assistant"
+        description="Geno - Bilingual AI Desktop Assistant"
     )
 
     arg_parser.add_argument(
@@ -252,22 +296,25 @@ def main(argv=None):
 
     args = arg_parser.parse_args(argv)
 
-    # Load configuration
+    # Load configuration.
     config = load_config()
 
-    # Setup logging
+    # Setup logging.
     setup_logging(config.agent.log_level)
 
-    # Initialize controller
+    # Initialize controller and shared LLM agent.
     controller = create_controller(config)
 
-    # Start application
+    # Start application.
     if args.text:
-        run_text_mode(controller)
-    else:
-        engine = Engine(run_voice_mode)
-        engine.start_streaming()
 
+        run_text_mode(controller)
+
+    else:
+
+        engine = Engine(run_voice_mode)
+
+        engine.start_streaming()
     return 0
 
 

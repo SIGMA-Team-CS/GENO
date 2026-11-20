@@ -6,16 +6,17 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
+from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_BASE_URL = "https://api.groq.com"
 
 
 @dataclass(frozen=True)
 class LLMConfig:
-    base_url: str = "https://api.openai.com/v1"
-    model: str = "gpt-4o-mini"
+    base_url: str = "https://api.groq.com"
+    model: str = "openai/gpt-oss-120b"
     api_key: str = ""
     temperature: float = 0.0
     timeout: float = 20.0
@@ -87,14 +88,13 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
 
     if env is None:
         load_env_file()
+        load_dotenv(".env.example")
         env = os.environ
-
     api_key = (
-        env.get("GENO_LLM_API_KEY")
+        os.getenv("GENO_LLM_API_KEY")
         or env.get("OPENROUTER_API_KEY")
         or env.get("OPENAI_API_KEY", "")
     ).strip()
-
     raw_base_url = env.get("GENO_LLM_BASE_URL", "").strip()
 
     if raw_base_url:
@@ -110,7 +110,7 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         api_key=api_key,
         temperature=_get_float(env, "GENO_LLM_TEMPERATURE", 0.0),
         timeout=_get_float(env, "GENO_LLM_TIMEOUT", 20.0),
-        max_tokens=_get_int(env, "GENO_LLM_MAX_TOKENS", 200),
+        max_tokens=_get_int(env, "GENO_LLM_MAX_TOKENS", 800),
     )
 
     agent = AgentConfig(
@@ -124,3 +124,4 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
     )
 
     return Config(llm=llm, agent=agent)
+load_config()
