@@ -174,57 +174,25 @@ def on_result(
 # =========================
 
 def run_voice_mode(INPUT_AUDIO):
-    """Watch for audio, transcribe it and process the transcript."""
+    """Transcribe a single recorded audio file and process the transcript."""
+    audio_path = Path(INPUT_AUDIO)
+    if not audio_path.is_file():
+        return
 
-    INPUT_AUDIO = Path(INPUT_AUDIO)
-
-    print("[Geno] Voice mode started.")
-    print(f"[Geno] Watching: {INPUT_AUDIO}")
-
-    while True:
-        try:
-
-            # Wait for audio file.
-            if not INPUT_AUDIO.is_file():
-               time.sleep(CHECK_INTERVAL)
-               continue
-
-            # Convert audio to text.
-            transcript = sound_to_text(
-                str(INPUT_AUDIO)
-            )
-
-            # Delete audio after transcription.
-            try:
-                delete_audio(str(INPUT_AUDIO))
-
-            except Exception:
-                #log.exception("Audio deletion error")
-
-
-            # Ignore empty transcripts without stopping voice mode.
-            if not transcript or not transcript.strip():
-                continue
-
+    try:
+        transcript = sound_to_text(str(audio_path))
+        if transcript and transcript.strip():
             print(f"\n[You] {transcript}")
-
-            # Send transcript to controller.
             if controller is not None:
                 controller.handle_text(transcript)
-
-            # Stop after one test request.
-
-        except KeyboardInterrupt:
-            print("\n[Geno] Shutting down...")
-            break
-
-        except FileNotFoundError:
-            time.sleep(CHECK_INTERVAL)
-            continue
-
+    except Exception:
+        log.exception("Voice processing error")
+    finally:
+        try:
+            delete_audio(str(audio_path))
         except Exception:
-            log.exception("Voice processing error")
-            time.sleep(CHECK_INTERVAL)
+            log.exception("Audio deletion error")
+            
 # =========================
 # Text Mode
 # =========================
