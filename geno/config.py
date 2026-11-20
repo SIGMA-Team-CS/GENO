@@ -15,7 +15,7 @@ OPENROUTER_BASE_URL = "https://api.groq.com"
 
 @dataclass(frozen=True)
 class LLMConfig:
-    base_url: str = "https://api.groq.com"
+    base_url: str = "https://api.groq.com/openai/v1"
     model: str = "openai/gpt-oss-120b"
     api_key: str = ""
     temperature: float = 0.0

@@ -15,7 +15,7 @@ from langchain_core.messages import (
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
-from langchain_groq import ChatGroq
+from langchain_openai import ChatOpenAI
 
 from geno.agent.tools import get_langchain_tools
 from geno.config import LLMConfig
@@ -92,10 +92,10 @@ IMPORTANT:
 """
 
 
-def build_chat_model(config: LLMConfig) -> ChatGroq:
+def build_chat_model(config: LLMConfig) -> ChatOpenAI:
     """Create the configured Groq chat model."""
 
-    return ChatGroq(
+    return ChatOpenAI(
         model=config.model,
         api_key=config.api_key or "not-configured",
         base_url=config.base_url.rstrip("/"),
