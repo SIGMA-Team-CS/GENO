@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-OPENROUTER_BASE_URL = "https://api.groq.com"
+OPENROUTER_BASE_URL = "https://api.groq.com/openai/v1"
 
 
 @dataclass(frozen=True)
