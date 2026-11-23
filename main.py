@@ -16,9 +16,11 @@ from pathlib import Path
 import re
 
 # Agent components
+import database.link_db_with_ai
 from geno.agent.langchain_agent import GenoLangChainAgent
 from geno.agent.registry import build_default_registry
 from geno.agent.controller import GenoController
+
 
 # Configuration
 from geno.config import load_config
@@ -178,7 +180,6 @@ def run_voice_mode(INPUT_AUDIO):
     audio_path = Path(INPUT_AUDIO)
     if not audio_path.is_file():
         return
-
     try:
         transcript = sound_to_text(str(audio_path))
         if transcript and transcript.strip():
@@ -269,7 +270,6 @@ def main(argv=None):
 
     # Setup logging.
     setup_logging(config.agent.log_level)
-
     # Initialize controller and shared LLM agent.
     controller = create_controller(config)
 
@@ -281,7 +281,6 @@ def main(argv=None):
     else:
 
         engine = Engine(run_voice_mode)
-
         engine.start_streaming()
     return 0
 

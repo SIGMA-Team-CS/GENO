@@ -40,7 +40,7 @@ class GenoController:
         self.registry = registry
         self.on_result = on_result
 
-        # LangChain agent responsible for all user-facing responses.
+        # LangChain agent responsible for all user-facing responses and memory.
         self.agent = agent or getattr(parser, "agent", None)
 
         self.confirm = ConfirmationHandler()
@@ -52,6 +52,33 @@ class GenoController:
         self.current_intents: list[Intent] = []
 
         self.current_language = language
+
+    def _record_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        executed_records: Optional[list[dict[str, Any]]] = None,
+    ) -> None:
+        """Persist a completed turn into the agent's temporary memory if available."""
+
+        if not user_text or not assistant_text or self.agent is None:
+            return
+
+        save_fn = getattr(self.agent, "_save_to_memory", None)
+        if not callable(save_fn):
+            return
+
+        try:
+            save_fn(
+                user_text,
+                assistant_text,
+                executed_records=executed_records,
+            )
+        except TypeError:
+            # Fallback if a custom/older agent only accepts (user_text, assistant_text)
+            save_fn(user_text, assistant_text)
+        except Exception:
+            log.exception("Failed to record turn into agent memory")
 
     def handle_text(self, text: str) -> None:
 
@@ -107,6 +134,8 @@ class GenoController:
         if not self.command_text:
             return
 
+        user_prompt = self.command_text
+
         try:
             parsed = self.parser.parse(self.command_text)
 
@@ -121,6 +150,7 @@ class GenoController:
             )
 
             self.on_result(None, message=response)
+            self._record_turn(user_prompt, response)
             self._reset()
             return
 
@@ -153,6 +183,7 @@ class GenoController:
                 message=response,
             )
 
+            self._record_turn(user_prompt, response)
             self._reset()
             return
 
@@ -172,6 +203,7 @@ class GenoController:
                 message=response,
             )
 
+            self._record_turn(user_prompt, response)
             self._reset()
             return
 
@@ -196,6 +228,7 @@ class GenoController:
                 message=response,
             )
 
+            self._record_turn(user_prompt, response)
             self._reset()
             return
 
@@ -247,6 +280,7 @@ class GenoController:
             self._reset()
             return
 
+        user_prompt = self.command_text or text
         decision = self.confirm.interpret(text)
 
         if decision == ConfirmationResult.YES:
@@ -254,7 +288,9 @@ class GenoController:
             # Copy and reset state before executing so actions run strictly once.
             intents_to_run = list(self.current_intents)
             self._reset()
+            self.command_text = user_prompt
             self._run_actions(intents_to_run)
+            self.command_text = ""
 
         elif decision == ConfirmationResult.NO:
 
@@ -274,6 +310,7 @@ class GenoController:
                 message=response,
             )
 
+            self._record_turn(user_prompt, response)
             log.info("user cancelled the requested actions")
             self._reset()
 
@@ -299,7 +336,9 @@ class GenoController:
     def _run_actions(self, intents: list[Intent]) -> None:
         """Execute multiple actions sequentially, once each."""
 
+        user_prompt = self.command_text
         results: list[dict[str, Any]] = []
+        executed_records: list[dict[str, Any]] = []
 
         for index, intent in enumerate(intents, start=1):
 
@@ -320,10 +359,16 @@ class GenoController:
             handler = self.registry.get(intent.name)
 
             if handler is None:
-                results.append({
+                err_entry = {
                     "action": intent.name,
                     "status": "failed",
                     "error": "No registered handler exists.",
+                }
+                results.append(err_entry)
+                executed_records.append({
+                    "tool": intent.name,
+                    "arguments": intent.entities,
+                    "status": "failed",
                 })
                 continue
 
@@ -334,6 +379,11 @@ class GenoController:
                     "action": intent.name,
                     "status": "success",
                     "result": repr(result),
+                })
+                executed_records.append({
+                    "tool": intent.name,
+                    "arguments": intent.entities,
+                    "status": "success",
                 })
 
                 log.info(
@@ -354,6 +404,11 @@ class GenoController:
                     "status": "failed",
                     "error": f"Invalid parameters: {exc}",
                 })
+                executed_records.append({
+                    "tool": intent.name,
+                    "arguments": intent.entities,
+                    "status": "failed",
+                })
 
             except Exception as exc:
                 log.exception(
@@ -365,6 +420,11 @@ class GenoController:
                     "action": intent.name,
                     "status": "failed",
                     "error": f"Execution failed: {exc}",
+                })
+                executed_records.append({
+                    "tool": intent.name,
+                    "arguments": intent.entities,
+                    "status": "failed",
                 })
 
         # Let the AI generate the final response for all actions.
@@ -381,6 +441,12 @@ class GenoController:
             callback_intent,
             result=results,
             message=response,
+        )
+
+        self._record_turn(
+            user_prompt,
+            response,
+            executed_records=executed_records,
         )
 
     def _reset(self) -> None:

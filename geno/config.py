@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-OPENROUTER_BASE_URL = "https://api.groq.com"
+OPENROUTER_BASE_URL = "https://api.groq.com/openai/v1"
 
 
 @dataclass(frozen=True)
@@ -110,7 +110,7 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         api_key=api_key,
         temperature=_get_float(env, "GENO_LLM_TEMPERATURE", 0.0),
         timeout=_get_float(env, "GENO_LLM_TIMEOUT", 20.0),
-        max_tokens=_get_int(env, "GENO_LLM_MAX_TOKENS", 800),
+        max_tokens=_get_int(env, "GENO_LLM_MAX_TOKENS", 900),
     )
 
     agent = AgentConfig(

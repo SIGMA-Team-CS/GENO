@@ -31,15 +31,22 @@ LANGUAGE:
 - Support Arabic and English.
 - Always respond in the user's language.
 - For mixed-language requests, use the dominant language.
-- Arabic responses MUST use full Tashkeel on all Arabic words.
+- STRICT ARABIC DIACRITICS RULE: Whenever your response is in Arabic, you MUST apply full, accurate Tashkeel (diacritics: فتحة، ضمة، كسرة، سكون، شدة، تنوين) on EVERY SINGLE Arabic word without exception. Unvocalized Arabic text is strictly forbidden.
 - Use natural, grammatically correct language.
-- Keep responses short and clear.
+- Keep responses very brief: strictly around 20 words or fewer.
 - Never force English into an Arabic conversation.
+
+INPUT INTERPRETATION & CORRECTION:
+- Do not take voice-to-text transcripts or phrasing literally when typos, misheard words, or speech errors are obvious.
+- Infer the user's intended meaning and normalize/correct the target entity or command silently before acting.
+- Do not lecture or point out spelling/speech mistakes unless clarification is genuinely needed.
+- If the intent or target remains genuinely ambiguous after correction, ask a brief clarifying question instead of guessing.
 
 OUTPUT FORMATTING:
 - NEVER use emojis or emoticons in responses.
 - Respond using plain text only.
 - Do not add decorative symbols or emoji to greetings, confirmations, or explanations.
+- Before outputting any Arabic response, verify that every single word has full Tashkeel; never output plain unvocalized Arabic.
 
 CONVERSATION:
 - You are a conversational AI assistant, not just an intent classifier.
@@ -50,7 +57,12 @@ CONVERSATION:
 - Never return JSON for normal conversation.
 - Never call tools unnecessarily.
 
-TOOLS:
+CAPABILITIES & TOOLS:
+- Inspect only the tools currently registered and available in your tool declarations.
+- When asked about your capabilities, features, or what you can do, state only what your actual registered tools support.
+- NEVER claim capabilities, actions, or tools that are not present in your registered tools.
+- If the user asks you to do something you cannot do or that is not supported by your registered tools, state clearly and directly that you cannot do it.
+- Do not pretend an unsupported action was done, do not invent workarounds, and do not suggest nonexistent tools.
 - Use only registered tools and their actual schemas.
 - Execute tools only when the user requests a supported action.
 - Never invent tool names, arguments, or execution results.
@@ -107,7 +119,7 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
 
 
 class GenoLangChainAgent:
-    """Bilingual LangChain agent with multi-turn tool execution loop."""
+    """Bilingual LangChain agent with unlimited temporary session memory."""
 
     def __init__(
         self,
@@ -115,6 +127,7 @@ class GenoLangChainAgent:
         *,
         llm: Optional[Runnable] = None,
         tools: Optional[List[BaseTool]] = None,
+        max_history_messages: Optional[int] = None,
     ):
         self.config = config
 
@@ -136,6 +149,82 @@ class GenoLangChainAgent:
         self._base_llm = llm
         self._model = None
         self._chain: Optional[Runnable] = None
+
+        # Temporary session memory in RAM only: unlimited when max_history_messages is None
+        self.chat_history: List[Any] = []
+        if max_history_messages is None:
+            self.max_history_messages: Optional[int] = None
+        else:
+            even_limit = max(2, max_history_messages - (max_history_messages % 2))
+            self.max_history_messages = even_limit
+
+    def _format_tool_context(
+        self,
+        executed_records: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
+        """Build a compact, non-raw summary of executed tools for memory."""
+
+        if not executed_records:
+            return ""
+
+        summaries: List[str] = []
+        for record in executed_records:
+            tool_name = record.get("tool", "unknown")
+            args = record.get("arguments") or {}
+            status = record.get("status", "unknown")
+            target = args.get("app_name") or args.get("name") or args.get("app")
+            if target:
+                summaries.append(f"{tool_name}({target}): {status}")
+            else:
+                summaries.append(f"{tool_name}: {status}")
+
+        return f" [Context actions: {', '.join(summaries)}]"
+
+    def _save_to_memory(
+        self,
+        user_text: str,
+        assistant_text: str,
+        executed_records: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        """Save the current conversation turn for the active session only."""
+
+        clean_user = user_text.strip()
+        clean_assistant = assistant_text.strip()
+
+        if not clean_user or not clean_assistant:
+            return
+
+        memory_assistant_text = (
+            f"{clean_assistant}{self._format_tool_context(executed_records)}"
+        )
+
+        self.chat_history.extend([
+            HumanMessage(content=clean_user),
+            AIMessage(content=memory_assistant_text),
+        ])
+
+        if (
+            self.max_history_messages is not None
+            and len(self.chat_history) > self.max_history_messages
+        ):
+            self.chat_history = self.chat_history[-self.max_history_messages :]
+
+    def get_history(self) -> List[Dict[str, str]]:
+        """Return a read-only view of the current temporary memory."""
+
+        return [
+            {
+                "role": "user" if isinstance(msg, HumanMessage) else "assistant",
+                "content": str(msg.content),
+            }
+            for msg in self.chat_history
+        ]
+
+    def clear_memory(self) -> None:
+        """Clear temporary conversation memory."""
+
+        self.chat_history.clear()
+        log.info("Conversation memory cleared.")
 
     @property
     def model(self):
@@ -179,7 +268,9 @@ class GenoLangChainAgent:
         """Invoke the LLM chain with plain text or an existing message list."""
 
         if isinstance(text_or_messages, str):
-            messages: List[Any] = [HumanMessage(content=text_or_messages)]
+            messages: List[Any] = [
+                HumanMessage(content=text_or_messages)
+            ]
         else:
             messages = list(text_or_messages)
 
@@ -227,6 +318,7 @@ class GenoLangChainAgent:
                         parts.append(str(text))
                 elif isinstance(item, str) and item.strip():
                     parts.append(item.strip())
+
             return " ".join(parts).strip()
 
         return str(content).strip() if content else ""
@@ -241,9 +333,8 @@ class GenoLangChainAgent:
         Iterative tool loop:
         1. Invoke LLM with current messages.
         2. If tool_calls exist, append AIMessage, execute each tool,
-           append ToolMessage with result, and repeat so the LLM can inspect
-           results and call additional tools if needed.
-        3. Once no tool_calls remain, return (final_text, executed_records).
+           append ToolMessage with result, and repeat.
+        3. Once no tool_calls remain, return final response.
         """
 
         messages: List[Any] = list(initial_messages)
@@ -252,22 +343,34 @@ class GenoLangChainAgent:
 
         while step < max_steps:
             step += 1
-            response = self.chain.invoke({"messages": messages})
+
+            response = self.chain.invoke({
+                "messages": messages
+            })
 
             if not isinstance(response, AIMessage):
-                return self._extract_text_content(response), executed_records
+                return (
+                    self._extract_text_content(response),
+                    executed_records,
+                )
 
             tool_calls = getattr(response, "tool_calls", None) or []
 
             if not tool_calls:
-                final_text = self._extract_text_content(response.content)
+                final_text = self._extract_text_content(
+                    response.content
+                )
                 return final_text, executed_records
 
             messages.append(response)
 
-            for index, tool_call in enumerate(tool_calls, start=1):
+            for index, tool_call in enumerate(
+                tool_calls,
+                start=1,
+            ):
                 tool_name = str(tool_call.get("name", ""))
                 tool_args = dict(tool_call.get("args") or {})
+
                 call_id = str(
                     tool_call.get("id") or f"call_{step}_{index}"
                 )
@@ -282,6 +385,7 @@ class GenoLangChainAgent:
                         },
                         ensure_ascii=False,
                     )
+
                     executed_records.append(
                         {
                             "step": step,
@@ -292,19 +396,36 @@ class GenoLangChainAgent:
                             "error": "Unknown tool.",
                         }
                     )
+
                 else:
-                    raw_result = self.execute_tool(tool_name, tool_args)
-                    status = "success" if raw_result is not None else "failed"
+                    raw_result = self.execute_tool(
+                        tool_name,
+                        tool_args,
+                    )
+
+                    status = (
+                        "success"
+                        if raw_result is not None
+                        else "failed"
+                    )
+
                     payload = {
                         "tool": tool_name,
                         "arguments": tool_args,
                         "status": status,
                         "result": raw_result,
                     }
-                    if raw_result is None:
-                        payload["error"] = "Tool execution returned None."
 
-                    tool_output = json.dumps(payload, ensure_ascii=False)
+                    if raw_result is None:
+                        payload["error"] = (
+                            "Tool execution returned None."
+                        )
+
+                    tool_output = json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                    )
+
                     executed_records.append(
                         {
                             "step": step,
@@ -330,7 +451,11 @@ class GenoLangChainAgent:
                     )
                 )
 
-        log.warning("Reached max tool loop steps (%d)", max_steps)
+        log.warning(
+            "Reached max tool loop steps (%d)",
+            max_steps,
+        )
+
         return "", executed_records
 
     def generate_response(
@@ -347,15 +472,18 @@ class GenoLangChainAgent:
 
         messages: List[Any] = [
             SystemMessage(content=AGENT_SYSTEM_PROMPT),
+            *self.chat_history,
             HumanMessage(content=user_text),
         ]
 
         lang_hint = ""
+
         if language == "ar":
             lang_hint = (
                 "Respond ONLY in Arabic with full Tashkeel "
                 "(plain text, no emojis). "
             )
+
         elif language == "en":
             lang_hint = (
                 "Respond ONLY in English (plain text, no emojis). "
@@ -364,6 +492,7 @@ class GenoLangChainAgent:
         if ai_message is not None and tool_messages:
             messages.append(ai_message)
             messages.extend(tool_messages)
+
             messages.append(
                 HumanMessage(
                     content=(
@@ -374,6 +503,7 @@ class GenoLangChainAgent:
                     )
                 )
             )
+
         elif tool_name is not None:
             messages.append(
                 HumanMessage(
@@ -396,7 +526,9 @@ class GenoLangChainAgent:
                 type(response).__name__,
             )
 
-            result = self._extract_text_content(response.content)
+            result = self._extract_text_content(
+                response.content
+            )
 
             if not result:
                 log.error(
@@ -412,18 +544,40 @@ class GenoLangChainAgent:
                 "Failed to generate final LLM response"
             )
             return ""
+
     def process(self, text: str) -> str:
-        """Execute full iterative tool loop and return final response."""
+        """Execute full iterative tool loop with temporary memory."""
+
+        executed_records: List[Dict[str, Any]] = []
 
         try:
-            final_text, _ = self.run_tool_loop(
-                [HumanMessage(content=text)]
-            )
-            if final_text:
-                return final_text
+            messages = [
+                *self.chat_history,
+                HumanMessage(content=text),
+            ]
 
-            return self.generate_response(text)
+            final_text, executed_records = self.run_tool_loop(messages)
+
+            if not final_text:
+                final_text = self.generate_response(text)
+
+            self._save_to_memory(
+                text,
+                final_text,
+                executed_records=executed_records,
+            )
+
+            return final_text
 
         except Exception:
             log.exception("Agent processing failed")
-            return self.generate_response(text)
+
+            result = self.generate_response(text)
+
+            self._save_to_memory(
+                text,
+                result,
+                executed_records=executed_records,
+            )
+
+            return result

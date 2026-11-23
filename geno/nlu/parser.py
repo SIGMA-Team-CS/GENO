@@ -63,6 +63,14 @@ class LLMIntentParser:
             ),
         )
 
+    def _history_messages(self) -> List[Any]:
+        """Return a shallow copy of prior conversation messages from the agent."""
+
+        history = getattr(self.agent, "chat_history", None)
+        if not history:
+            return []
+        return list(history)
+
     def parse(self, text: str) -> Intent | list[Intent]:
         """
         Understand user input through the LLM using a multi-turn tool loop
@@ -80,7 +88,10 @@ class LLMIntentParser:
         text = text.strip()
 
         try:
-            messages: List[Any] = [HumanMessage(content=text)]
+            messages: List[Any] = [
+                *self._history_messages(),
+                HumanMessage(content=text),
+            ]
             response = self.agent.invoke_raw(messages)
 
         except Exception:
@@ -232,6 +243,7 @@ class LLMIntentParser:
         except Exception:
             log.exception("Failed to parse tool calls in loop")
             return Intent.unknown(raw_text)
+
     def _build_action_intent(
         self,
         intent_name: str,
