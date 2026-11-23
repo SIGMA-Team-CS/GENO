@@ -7,6 +7,7 @@ Usage:
 
 from __future__ import annotations
 
+import threading
 import argparse
 import asyncio
 import logging
@@ -14,32 +15,51 @@ import sys
 import time
 from pathlib import Path
 
+# from database import DatabaseManager
 # Agent components
-from geno.agent.langchain_agent import GenoLangChainAgent
-from geno.agent.registry import build_default_registry
-from geno.agent.controller import GenoController
+# from geno.agent.langchain_agent import GenoLangChainAgent
+# from geno.agent.registry import build_default_registry
+# from geno.agent.controller import GenoController
 
 # Configuration
-from geno.config import load_config
+# from geno.config import load_config
 
 # NLU
-from geno.nlu.parser import LLMIntentParser
+# from geno.nlu.parser import LLMIntentParser
 
 # Audio functions
-from geno.audio_ai.audio_convert import (
-    sound_to_text,
-    say,
-    delete_audio,
-)
-from audio.player import Player
-from audio.engine import Engine
+# from geno.audio_ai.audio_convert import (
+#     sound_to_text,
+#     say,
+#     delete_audio,
+# )
+# from audio.player import Player
+# from audio.engine import Engine
 
 # Logging
-from geno.utils.logging import setup_logging
+# from geno.utils.logging import setup_logging
 
 
 log = logging.getLogger("geno")
 
+# GUI
+from database import DatabaseManager
+from gui.home_page import run_gui, set_status, set_gain
+
+try:
+    from database import DatabaseManager
+    from geno.agent.langchain_agent import GenoLangChainAgent
+    from geno.agent.registry import build_default_registry
+    from geno.agent.controller import GenoController
+    from geno.config import load_config
+    from geno.nlu.parser import LLMIntentParser
+    from geno.audio_ai.audio_convert import sound_to_text, say, delete_audio
+    from audio.player import Player
+    from audio.engine import Engine
+    from geno.utils.logging import setup_logging
+    BACKEND_AVAILABLE = True
+except ImportError:
+    BACKEND_AVAILABLE = False
 
 # =========================
 # Configuration
@@ -244,13 +264,23 @@ def main(argv=None):
         description="Geno - Voice-controlled assistant"
     )
 
-    arg_parser.add_argument(
-        "--text",
-        action="store_true",
-        help="Run in text mode",
-    )
+    arg_parser.add_argument("--text",action="store_true",help="Run in text mode",)
+
+    arg_parser.add_argument("--gui", action="store_true", help="Run GUI only")
 
     args = arg_parser.parse_args(argv)
+
+    DatabaseManager.connect()
+
+    status = "waiting"   # الحالات المتاحة: "waiting", "listening", "reasoning", "speaking"
+    gain = -60.0         # مستوى علو الصوت (dB): حولين -11 أو أعلى يعني صوت مسموع
+    set_status(status)
+    set_gain(gain)
+
+    # لو طلبت الواجهة بس أو مكتبات الـ AI مش متسطبة على جهازك
+    if args.gui or not BACKEND_AVAILABLE:
+        run_gui()
+        return 0
 
     # Load configuration
     config = load_config()
@@ -265,8 +295,15 @@ def main(argv=None):
     if args.text:
         run_text_mode(controller)
     else:
+        # تشغيل محرك الصوت في الخلفية عشان ميهنجش الواجهة
         engine = Engine(run_voice_mode)
-        engine.start_streaming()
+        voice_thread = threading.Thread(target=engine.start_streaming, daemon=True)
+        voice_thread.start()
+
+        # تشغيل واجهة GENO الرسومية في الواجهة الرئيسية
+        run_gui()
+
+    DatabaseManager.close() 
 
     return 0
 

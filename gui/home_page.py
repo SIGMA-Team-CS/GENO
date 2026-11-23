@@ -1,8 +1,17 @@
-import os
 import math
 import tkinter as tk
 import customtkinter as ctk
 from PIL import Image
+import os, sys
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+try:
+    from database import DatabaseManager, UserPreferenceManager
+    if not DatabaseManager.is_connected():
+        DatabaseManager.connect()
+    DB_AVAILABLE = True
+except Exception:
+    DB_AVAILABLE = False
 from help_page import HelpPage
 from terminal_page import TerminalPage
 from history_page import HistoryPage
@@ -25,8 +34,10 @@ app.configure(fg_color="#0B0B0D")
 # =====================================================================
 # 2. متغيرات التحكم (Global Variables)
 # =====================================================================
-# المتغير ده بيعرفنا النظام بيسمع (True) ولا متوقف (False)
-is_listening = True 
+# حالات النظام الأربعة: "waiting", "listening", "reasoning", "speaking"
+system_status = "waiting"
+# علو الصوت بالديسيبل (أقل من -11 يعني هدوء، حولين -11 أو أعلى يعني كلام)
+current_gain = -60.0 
 
 # المتغيرات دي بتاعة الرياضيات عشان نخلي الدوائر تلف والموجات تنبض
 angle = 0.0
@@ -101,9 +112,6 @@ def run_command(cmd):
     cmd = cmd.strip()
     if not cmd:
         return
-    # تسجيل الأمر في الهيستوري
-    app.command_history.append(f"> {cmd}")
-    
     # طباعة الأمر في شاشة التيرمينال
     if hasattr(app, "terminal_log_box"):
         app.terminal_log_box.configure(state="normal")
@@ -132,45 +140,60 @@ app.submit_terminal_command = submit_terminal_command
 app.on_theme_change = on_theme_change  
 
 
+def set_status(new_status: str):
+    """بتستقبل الحالة من main.py وتغير النصوص والألوان في الواجهة"""
+    global system_status
+    valid_statuses = ("waiting", "listening", "reasoning", "speaking")
+    if new_status not in valid_statuses:
+        return
+    system_status = new_status
 
-def toggle_listening():
-    """عقل النظام: بتبدل بين وضع الاستماع ووضع الإيقاف (وبتغير لون زرار اللينكس)"""
-    global is_listening
-    if is_listening:
-        # لو هو كان بيسمع وهنوقفه
-        is_listening = False
-        
-        # تغيير نصوص الحالة في نص الشاشة للإيقاف
-        status_tag.configure(text="●   V O I C E   I N P U T   P A U S E D", text_color="#6E6E77")
-        main_title.configure(text="Listening paused")
-        sub_title.configure(text="Press the center button when you're ready.")
-        
-        # >>> التعديل بتاعك: نرجع نقطة اللينكس خضراء لأن المايك وقف <<<
+    if new_status == "waiting":
+        status_tag.configure(text="●   W A I T I N G", text_color="#6E6E77")
+        main_title.configure(text="Ready when you are")
+        sub_title.configure(text="Press the center button or speak to start.")
         linux_dot.configure(text_color="#10B981")
         linux_text.configure(text="Ready on Linux")
-    else:
-        # لو هو كان متوقف وهنشغله
-        is_listening = True
-        
-        # تغيير نصوص الحالة في نص الشاشة للتشغيل
+    elif new_status == "listening":
         status_tag.configure(text="●   L I S T E N I N G   N O W", text_color="#FF453A")
         main_title.configure(text="I'm listening")
         sub_title.configure(text="Speak naturally. GENO will turn your words into action.")
-        
-        # >>> التعديل بتاعك: نخلي نقطة اللينكس حمراء تنبيه إن المايك شغال <<<
         linux_dot.configure(text_color="#FF453A")
         linux_text.configure(text="Recording on Linux")
+    elif new_status == "reasoning":
+        status_tag.configure(text="●   R E A S O N I N G", text_color="#F59E0B")
+        main_title.configure(text="Thinking...")
+        sub_title.configure(text="Processing your request and preparing action.")
+        linux_dot.configure(text_color="#F59E0B")
+        linux_text.configure(text="Processing on Linux")
+    elif new_status == "speaking":
+        status_tag.configure(text="●   S P E A K I N G", text_color="#3B82F6")
+        main_title.configure(text="GENO is speaking")
+        sub_title.configure(text="Delivering your response.")
+        linux_dot.configure(text_color="#3B82F6")
+        linux_text.configure(text="Speaking on Linux")
+
+
+def set_gain(gain_value: float):
+    """بتستقبل مستوى علو الصوت (dB) من محرك الصوت"""
+    global current_gain
+    try:
+        current_gain = float(gain_value)
+    except (TypeError, ValueError):
+        pass
+
+
+def toggle_listening():
+    """لما تدوس على الدائرة أو Space، بتبدل بين waiting و listening"""
+    if system_status == "waiting":
+        set_status("listening")
+    else:
+        set_status("waiting")
 
 def select_command(cmd_text):
-    """لما تدوس على أي زرار اقتراح من الـ 3 اللي تحت، بيكتب الكلمة في النص ويوقف الاستماع"""
-    global is_listening
-    is_listening = False
-    status_tag.configure(text="●   V O I C E   I N P U T   P A U S E D", text_color="#6E6E77")
+    set_status("waiting")
     main_title.configure(text=cmd_text)
-    sub_title.configure(text="Press the center button when you're ready.")
-    # برضه نرجع نقطة اللينكس خضراء لأن الاستماع وقف
-    linux_dot.configure(text_color="#10B981")
-    linux_text.configure(text="Ready on Linux")
+    sub_title.configure(text="Press the center button when you're ready.")    
 
 
 # =====================================================================
@@ -178,38 +201,58 @@ def select_command(cmd_text):
 # =====================================================================
 def animate_home_orb():
     global angle, pulse_phase
-    orb_canvas.delete("all") # مسح الشاشة القديمة
-    cx, cy = 210, 155 # إحداثيات مركز الدائرة
+    orb_canvas.delete("all")
+    cx, cy = 210, 155
 
-    # لو النظام بيسمع، بنخلي الموجات تتغير وتنبض بسرعة
-    if is_listening:
-        angle += 0.012
-        pulse_phase += 0.12
-        pulse = math.sin(pulse_phase) * 4.5
+    # حساب معامل علو الصوت بناءً على -11 dB
+    # لو الصوت -50 (واطي) المعامل يقرب من 0.1، لو -11 يبقى حوالي 1.0، لو -2 (عالي) يوصل لـ 2.0
+    voice_intensity = max(0.15, min(2.2, (current_gain + 35.0) / 24.0))
 
-        # الألوان الحمراء المتوهجة
+    if system_status == "listening":
+        angle += 0.014
+        pulse_phase += 0.14
+        pulse = math.sin(pulse_phase) * (4.5 * voice_intensity)
         outer_halo_fill, outer_halo_border = "#130D10", "#281519"
         mid_halo_fill, mid_halo_border = "#1C1014", "#421B21"
         core_fill, core_outline = "#FF4B3E", "#FF6B5E"
         brain_stroke, wave_color, action_col = "#3A0D0B", "#1F0706", "#B93832"
-    else:
-        # لو واقف، بنصفر النبض ونخلي الألوان رمادي هادية
+        dot_color = "#FF453A"
+    elif system_status == "reasoning":
+        angle += 0.035  # بتلف أسرع وهو بيفكر
+        pulse_phase += 0.18
+        pulse = math.sin(pulse_phase) * 3.5
+        outer_halo_fill, outer_halo_border = "#14110A", "#2E2310"
+        mid_halo_fill, mid_halo_border = "#1F190E", "#4A3616"
+        core_fill, core_outline = "#F59E0B", "#FBBF24"
+        brain_stroke, wave_color, action_col = "#451A03", "#290F02", "#D97706"
+        dot_color = "#F59E0B"
+    elif system_status == "speaking":
+        angle += 0.015
+        pulse_phase += 0.20
+        pulse = math.sin(pulse_phase) * (5.0 * max(0.8, voice_intensity))
+        outer_halo_fill, outer_halo_border = "#0B111A", "#15253B"
+        mid_halo_fill, mid_halo_border = "#101926", "#1E3A5F"
+        core_fill, core_outline = "#3B82F6", "#60A5FA"
+        brain_stroke, wave_color, action_col = "#0F172A", "#090D16", "#2563EB"
+        dot_color = "#3B82F6"
+    else:  # "waiting"
+        angle += 0.004  # حركة بطيئة هادية في وضع الانتظار
         pulse = 0
         outer_halo_fill, outer_halo_border = "#0E0E11", "#19191E"
         mid_halo_fill, mid_halo_border = "#121216", "#222229"
         core_fill, core_outline = "#1C1C21", "#2C2C35"
         brain_stroke, wave_color, action_col = "#71717A", "#A1A1AA", "#52525B"
+        dot_color = "#52525B"
 
-    # رسم الهالات الخارجية (بتكبر وتصغر مع متغير pulse)
+    # الهالات الخارجية
     r_outer = 112 + pulse
     orb_canvas.create_oval(cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer, fill=outer_halo_fill, outline=outer_halo_border, width=1)
     
     r_mid = 86 + (pulse * 0.65)
     orb_canvas.create_oval(cx - r_mid, cy - r_mid, cx + r_mid, cy + r_mid, fill=mid_halo_fill, outline=mid_halo_border, width=1)
 
-    #  (MIND, VOICE, ACTION)الكلمات اللي حوالين المدار 
-    # بزاوية 120 درجة بين كل كلمة والتانية
-    r_text = r_outer + 26  # مسافة المدار الخاص بالكلمات بره الهالة الخارجية
+    # الكلمات الدوارة
+    r_text = r_outer + 26
     orbit_words = [
         ("MIND", "#52525B", 0),
         ("VOICE", "#52525B", (2 * math.pi) / 3),
@@ -220,34 +263,40 @@ def animate_home_orb():
         wy = cy + r_text * math.sin(angle + offset)
         orb_canvas.create_text(wx, wy, text=word, fill=col, font=("Segoe UI", 8, "bold"))
 
-    # النقاط اللي بتلف في المدارات الدائرية
+    # النقاط المدارية
     d1_x, d1_y = cx + r_outer * math.cos(angle), cy + r_outer * math.sin(angle)
-    orb_canvas.create_oval(d1_x - 3, d1_y - 3, d1_x + 3, d1_y + 3, fill="#FF453A" if is_listening else "#52525B", outline="")
+    orb_canvas.create_oval(d1_x - 3, d1_y - 3, d1_x + 3, d1_y + 3, fill=dot_color, outline="")
 
     d2_x, d2_y = cx + r_mid * math.cos(-angle * 0.75 + 2.2), cy + r_mid * math.sin(-angle * 0.75 + 2.2)
-    orb_canvas.create_oval(d2_x - 2.5, d2_y - 2.5, d2_x + 2.5, d2_y + 2.5, fill="#71717A" if is_listening else "#3F3F46", outline="")
+    orb_canvas.create_oval(d2_x - 2.5, d2_y - 2.5, d2_x + 2.5, d2_y + 2.5, fill="#71717A" if system_status != "waiting" else "#3F3F46", outline="")
 
-    # رسم المخ والموجات في المركز
+    # المخ
     r_core = 52 + (pulse * 0.2)
     orb_canvas.create_oval(cx - r_core, cy - r_core, cx + r_core, cy + r_core, fill=core_fill, outline=core_outline, width=1.5)
 
     bumps = [(cx - 17, cy - 11, 12), (cx - 22, cy, 12), (cx - 17, cy + 11, 12), (cx - 8, cy - 15, 11), (cx - 8, cy + 14, 11),
              (cx + 17, cy - 11, 12), (cx + 22, cy, 12), (cx + 17, cy + 11, 12), (cx + 8, cy - 15, 11), (cx + 8, cy + 14, 11)]
-    
     for bx, by, br in bumps:
         orb_canvas.create_oval(bx - br, by - br, bx + br, by + br, fill=core_fill, outline=brain_stroke, width=1.6)
     for bx, by, br in bumps:
         orb_canvas.create_oval(bx - (br - 1.6), by - (br - 1.6), bx + (br - 1.6), by + (br - 1.6), fill=core_fill, outline="")
 
-    # رسم الموجات الـ 5 اللي في نص المخ
+    # الموجات الـ 5 في النص (بتتفاعل مع current_gain)
     bars_x, base_h = [-12, -6, 0, 6, 12], [3.5, 8.5, 13.5, 8.5, 3.5]
     for i, dx in enumerate(bars_x):
-        h = max(2, base_h[i] + math.sin(pulse_phase * 1.7 + i) * 3.2) if is_listening else base_h[i] * 0.55
+        if system_status == "listening":
+            # كل ما الصوت يقرب أو يعلى عن -11، الموجة تكبر أكتر
+            dynamic_amp = 3.5 * voice_intensity
+            h = max(2, min(22, base_h[i] * max(0.5, voice_intensity * 0.8) + math.sin(pulse_phase * 1.7 + i) * dynamic_amp))
+        elif system_status == "speaking":
+            h = max(2, base_h[i] + math.sin(pulse_phase * 2.0 + i) * 4.5)
+        elif system_status == "reasoning":
+            h = max(2, base_h[i] * 0.8 + math.cos(pulse_phase + i) * 2.0)
+        else:  # waiting
+            h = base_h[i] * 0.45
         orb_canvas.create_line(cx + dx, cy - h, cx + dx, cy + h, fill=wave_color, width=2.4, capstyle="round")
 
-    # أمر تكرار الدالة كل 30 مللي ثانية عشان الأنيميشن ميقفش
     app.after(30, animate_home_orb)
-
 
 # =====================================================================
 # 5. واجهة المستخدم - الشريط الجانبي (Sidebar)
@@ -378,45 +427,64 @@ greeting_label = ctk.CTkLabel(welcome_box,
                               )
 greeting_label.pack(side="left", padx=(0, 0)) # مسافة 4 بيكسل بس بينه وبين الاسم
 
-# حقل إدخال الاسم  
+# قراءة الاسم المحفوظ في الداتابيز (لو مفيش اسم محفوظ يرجع "Visionary")
+saved_name = "Visionary"
+if DB_AVAILABLE:
+    try:
+        val = UserPreferenceManager.get_value("name", "Visionary")
+        if val and val.strip() and val != "Enter your name...":
+            saved_name = val.strip()
+    except Exception:
+        saved_name = "Visionary"
+
+# حقل إدخال الاسم
 user_input = ctk.CTkEntry(welcome_box,
+                          placeholder_text="Enter your name...",
+                          placeholder_text_color="#6E6E77",
                           font=("Segoe UI", 15),
-                          text_color="#A1A1AA",
+                          text_color="#F5F5F7" if saved_name != "Visionary" else "#A1A1AA",
                           fg_color="transparent",
                           border_width=0,
-                          width=150, 
-                          height=28
-)
-user_input.pack(side="left")
+                          width=170,
+                          height=28)
+user_input.pack(side="left",padx=(2, 0))
+user_input.insert(0, saved_name)
 
-# وضع الاسم الافتراضي
-user_input.insert(0, "Visionary")
-
-# 1. دالة لما تضغط بالماوس جوه المربع
+# 1. أول ما تدوس بالماوس على Visionary تختفي وتظهر Enter your name...
 def on_click(event):
     if user_input.get() == "Visionary":
         user_input.delete(0, "end")
         user_input.insert(0, "Enter your name...")
-        user_input.configure(text_color="#8E8E98")   
-        user_input.icursor(0)   # نجيب مؤشر الكتابة في أول الكلام
+        user_input.configure(text_color="#6E6E77")
+        user_input.icursor(0)
 
-# 2. دالة أول ما تدوس على أي حرف في الكيبورد عشان تكتب
+# 2. أول ما تكتب أول حرف، تتمسح Enter your name... ويكتب اسمك بالأبيض
 def on_type(event):
-    # لو النص لسه مكتوب وأنت بدأت تكتب حروفك
-    if user_input.get() == "Enter your name..." and event.char:
+    if user_input.get() == "Enter your name..." and event.char and event.char.isprintable():
         user_input.delete(0, "end")
-        user_input.configure(text_color="#F5F5F7")   # نرجع اللون أبيض لاسمك الحقيقي
+        user_input.configure(text_color="#F5F5F7")
 
-# 3. دالة لو دوست بره المربع (على العقل مثلاً) وكنت سايبه فاضي
-def on_leave(event):
-    if user_input.get() == "":
-        user_input.insert(0, "Enter your name...")
-        user_input.configure(text_color="#8E8E98")
+# 3. أول ما تدوس Enter أو تسيب المربع
+def save_user_name(event=None):
+    current_val = user_input.get().strip()
+    if not current_val or current_val == "Enter your name...":
+        user_input.delete(0, "end")
+        user_input.insert(0, "Visionary")
+        user_input.configure(text_color="#A1A1AA")
+    else:
+        user_input.configure(text_color="#F5F5F7")
+        if current_val != "Visionary" and DB_AVAILABLE:
+            try:
+                UserPreferenceManager.set_preference("name", current_val)
+            except Exception:
+                pass
+    if event and str(event.type) == "KeyPress":
+        app.focus()
 
-# ربط الدوال التلاتة بحركات الماوس والكيبورد
 user_input.bind("<FocusIn>", on_click)
 user_input.bind("<KeyPress>", on_type)
-user_input.bind("<FocusOut>", on_leave)
+user_input.bind("<FocusOut>", save_user_name)
+user_input.bind("<Return>", save_user_name)
 
 # (يمين قد شمال وفوق قد تحت)
 linux_badge = ctk.CTkFrame(header, 
@@ -551,8 +619,17 @@ pages["settings"] = SettingsPage(center_frame, app)
 # 8. ربط الكيبورد وتشغيل النظام
 # =====================================================================
 # ربط زرار الـ Space عشان يوقف ويشغل زيه زي الماوس
-app.bind("<space>", lambda event: toggle_listening())
+def on_space_press(event):
+    if isinstance(app.focus_get(), (tk.Entry, ctk.CTkEntry)):
+        return
+    toggle_listening()
 
+app.bind("<space>", on_space_press)
 # بندي أمر الأنيميشن إنه يشتغل، وبعدين بنشغل البرنامج الأساسي
+set_status("waiting")
 animate_home_orb()
-app.mainloop()
+def run_gui():
+    app.mainloop()
+
+if __name__ == "__main__":
+    run_gui()
