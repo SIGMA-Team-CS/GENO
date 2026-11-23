@@ -1,10 +1,13 @@
-import customtkinter as ctk
 
+import customtkinter as ctk
+from database.db_manager import DatabaseManager                 
+from database.user_preference import UserPreferenceManager     
 
 class SettingsPage(ctk.CTkFrame):
     """GENO Settings page, embedded directly in the main content frame."""
 
     def __init__(self, parent, app):
+        DatabaseManager.connect()
         # Theme callback is provided by the main application.
         on_theme_change = app.on_theme_change
 
@@ -118,6 +121,7 @@ class SettingsPage(ctk.CTkFrame):
                   text_color=TEXT_MAIN,
                   hover_color=("#E4E4E7", "#1C1C21"),
               )
+            UserPreferenceManager.set_preference("voice_tone", selected_name)
 
         for idx, tone in enumerate(["Calm", "Clear", "Warm"]):
           btn = ctk.CTkButton(
@@ -131,12 +135,13 @@ class SettingsPage(ctk.CTkFrame):
           btn.grid(row=0, column=idx, sticky="ew", padx=3, pady=3)
           tone_buttons[tone] = btn
 
-        select_tone("Calm")
+        saved_tone = UserPreferenceManager.get_value("voice_tone", default="Calm")
+        select_tone(saved_tone)
 
         # --- شريط سرعة التحدث (Speaking speed) ---
         speed_top_row = ctk.CTkFrame(voice_card, fg_color="transparent")
         speed_top_row.pack(fill="x", padx=22, pady=(0, 6))
-
+        saved_speed = int(UserPreferenceManager.get_value("speaking_speed", default="55"))
         ctk.CTkLabel(
             speed_top_row,
             text="Speaking speed",
@@ -144,12 +149,13 @@ class SettingsPage(ctk.CTkFrame):
             text_color=TEXT_SUB,
         ).pack(side="left")
         speed_val_lbl = ctk.CTkLabel(
-            speed_top_row, text="55%", font=("Arial", 12, "bold"), text_color=TEXT_MAIN
+            speed_top_row, text=f"{saved_speed}%", font=("Arial", 12, "bold"), text_color=TEXT_MAIN
         )
         speed_val_lbl.pack(side="right")
 
         def on_speed_change(val):
           speed_val_lbl.configure(text=f"{int(val)}%")
+          UserPreferenceManager.set_preference("speaking_speed", int(val))
 
         speed_slider = ctk.CTkSlider(
             voice_card,
@@ -166,23 +172,24 @@ class SettingsPage(ctk.CTkFrame):
             corner_radius=10,         # تدوير حواف الشريط نفسه
             command=on_speed_change,
         )
-        speed_slider.set(55)
+        speed_slider.set(saved_speed)
         speed_slider.pack(fill="x", padx=20, pady=(0, 22))
 
         # --- شريط مستوى الصوت (Volume) ---
         vol_top_row = ctk.CTkFrame(voice_card, fg_color="transparent")
         vol_top_row.pack(fill="x", padx=22, pady=(0, 6))
-
+        saved_vol = int(UserPreferenceManager.get_value("volume", default="70"))
         ctk.CTkLabel(
             vol_top_row, text="Volume", font=("Arial", 12), text_color=TEXT_SUB
         ).pack(side="left")
         vol_val_lbl = ctk.CTkLabel(
-            vol_top_row, text="70%", font=("Arial", 12, "bold"), text_color=TEXT_MAIN
+            vol_top_row, text=f"{saved_vol}%", font=("Arial", 12, "bold"), text_color=TEXT_MAIN
         )
         vol_val_lbl.pack(side="right")
 
         def on_vol_change(val):
           vol_val_lbl.configure(text=f"{int(val)}%")
+          UserPreferenceManager.set_preference("volume", int(val))
 
         vol_slider = ctk.CTkSlider(
             voice_card,
@@ -199,11 +206,11 @@ class SettingsPage(ctk.CTkFrame):
             corner_radius=10,         # تدوير حواف الشريط نفسه
             command=on_vol_change,
         )
-        vol_slider.set(70)
+        vol_slider.set(saved_vol)
         vol_slider.pack(fill="x", padx=20, pady=(0, 12))
         # دالة مساعدة لإنشاء صف يحتوي على (عنوان + وصف + Switch)
         def create_switch_item(
-            parent_card, title_text, sub_text, default_on=True, show_divider=True
+            parent_card, title_text, sub_text, pref_key , default_on=True, show_divider=True
         ):
           row = ctk.CTkFrame(parent_card, fg_color="transparent")
           row.pack(fill="x", padx=22, pady=10)
@@ -232,10 +239,12 @@ class SettingsPage(ctk.CTkFrame):
               fg_color=SLIDER_BG,
               button_color=("#18181B", "#FFFFFF"),       # ← التعديل هنا: أسود في الفاتح، أبيض في الغامق
               button_hover_color=("#27272A", "#E4E4E7"), # ← لونها لما تقف عليها بالماوس
+              command=lambda: UserPreferenceManager.set_preference(pref_key, bool(sw.get()))
           )
           sw.pack(side="right", padx=(10, 0))
-
-          if default_on:
+          saved_str = UserPreferenceManager.get_value(pref_key, default=str(default_on))
+          is_on = (saved_str == "True")
+          if is_on:
             sw.select()
           else:
             sw.deselect()
@@ -274,6 +283,7 @@ class SettingsPage(ctk.CTkFrame):
             listening_card,
             'Wake word "Hey GENO"',
             "Start listening hands-free",
+            pref_key="wake_word_enabled",
             default_on=True,
             show_divider=True,
         )
@@ -281,6 +291,7 @@ class SettingsPage(ctk.CTkFrame):
             listening_card,
             "Speak responses",
             "Read every result aloud",
+            pref_key="speak_responses",
             default_on=True,
             show_divider=True,
         )
@@ -288,6 +299,7 @@ class SettingsPage(ctk.CTkFrame):
             listening_card,
             "Confirmation sounds",
             "Short tone when a command is heard",
+            pref_key="confirmation_sounds",
             default_on=True,
             show_divider=False,
         )
@@ -314,6 +326,7 @@ class SettingsPage(ctk.CTkFrame):
             system_card,
             "Process voice offline",
             "Audio never leaves this device",
+            pref_key="process_voice_offline",
             default_on=True,
             show_divider=True,
         )
@@ -321,6 +334,7 @@ class SettingsPage(ctk.CTkFrame):
             system_card,
             "Launch at login",
             "Ready as soon as you sign in",
+            pref_key="launch_at_login",
             default_on=False,
             show_divider=True,
         )
