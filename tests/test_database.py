@@ -215,6 +215,7 @@ class TestDatabaseLayer(unittest.TestCase):
         r1 = TaskManager.create_reminder(
             title="Buy milk",
             description="Low-fat milk from the corner market",
+            details="Prefer 1L carton, check expiry date",
             due_time="2026-11-19T08:00:00Z",
         )
         r2 = TaskManager.create_reminder(
@@ -227,10 +228,12 @@ class TestDatabaseLayer(unittest.TestCase):
         self.assertIsInstance(r1, dict)
         self.assertEqual(r1["title"], "Buy milk")
         self.assertEqual(r1["description"], "Low-fat milk from the corner market")
+        self.assertEqual(r1["details"], "Prefer 1L carton, check expiry date")
         self.assertIs(r1["is_completed"], False)
         self.assertTrue(r1["created_at"])
         self.assertTrue(r1["updated_at"])
         self.assertIsNone(r3["description"])
+        self.assertIsNone(r3["details"])
         self.assertIsNone(r3["due_time"])
 
         # Read
@@ -240,26 +243,29 @@ class TestDatabaseLayer(unittest.TestCase):
         due = TaskManager.get_due_reminders(before_time="2026-11-19T09:00:00Z")
         self.assertEqual([r["id"] for r in due], [r1["id"]])
 
-        # Update title, description, due_time & check auto updated_at
+        # Update title, description, details, due_time & check auto updated_at
         time.sleep(0.02)
         updated = TaskManager.update_reminder(
             r1["id"],
             title="Buy almond milk",
             description="Unsweetened almond milk",
+            details="2 cartons from supermarket",
             due_time=None,
         )
         self.assertIsNotNone(updated)
         assert updated is not None
         self.assertEqual(updated["title"], "Buy almond milk")
         self.assertEqual(updated["description"], "Unsweetened almond milk")
+        self.assertEqual(updated["details"], "2 cartons from supermarket")
         self.assertIsNone(updated["due_time"])
         self.assertEqual(updated["created_at"], r1["created_at"])
         self.assertGreater(updated["updated_at"], r1["updated_at"])
 
-        # Clear description explicitly
-        cleared_desc = TaskManager.update_reminder(r1["id"], description=None)
-        assert cleared_desc is not None
-        self.assertIsNone(cleared_desc["description"])
+        # Clear description and details explicitly
+        cleared = TaskManager.update_reminder(r1["id"], description=None, details=None)
+        assert cleared is not None
+        self.assertIsNone(cleared["description"])
+        self.assertIsNone(cleared["details"])
 
         # Mark completed triggers updated_at
         time.sleep(0.02)

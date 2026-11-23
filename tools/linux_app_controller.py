@@ -1,162 +1,415 @@
+"""TOOL: linux_app_controller
+
+Controls native Linux/Ubuntu desktop applications via AT-SPI2 (Dogtail).
+If the target application is not open yet, it automatically calls
+`analyze_app_support` to launch it and detect its exact AT-SPI2 name.
+
+Recommended AI workflow:
+    1. Call `action="explore"` on the target `app_name` FIRST to see the exact
+       names and roles of visible UI elements (do not guess button labels).
+    2. For a single step, use `click`, `double_click`, `right_click`, `type`,
+       `read`, or `press_key` with the exact `element_name` from `explore`.
+    3. For multi-step tasks (e.g. typing an equation, filling a form, opening
+       a menu then clicking an item), prefer `action="sequence"` with `steps=[...]`
+       so the whole workflow runs in ONE tool call on a single AT-SPI2 connection.
+    4. Use `action="list_apps"` (with `app_name=""`) whenever you are unsure
+       what applications are currently visible to AT-SPI2.
+    5. For Electron/Chromium internal web content (e.g. Chrome tabs, VS Code webviews),
+       use `web_app_controller` (Playwright); use this tool for native OS apps
+       (Calculator, Files/Nautilus, Settings, Text Editor, GTK/Qt apps) and native
+       window controls.
+
+Supported actions:
+    - list_apps    : List all applications currently visible to AT-SPI2.
+                     (`app_name` can be empty `""`.)
+    - explore      : List visible interactive UI elements inside `app_name`
+                     formatted as `[role] name` (or `[role] name = 'live text'`).
+    - click        : Click `element_name` (prioritizes clickable roles and
+                     uses AT-SPI2 logical actions first for Wayland reliability).
+    - double_click : Double-click `element_name`.
+    - right_click  : Right-click `element_name` (context menu).
+    - type         : Enter `text_data` into `element_name` (uses EditableText
+                     first, then falls back to keyboard typing).
+    - read         : Read the live text/value of `element_name` (e.g. calculator
+                     result, text field contents, label text).
+    - press_key    : Focus the application's window and send a key/shortcut via
+                     `text_data` (Dogtail format: `"<Control>c"`, `"<Control>s"`,
+                     `"<Alt>F4"`, `"Return"`, `"Escape"`).
+    - sequence     : Execute a list of steps in order on `app_name` using `steps`.
+                     Each step is a dict, e.g.:
+                       {"action": "click", "element_name": "1"}
+                       {"action": "type", "element_name": "Search", "text_data": "hello"}
+                       {"action": "press_key", "text_data": "Return"}
+                       {"action": "wait", "seconds": 0.5}
+                       {"action": "read", "element_name": "Display"}
+
+Parameters:
+    app_name      (str)        : Application name or partial name (e.g. `"calculator"`,
+                                 `"gnome-calculator"`, `"nautilus"`). Optional only for
+                                 `action="list_apps"`.
+    action        (str)        : One of: `list_apps`, `explore`, `click`, `double_click`,
+                                 `right_click`, `type`, `read`, `press_key`, `sequence`.
+    element_name  (str)        : Target UI element label/name (for single-step actions).
+                                 Matches exact name first, then substring for names >= 3 chars.
+    text_data     (str)        : Text to type (for `type`) or key combo (for `press_key`).
+    steps         (list[dict]) : Ordered list of step dicts (or JSON string) for `action="sequence"`.
+    delay         (float)      : Pause in seconds between sequence steps (default: 0.15).
+    stop_on_error (bool)       : Stop `sequence` immediately if a step fails (default: True).
+    max_elements  (int)        : Max number of elements returned by `explore` (default: 150).
+
+Returns:
+    str : Human- and LLM-readable result string describing success, the list of
+          apps/UI elements, the step-by-step sequence results, the read content,
+          or an `"Error: ..."` / `"Failed ..."` message explaining what went wrong.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
 import time
+from typing import Any, Optional
+
+# Allow Dogtail inside a venv to find Ubuntu's system PyGObject (`gi`) package
+try:
+    import gi  # noqa: F401
+except ImportError:
+    if "/usr/lib/python3/dist-packages" not in sys.path:
+        sys.path.append("/usr/lib/python3/dist-packages")
+
+from dogtail.rawinput import key_combo, type_text
 from dogtail.tree import root
-from dogtail.rawinput import keyCombo
+
+try:
+    from .analyze_app_support import analyze_app_support
+except ImportError:
+    from analyze_app_support import analyze_app_support  # type: ignore[no-redef]
+
+CLICKABLE_ROLES = {
+    "push button", "button", "toggle button", "switch",
+    "menu", "menu item", "check menu item", "radio menu item",
+    "check box", "radio button", "combo box", "page tab",
+    "link", "list item", "tree item", "table cell",
+}
+EDITABLE_ROLES = {"text", "entry", "password text", "spin button", "combo box"}
+READABLE_ROLES = {"text", "entry", "label", "spin button", "slider"}
+VALID_ROLES = CLICKABLE_ROLES | EDITABLE_ROLES | READABLE_ROLES
+
+_DETECTED_NAME_RE = re.compile(r"detected as '([^']+)'")
 
 
-def linux_app_controller(app_name: str, action: str, element_name: str = "", text_data: str = "") -> str:
-    app_name_lower = app_name.lower()
-    app = None
-    
-    # 1. Connect to the application
+def _safe_str(node, attr: str) -> str:
     try:
-        for node in root.applications():
-            if app_name_lower in node.name.lower():
-                app = node
-                break
-        
-        if not app:
-            return f"Error: Application '{app_name}' is not currently visible to AT-SPI2."
-    except Exception as e:
-        return f"Error connecting to AT-SPI2 tree: {str(e)}"
-
-    # Helper function to extract names from GTK4 nested elements
-    def get_effective_name(node):
-        n = node.name or node.text or node.description
-        if n and n.strip():
-            return n.strip().replace('\n', ' ')
-            
-        try:
-            for child in node.children:
-                cn = child.name or child.text or child.description
-                if cn and cn.strip():
-                    return cn.strip().replace('\n', ' ')
-        except Exception:
-            pass
-            
+        val = getattr(node, attr, "")
+        return val.strip().replace("\n", " ") if isinstance(val, str) else ""
+    except Exception:
         return ""
 
-    valid_roles = ['push button', 'toggle button', 'menu item', 'text', 'label', 'check box']
+
+def _get_name(node) -> str:
+    """Extract a readable name from a node (including GTK4 nested child labels)."""
+    for attr in ("name", "text", "description"):
+        val = _safe_str(node, attr)
+        if val:
+            return val
+    try:
+        for child in node.children:
+            for attr in ("name", "text", "description"):
+                val = _safe_str(child, attr)
+                if val:
+                    return val
+    except Exception:
+        pass
+    return ""
+
+
+def _find_app(app_name: str):
+    target = app_name.strip().lower()
+    partial = None
+    for node in root.applications():
+        name = _safe_str(node, "name").lower()
+        if not name:
+            continue
+        if name == target:
+            return node
+        if partial is None and (target in name or name in target):
+            partial = node
+    return partial
+
+
+def _get_or_launch_app(app_name: str):
+    """Find running AT-SPI2 app, or use `analyze_app_support` to launch & detect it."""
+    app = _find_app(app_name)
+    if app is not None:
+        return app, None
+
+    analysis = analyze_app_support(app_name)
+    match = _DETECTED_NAME_RE.search(analysis)
+    detected_name = match.group(1) if match else app_name
+
+    app = _find_app(detected_name) or _find_app(app_name)
+    if app is None:
+        return None, analysis
+    return app, None
+
+
+def _preferred_roles_for(action: str) -> set[str]:
+    if action in {"click", "double_click", "right_click"}:
+        return CLICKABLE_ROLES
+    if action == "type":
+        return EDITABLE_ROLES
+    if action == "read":
+        return READABLE_ROLES
+    return VALID_ROLES
+
+
+def _find_element(app, element_name: str, action: str):
+    target = element_name.strip().lower()
+    preferred = _preferred_roles_for(action)
+
+    def search(roles: set[str], exact_only: bool, showing_only: bool):
+        def pred(node) -> bool:
+            if _safe_str(node, "roleName").lower() not in roles:
+                return False
+            name = _get_name(node).lower()
+            return name == target if exact_only else target in name
+
+        return app.find_child(pred, retry=False, require_result=False, showing_only=showing_only)
+
+    # 1. Exact match on action-appropriate roles FIRST (avoids clicking a history label `=` instead of button `=`)
+    for roles in (preferred, VALID_ROLES):
+        for showing in (True, False):
+            el = search(roles, exact_only=True, showing_only=showing)
+            if el is not None:
+                return el
+
+    # 2. Substring fallback for multi-character labels (e.g. "Save" -> "Save As...")
+    if len(target) >= 3:
+        for roles in (preferred, VALID_ROLES):
+            el = search(roles, exact_only=False, showing_only=True)
+            if el is not None:
+                return el
+    return None
+
+
+def _click_target(element):
+    """In GTK4, labels often sit inside the actual clickable button parent."""
+    role = _safe_str(element, "roleName").lower()
+    parent = getattr(element, "parent", None)
+    if role in {"label", "text"} and parent is not None:
+        parent_role = _safe_str(parent, "roleName").lower()
+        if any(k in parent_role for k in ("button", "menu item", "switch", "tab")):
+            return parent
+    return element
+
+
+def _execute_action(
+    app,
+    action: str,
+    element_name: str = "",
+    text_data: str = "",
+    max_elements: int = 150,
+) -> tuple[bool, str]:
+    """Execute one action against an already-connected AT-SPI2 `app`. Returns `(ok, message)`."""
+    action = action.strip().lower()
+
+    # EXPLORE
+    if action == "explore":
+        nodes = app.find_children(
+            lambda x: _safe_str(x, "roleName").lower() in VALID_ROLES,
+            showing_only=True,
+        ) or []
+        items = []
+        for node in nodes:
+            role = _safe_str(node, "roleName")
+            name = _get_name(node)
+            if not name:
+                continue
+            line = f"[{role}] {name}"
+            if role.lower() in {"text", "entry", "label"}:
+                live = _safe_str(node, "text")
+                if live and live != name:
+                    line += f" = {live!r}"
+            items.append(line)
+
+        unique = list(dict.fromkeys(items))
+        if not unique:
+            return True, "The application is visible, but no interactive elements were found."
+        out = "Available UI Elements:\n" + "\n".join(unique[:max_elements])
+        if len(unique) > max_elements:
+            out += f"\n... (showing {max_elements} of {len(unique)} elements)"
+        return True, out
+
+    # PRESS_KEY
+    if action == "press_key":
+        if not text_data:
+            return False, "Error: 'text_data' is required for 'press_key'."
+        for child in getattr(app, "children", []):
+            if _safe_str(child, "roleName").lower() in {"frame", "window", "dialog"}:
+                try:
+                    child.grab_focus()
+                    time.sleep(0.2)
+                    break
+                except Exception:
+                    pass
+        key_combo(text_data)
+        return True, f"Successfully pressed shortcut: {text_data}"
+
+    # Element-based actions
+    if action not in {"click", "double_click", "right_click", "type", "read"}:
+        return False, f"Error: Unknown action '{action}'."
+    if not element_name.strip():
+        return False, f"Error: 'element_name' is required for '{action}'."
+
+    element = _find_element(app, element_name, action)
+    if not element:
+        return False, f"Error: Element '{element_name}' not found. Try 'explore' first."
+
+    # CLICK
+    if action == "click":
+        target = _click_target(element)
+        actions = getattr(target, "actions", None) or {}
+        for pref in ("press", "click", "activate", "toggle"):
+            if pref in actions:
+                target.do_action_named(pref)
+                return True, f"Clicked '{element_name}' (action: {pref})."
+        try:
+            target.click()
+            return True, f"Clicked '{element_name}' (mouse)."
+        except Exception as exc:
+            return False, (
+                f"Failed to click '{element_name}' (element has no AT-SPI2 click action "
+                f"and mouse click was blocked: {exc})."
+            )
+
+    # DOUBLE_CLICK / RIGHT_CLICK
+    if action == "double_click":
+        _click_target(element).double_click()
+        return True, f"Double-clicked '{element_name}'."
+
+    if action == "right_click":
+        _click_target(element).click(button=3)
+        return True, f"Right-clicked '{element_name}'."
+
+    # TYPE
+    if action == "type":
+        if not text_data:
+            return False, "Error: 'text_data' is required for 'type'."
+        try:
+            element.text = text_data
+            return True, f"Typed into '{element_name}' (EditableText)."
+        except Exception:
+            try:
+                element.grab_focus()
+            except Exception:
+                element.click()
+            time.sleep(0.15)
+            type_text(text_data)
+            return True, f"Typed into '{element_name}' (keyboard)."
+
+    # READ (prioritize live text/value over static widget name)
+    if action == "read":
+        content = _safe_str(element, "text")
+        if not content:
+            val = getattr(element, "value", None)
+            content = str(val) if val is not None and not isinstance(val, bool) else _get_name(element)
+        if not content:
+            return False, f"Element '{element_name}' has no readable text."
+        return True, f"Content of '{element_name}': {content}"
+
+    return False, f"Error: Unknown action '{action}'."
+
+
+def linux_app_controller(
+    app_name: str,
+    action: str,
+    element_name: str = "",
+    text_data: str = "",
+    steps: Optional[list[dict[str, Any]] | str] = None,
+    delay: float = 0.15,
+    stop_on_error: bool = True,
+    max_elements: int = 150,
+) -> str:
+    action = action.strip().lower()
 
     try:
-        # Action: EXPLORE
-        if action == "explore":
-            visible_elements = []
-            
-            for child in app.findChildren(lambda x: x.roleName in valid_roles):
-                name = get_effective_name(child)
-                if name:
-                    visible_elements.append(f"[{child.roleName}] {name}")
-            
-            unique_elements = list(dict.fromkeys(visible_elements))
-            if not unique_elements:
-                return "The application is visible, but no interactive elements were found."
-                
-            return "Available UI Elements:\n" + "\n".join(unique_elements)
+        # LIST_APPS
+        if action == "list_apps":
+            apps = [_safe_str(a, "name") for a in root.applications() if _safe_str(a, "name")]
+            if not apps:
+                return "No applications are currently visible to AT-SPI2."
+            return "Visible Applications:\n" + "\n".join(dict.fromkeys(apps))
 
-        # Action: PRESS_KEY
-        elif action == "press_key":
-            if not text_data:
-                return "Error: 'text_data' is required for 'press_key' action."
-            
-            try:
-                app.grabFocus()
-                time.sleep(0.5)
-            except Exception:
-                pass
-                
-            keyCombo(text_data)
-            return f"Successfully pressed shortcut: {text_data}"
+        # Connect ONCE (auto-launch via analyze_app_support if closed)
+        app, launch_err = _get_or_launch_app(app_name)
+        if not app:
+            return f"Error: Could not open or connect to '{app_name}'. {launch_err}"
 
-        # ---------------------------------------------------------
-        # FIND ELEMENT (For click, type, read)
-        if not element_name:
-            return f"Error: 'element_name' is required for action '{action}'."
-            
-        def match_element(node):
-            if node.roleName not in valid_roles:
-                return False
-            return get_effective_name(node).lower() == element_name.lower()
-            
-        element = app.findChild(match_element)
-        
-        if not element:
-            return f"Error: Element '{element_name}' not found. Try using the 'explore' action first."
-
-        # Action: CLICK
-        if action == "click":
-            click_target = element
-            
-            if element.roleName in ['label', 'text'] and element.parent:
-                if 'button' in element.parent.roleName:
-                    click_target = element.parent
-
-            actions_dict = click_target.actions
-            action_executed = False
-            
-            if actions_dict:
-                for pref in ['press', 'click', 'activate', 'toggle']:
-                    if pref in actions_dict:
-                        click_target.doActionNamed(pref)
-                        action_executed = True
-                        return f"Successfully clicked on '{element_name}' (using logic action: {pref})."
-            
-            if not action_executed:
+        # SEQUENCE: run multiple steps in order on the same app connection
+        if action == "sequence":
+            if isinstance(steps, str):
                 try:
-                    click_target.click()
-                    return f"Successfully clicked on '{element_name}' (using mouse simulation)."
-                except Exception as e:
-                    return f"Failed to click '{element_name}' logically or via mouse. Error: {str(e)}"
-            
-        # Action: TYPE
-        elif action == "type":
-            if not text_data:
-                return "Error: 'text_data' is required for 'type' action."
-                
-            try:
-                editable = element.queryEditableText()
-                editable.setTextContents(text_data)
-                return f"Successfully typed text into '{element_name}' (using EditableText interface)."
-            except Exception:
-                try:
-                    element.text = text_data
-                    return f"Successfully typed text into '{element_name}' (using text property)."
-                except Exception:
-                    element.click()
-                    time.sleep(0.2)
-                    element.typeText(text_data)
-                    return f"Successfully typed text into '{element_name}' (using keyboard simulation)."
-            
-        # Action: READ
-        elif action == "read":
-            text_content = get_effective_name(element)
-            if not text_content:
-                return f"Element '{element_name}' is empty or does not support reading text."
-            return f"Content of '{element_name}': {text_content}"
-            
-        else:
-            return f"Error: Unknown action '{action}'."
+                    steps = json.loads(steps)
+                except json.JSONDecodeError as exc:
+                    return f"Error: Invalid JSON for 'steps': {exc}"
+            if not isinstance(steps, list) or not steps:
+                return "Error: 'steps' must be a non-empty list of step dicts for 'sequence'."
 
-    except Exception as e:
-        return f"Failed to execute '{action}' on '{app_name}': {str(e)}"
+            results: list[str] = []
+            total = len(steps)
+            for idx, step in enumerate(steps, start=1):
+                if not isinstance(step, dict) or not step.get("action"):
+                    msg = f"Step {idx}/{total} failed: each step must be a dict with 'action'."
+                    results.append(msg)
+                    if stop_on_error:
+                        break
+                    continue
+
+                step_action = str(step["action"]).strip().lower()
+                if step_action == "wait":
+                    secs = max(0.0, min(float(step.get("seconds", 0.5)), 10.0))
+                    time.sleep(secs)
+                    results.append(f"Step {idx}/{total}: Waited {secs}s.")
+                    continue
+
+                ok, msg = _execute_action(
+                    app,
+                    action=step_action,
+                    element_name=str(step.get("element_name", "")),
+                    text_data=str(step.get("text_data", "")),
+                    max_elements=max_elements,
+                )
+                results.append(f"Step {idx}/{total}: {msg}")
+                if not ok and stop_on_error:
+                    break
+                if idx < total and delay > 0:
+                    time.sleep(delay)
+
+            return "\n".join(results)
+
+        # Single action
+        _, msg = _execute_action(app, action, element_name, text_data, max_elements)
+        return msg
+
+    except Exception as exc:
+        return f"Failed to execute '{action}' on '{app_name}': {exc}"
+
 
 if __name__ == "__main__":
-    app_target = "gnome-calculator"
-    
-    print("--- Starting Long Equation Automation Test ---")
-    print("Make sure gnome-calculator is open. Waiting 2 seconds...\n")
-    time.sleep(2)
-    
-    print("Action: Clicking 'C' (Clear)")
-    print(linux_app_controller(app_target, "click", "C"))
-    time.sleep(0.5)
-    
-    equation_buttons = ["1", "5", "+", "2", "0", "×", "3", "="]
-    
-    print("\n--- Typing Equation ---")
-    for btn in equation_buttons:
-        print(f"Clicking '{btn}'...")
-        result = linux_app_controller(app_target, "click", btn)
-        print(f"Result: {result}")
-        time.sleep(0.2)
-        
-    print("\n--- Test Complete ---")
+    # Runs the entire equation in ONE `sequence` call (auto-launches Calculator if closed!)
+    equation_steps = [
+        {"action": "click", "element_name": "C"},
+        {"action": "click", "element_name": "1"},
+        {"action": "click", "element_name": "5"},
+        {"action": "click", "element_name": "+"},
+        {"action": "click", "element_name": "2"},
+        {"action": "click", "element_name": "0"},
+        {"action": "click", "element_name": "×"},
+        {"action": "click", "element_name": "3"},
+        {"action": "click", "element_name": "="},
+    ]
+
+    print("--- Running Calculator Sequence Test ---")
+    print(linux_app_controller("calculator", "sequence", steps=equation_steps))
+    print("--- Test Complete ---")
