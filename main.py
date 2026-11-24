@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 import re
 
+from database import DatabaseManager
 # Agent components
 import database.link_db_with_ai
 from geno.agent.langchain_agent import GenoLangChainAgent

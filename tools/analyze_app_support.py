@@ -2,7 +2,15 @@ import os
 import shutil
 import psutil
 import subprocess
+import sys
 import time
+
+try:
+    import gi  # noqa: F401
+except ImportError:
+    if "/usr/lib/python3/dist-packages" not in sys.path:
+        sys.path.append("/usr/lib/python3/dist-packages")
+
 from dogtail.tree import root
 
 # Description: Detects dynamically if an application is built on Electron/Chromium

@@ -112,6 +112,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL,
         description TEXT,
+        details TEXT,
         due_time TEXT,
         is_completed INTEGER NOT NULL DEFAULT 0 CHECK (is_completed IN (0, 1)),
         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -247,6 +248,8 @@ class DatabaseManager:
         if rem_cols:
             if "description" not in rem_cols:
                 connection.execute("ALTER TABLE reminders ADD COLUMN description TEXT;")
+            if "details" not in rem_cols:
+                connection.execute("ALTER TABLE reminders ADD COLUMN details TEXT;")
             if "updated_at" not in rem_cols:
                 connection.execute("ALTER TABLE reminders ADD COLUMN updated_at TEXT;")
                 connection.execute(
