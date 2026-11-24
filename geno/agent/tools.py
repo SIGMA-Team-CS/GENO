@@ -5,11 +5,13 @@ from langchain_core.tools import BaseTool, tool
 
 def open_app(app_name: str):
     """Opens an application by name."""
-    pass
+    print("open app")
+    return"app open successfully"
 
 def close_app(app_name: str):
     """Closes an application by name."""
-    pass
+    print("close app")
+    return"app close successfully"
 
 # ----------Mapping from LangChain tool function name -> Geno canonical intent name-----------------
 TOOL_TO_INTENT: Dict[str, str] = {
