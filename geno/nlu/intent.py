@@ -8,11 +8,11 @@ from typing import Any, Dict, FrozenSet
 
 # Actions requiring explicit user confirmation.
 CONFIRM_INTENTS: FrozenSet[str] = frozenset({
-    "app.close",
-    "browser.firefox.close",
-    "system.basic_action",
+    # "app.close",
+    # "browser.firefox.close",
+    # "system.basic_action",
     "shell.run",
-    "display.control",
+    # "display.control",
 })
 
 

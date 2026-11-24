@@ -1,6 +1,6 @@
 """LangChain @tool definitions wrapping Geno's desktop actions."""
 from __future__ import annotations
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from langchain_core.tools import BaseTool, tool
 
 from tools.analyze_app_support import analyze_app_support
@@ -93,8 +93,10 @@ close_firefox_tool = tool(
 )(close_firefox)
 linux_app_controller_tool = tool(
     description=(
-        "Controls native Ubuntu/GTK/Qt desktop apps (Calculator, Files, Settings, etc.) via AT-SPI2 (Dogtail). "
-        "Actions: list_apps, explore, click, double_click, right_click, type, read, press_key, sequence. "
+        "PREFERRED tool to open and interact with native Ubuntu/GTK/Qt desktop apps (Calculator, Files, Settings, etc.) "
+        "via AT-SPI2 (Dogtail). Automatically launches the app if closed. Use action='open' to just launch, or "
+        "action='sequence' with steps=[{'action':'click','element_name':...}, ...] to perform multi-step UI tasks (like calculations in Calculator). "
+        "Actions: open, list_apps, explore, click, double_click, right_click, type, read, press_key, sequence. "
         "Key params: app_name, action, element_name, text_data, steps."
     )
 )(linux_app_controller)
@@ -105,9 +107,38 @@ reminder_tool_lc = tool(
         "Key params: action, title, description, details, due_time, in_minutes, in_seconds, reminder_id, notify."
     )
 )(reminder_tool)
+def _start_reminder_watcher_lc(idle_check_seconds: float = 60.0) -> None:
+    return start_reminder_watcher(idle_check_seconds=idle_check_seconds)
+
+
+def _run_shell_script_lc(
+    script: str,
+    timeout: float = 10,
+    cwd: Optional[str] = None,
+) -> Dict[str, Any]:
+    if cwd is None:
+        return run_shell_script(script=script, timeout=timeout)
+    return run_shell_script(script=script, timeout=timeout, cwd=cwd)
+
+
+def _window_and_display_lc(
+    action: str,
+    value: Optional[int] = None,
+    title: str = "GENO",
+    message: str = "",
+) -> str:
+    return window_and_display(
+        action=action,
+        value=value,
+        title=title,
+        message=message,
+    )
+
+
 start_reminder_watcher_tool = tool(
-    description="Starts the background thread that triggers reminders at their exact due_time. Optional: idle_check_seconds."
-)(start_reminder_watcher)
+    "start_reminder_watcher",
+    description="Starts the background thread that triggers reminders at their exact due_time. Optional: idle_check_seconds.",
+)(_start_reminder_watcher_lc)
 stop_reminder_watcher_tool = tool(
     description="Stops the background reminder watcher thread cleanly."
 )(stop_reminder_watcher)
@@ -115,12 +146,16 @@ notify_reminder_tool = tool(
     description="Sends an Ubuntu desktop notification for a reminder dict via notify-send."
 )(notify_reminder)
 run_shell_script_tool = tool(
+    "run_shell_script",
     description=(
-        "Runs Bash scripts on Linux with safety checks (denies destructive/secret commands, asks confirmation for "
-        "modifying/code commands, runs read-only directly). "
-        "Key params: script, timeout, cwd, confirm."
-    )
-)(run_shell_script)
+        "LAST RESORT ONLY: Runs short Linux Bash commands (default timeout: 10s, max: 120s) ONLY when no other "
+        "dedicated tool can do the job (e.g., custom file/system/git/dev terminal commands). "
+        "NEVER use this to open/control desktop apps (use linux_app_controller), browsers/Electron apps "
+        "(use firefox_controller/web_app_controller), volume, Wi-Fi/Bluetooth, display, media, clipboard, reminders, "
+        "web search, or simple math. "
+        "Key params: script, timeout, cwd."
+    ),
+)(_run_shell_script_lc)
 web_app_controller_tool = tool(
     description=(
         "Controls Chromium browsers (Chrome, Brave, Edge) or Electron apps (VS Code, Discord, etc.) via Playwright CDP. "
@@ -137,13 +172,14 @@ web_search_tool = tool(
     )
 )(web_search)
 window_and_display_tool = tool(
+    "window_and_display",
     description=(
         "Controls Ubuntu/GNOME display, brightness, theme, Do Not Disturb, Night Light, notifications, and session. "
         "Actions: status, brightness_get/set/up/down, theme_get/dark/light/toggle, dnd_get/on/off/toggle, "
         "night_light_get/on/off/toggle, display_info, notify, lock_screen, suspend. "
-        "Key params: action, value, title, message, confirm."
-    )
-)(window_and_display)
+        "Key params: action, value, title, message."
+    ),
+)(_window_and_display_lc)
 
 #------------------------------------------------------------------------------
 def get_langchain_tools() -> List[BaseTool]:
@@ -162,10 +198,10 @@ def get_langchain_tools() -> List[BaseTool]:
         start_reminder_watcher_tool,
         stop_reminder_watcher_tool,
         notify_reminder_tool,
-        run_shell_script_tool,
         web_app_controller_tool,
         web_search_tool,
         window_and_display_tool,
+        run_shell_script_tool,
     ] #-------------->send tool------------------
 
 

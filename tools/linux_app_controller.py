@@ -214,6 +214,18 @@ def _execute_action(
     """Execute one action against an already-connected AT-SPI2 `app`. Returns `(ok, message)`."""
     action = action.strip().lower()
 
+    # OPEN / LAUNCH (app is already launched & connected by _get_or_launch_app)
+    if action in {"open", "launch"}:
+        for child in getattr(app, "children", []):
+            if _safe_str(child, "roleName").lower() in {"frame", "window", "dialog"}:
+                try:
+                    child.grab_focus()
+                    break
+                except Exception:
+                    pass
+        app_label = _safe_str(app, "name") or "application"
+        return True, f"Opened '{app_label}'."
+
     # EXPLORE
     if action == "explore":
         nodes = app.find_children(

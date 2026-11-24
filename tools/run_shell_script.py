@@ -17,7 +17,7 @@ Safety model (simple & practical):
 
 Parameters:
     script  (str)       : Bash script string to execute.
-    timeout (int|float) : Seconds before killing the script (default: 30).
+    timeout (int|float) : Seconds before killing the script (default: 10, max: 120).
     cwd     (str|Path)  : Working directory (default: current directory).
     confirm (Callable)  : `confirm(script) -> bool` called before modifying scripts.
                           If omitted, modifying scripts return `needs_confirmation`.
@@ -34,14 +34,18 @@ Returns:
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import signal
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 MAX_SCRIPT_LENGTH: int = 4000
 MAX_OUTPUT_CHARS: int = 10000
+DEFAULT_TIMEOUT: float = 10.0
+MAX_TIMEOUT: float = 120.0
 
 # Catastrophic disk/partition tools that should never run via AI shell scripts
 DENY_COMMANDS: frozenset[str] = frozenset(
@@ -423,7 +427,7 @@ def _validate_cwd(cwd: Optional[str | Path]) -> tuple[Optional[str], Optional[st
 
 def run_shell_script(
     script: str,
-    timeout: int | float = 30,
+    timeout: int | float = DEFAULT_TIMEOUT,
     cwd: Optional[str | Path] = Path.home(),
     confirm: Optional[Callable[[str], bool]] = None,
 ) -> dict[str, Any]:
@@ -475,28 +479,41 @@ def run_shell_script(
         if not confirm(script):
             return _result("rejected", "user said no")
 
+    effective_timeout = min(float(timeout), MAX_TIMEOUT)
+
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             ["bash", "-c", script],
             cwd=resolved_cwd,
-            timeout=float(timeout),
             text=True,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as exc:
-        out_so_far = exc.stdout if isinstance(exc.stdout, str) else ""
-        err_so_far = exc.stderr if isinstance(exc.stderr, str) else ""
-        return _result("timeout", f"killed after {timeout}s", stdout=out_so_far, stderr=err_so_far)
+        try:
+            stdout, stderr = proc.communicate(timeout=effective_timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            out_so_far, err_so_far = proc.communicate()
+            return _result(
+                "timeout",
+                f"killed after {effective_timeout:g}s",
+                stdout=out_so_far or "",
+                stderr=err_so_far or "",
+            )
     except OSError as exc:
         return _result("error", f"execution error: {exc}")
 
     return _result(
-        "ok" if completed.returncode == 0 else "error",
+        "ok" if proc.returncode == 0 else "error",
         "",
-        stdout=completed.stdout,
-        stderr=completed.stderr,
-        returncode=completed.returncode,
+        stdout=stdout,
+        stderr=stderr,
+        returncode=proc.returncode,
     )
 
 

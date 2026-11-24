@@ -20,7 +20,8 @@ class LLMConfig:
     api_key: str = ""
     temperature: float = 0.0
     timeout: float = 20.0
-    max_tokens: int = 200
+    max_tokens: int = 1200
+    reasoning_effort: Optional[str] = "low"
 
 
 @dataclass(frozen=True)
@@ -104,13 +105,19 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
     else:
         base_url = LLMConfig.base_url
 
+    raw_reasoning_effort = env.get(
+        "GENO_LLM_REASONING_EFFORT",
+        LLMConfig.reasoning_effort or "",
+    ).strip().lower()
+
     llm = LLMConfig(
         base_url=base_url,
         model=env.get("GENO_LLM_MODEL", LLMConfig.model),
         api_key=api_key,
         temperature=_get_float(env, "GENO_LLM_TEMPERATURE", 0.0),
         timeout=_get_float(env, "GENO_LLM_TIMEOUT", 20.0),
-        max_tokens=_get_int(env, "GENO_LLM_MAX_TOKENS", 870),
+        max_tokens=_get_int(env, "GENO_LLM_MAX_TOKENS", 1200),
+        reasoning_effort=raw_reasoning_effort or None,
     )
 
     agent = AgentConfig(

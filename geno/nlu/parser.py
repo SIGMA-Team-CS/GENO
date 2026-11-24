@@ -139,7 +139,7 @@ class LLMIntentParser:
         first_response: AIMessage,
         messages: List[Any],
         raw_text: str,
-        max_steps: int = 4,
+        max_steps: int = 1,
     ) -> Intent | list[Intent]:
         """
         Collect distinct requested Intents across tool-call turns without
@@ -223,8 +223,8 @@ class LLMIntentParser:
                         )
                     )
 
-                # Stop early if the model produced zero new calls in this turn.
-                if new_calls_in_step == 0:
+                # Stop early if the model produced zero new calls or reached max_steps.
+                if new_calls_in_step == 0 or step >= max_steps:
                     break
 
                 next_res = self.agent.invoke_raw(messages)
@@ -242,6 +242,10 @@ class LLMIntentParser:
 
         except Exception:
             log.exception("Failed to parse tool calls in loop")
+            if len(intents) == 1:
+                return intents[0]
+            if intents:
+                return intents
             return Intent.unknown(raw_text)
 
     @staticmethod

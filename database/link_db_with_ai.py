@@ -22,6 +22,7 @@ import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Sequence
 
 from langchain_core.messages import (
@@ -319,11 +320,29 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
         self.recent_history_limit = (
             max(1, max_history_messages // 2)
             if max_history_messages
-            else 12
+            else 6
         )
         self.semantic_memory_limit = 5
         self.auto_extract_memories = True
-        self.extractor_llm: Optional[Runnable] = extractor_llm
+        if extractor_llm is not None:
+            self.extractor_llm: Optional[Runnable] = extractor_llm
+        elif llm is None and "groq.com" in (config.base_url or "").lower():
+            extractor_model = os.getenv(
+                "GENO_EXTRACTOR_MODEL", "openai/gpt-oss-20b"
+            ).strip()
+            if extractor_model and extractor_model != config.model:
+                self.extractor_llm = _agent_mod.build_chat_model(
+                    replace(
+                        config,
+                        model=extractor_model,
+                        max_tokens=512,
+                        reasoning_effort="low",
+                    )
+                )
+            else:
+                self.extractor_llm = None
+        else:
+            self.extractor_llm = None
         self._memory_lock = threading.RLock()
         self._llm_call_lock = threading.RLock()
         self._request_memory_cache: Dict[str, Optional[SystemMessage]] = {}
@@ -478,11 +497,12 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
             and isinstance(msg_list[0], SystemMessage)
             and str(getattr(msg_list[0], "content", "")).strip() == system_prompt_text
         ):
-            return [msg_list[0], mem_msg, *msg_list[1:]]
+            # self.chain already prepends AGENT_SYSTEM_PROMPT via self.prompt.
+            return [mem_msg, *msg_list[1:]]
 
-        if system_prompt_text:
-            return [SystemMessage(content=system_prompt_text), mem_msg, *msg_list]
-
+        # Do not prepend AGENT_SYSTEM_PROMPT here: self.chain's ChatPromptTemplate
+        # already inserts it as the first SystemMessage, so adding it here would
+        # duplicate the entire system prompt and waste TPM tokens.
         return [mem_msg, *msg_list]
 
     def _invoke_chain_locked(self, messages: Sequence[Any]) -> Any:
@@ -494,11 +514,16 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
             return self.model.invoke(list(messages))
 
     def _invoke_extractor_model(self, messages: Sequence[BaseMessage]) -> Any:
-        target_model = self.extractor_llm if self.extractor_llm is not None else self.model
-        if target_model is self.model:
-            with self._llm_call_lock:
-                return target_model.invoke(list(messages))
-        return target_model.invoke(list(messages))
+        if self.extractor_llm is not None:
+            try:
+                return self.extractor_llm.invoke(list(messages))
+            except Exception:
+                log.warning(
+                    "Extractor model failed; falling back to primary model.",
+                    exc_info=True,
+                )
+        with self._llm_call_lock:
+            return self.model.invoke(list(messages))
 
     def invoke_raw(self, text_or_messages: str | List[Any]) -> Any:
         msgs: List[Any] = (
