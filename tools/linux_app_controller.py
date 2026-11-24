@@ -67,24 +67,21 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 import time
 from typing import Any, Optional
 
-# Allow Dogtail inside a venv to find Ubuntu's system PyGObject (`gi`) package
 try:
-    import gi  # noqa: F401
+    from .analyze_app_support import (
+        _load_dogtail_rawinput,
+        _load_dogtail_root,
+        analyze_app_support,
+    )
 except ImportError:
-    if "/usr/lib/python3/dist-packages" not in sys.path:
-        sys.path.append("/usr/lib/python3/dist-packages")
-
-from dogtail.rawinput import key_combo, type_text
-from dogtail.tree import root
-
-try:
-    from .analyze_app_support import analyze_app_support
-except ImportError:
-    from analyze_app_support import analyze_app_support  # type: ignore[no-redef]
+    from analyze_app_support import (  # type: ignore[no-redef]
+        _load_dogtail_rawinput,
+        _load_dogtail_root,
+        analyze_app_support,
+    )
 
 CLICKABLE_ROLES = {
     "push button", "button", "toggle button", "switch",
@@ -125,6 +122,7 @@ def _get_name(node) -> str:
 
 
 def _find_app(app_name: str):
+    root = _load_dogtail_root()
     target = app_name.strip().lower()
     partial = None
     for node in root.applications():
@@ -257,6 +255,7 @@ def _execute_action(
     if action == "press_key":
         if not text_data:
             return False, "Error: 'text_data' is required for 'press_key'."
+        key_combo, _ = _load_dogtail_rawinput()
         for child in getattr(app, "children", []):
             if _safe_str(child, "roleName").lower() in {"frame", "window", "dialog"}:
                 try:
@@ -312,6 +311,7 @@ def _execute_action(
             element.text = text_data
             return True, f"Typed into '{element_name}' (EditableText)."
         except Exception:
+            _, type_text = _load_dogtail_rawinput()
             try:
                 element.grab_focus()
             except Exception:
@@ -348,6 +348,7 @@ def linux_app_controller(
     try:
         # LIST_APPS
         if action == "list_apps":
+            root = _load_dogtail_root()
             apps = [_safe_str(a, "name") for a in root.applications() if _safe_str(a, "name")]
             if not apps:
                 return "No applications are currently visible to AT-SPI2."
@@ -404,6 +405,8 @@ def linux_app_controller(
         _, msg = _execute_action(app, action, element_name, text_data, max_elements)
         return msg
 
+    except RuntimeError as exc:
+        return f"Error: {exc}"
     except Exception as exc:
         return f"Failed to execute '{action}' on '{app_name}': {exc}"
 

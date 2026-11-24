@@ -16,6 +16,11 @@ dependencies = [
     "selenium>=4.27.0",
 ]
 
+[project.optional-dependencies]
+gui = [
+    "dogtail>=2.1.2",
+]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["geno*", "tools*", "database*", "utilities*"]
