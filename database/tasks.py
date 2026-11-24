@@ -16,7 +16,7 @@ except ImportError:
 _UNSET = object()
 
 _SELECT_COLUMNS = (
-    "id, title, description, due_time, is_completed, created_at, updated_at"
+    "id, title, description, details, due_time, is_completed, created_at, updated_at"
 )
 
 
@@ -38,6 +38,7 @@ class TaskManager:
     def create_reminder(
         title: str,
         description: Optional[str] = None,
+        details: Optional[str] = None,
         due_time: Optional[str] = None,
         is_completed: bool = False,
     ) -> dict[str, Any]:
@@ -50,10 +51,10 @@ class TaskManager:
         with DatabaseManager.get_connection() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO reminders (title, description, due_time, is_completed)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO reminders (title, description, details, due_time, is_completed)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (cleaned_title, description, due_time, completed_flag),
+                (cleaned_title, description, details, due_time, completed_flag),
             )
             reminder_id = cursor.lastrowid
             row = conn.execute(
@@ -137,12 +138,13 @@ class TaskManager:
         *,
         title: Optional[str] = None,
         description: Any = _UNSET,
+        details: Any = _UNSET,
         due_time: Any = _UNSET,
         is_completed: Optional[bool] = None,
     ) -> Optional[dict[str, Any]]:
         """Update fields of a reminder. SQLite auto-updates `updated_at`.
 
-        Pass `description=None` or `due_time=None` to explicitly clear them.
+        Pass `description=None`, `details=None`, or `due_time=None` to clear them.
         """
         updates: list[str] = []
         params: list[Any] = []
@@ -157,6 +159,10 @@ class TaskManager:
         if description is not _UNSET:
             updates.append("description = ?")
             params.append(description)
+
+        if details is not _UNSET:
+            updates.append("details = ?")
+            params.append(details)
 
         if due_time is not _UNSET:
             updates.append("due_time = ?")
