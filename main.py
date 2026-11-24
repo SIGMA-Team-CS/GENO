@@ -14,13 +14,15 @@ import sys
 import time
 from pathlib import Path
 import re
+import os
 
-from database import DatabaseManager
+from database.db_manager import DatabaseManager
 # Agent components
 import database.link_db_with_ai
 from geno.agent.langchain_agent import GenoLangChainAgent
 from geno.agent.registry import build_default_registry
 from geno.agent.controller import GenoController
+from tools.reminder_tool import start_reminder_watcher, stop_reminder_watcher
 
 
 # Configuration
@@ -193,7 +195,7 @@ def run_voice_mode(INPUT_AUDIO):
         try:
             delete_audio(str(audio_path))
         except Exception:
-            log.exception("Audio deletion error")
+            os.exception("Audio deletion error")
             
 # =========================
 # Text Mode
@@ -271,18 +273,29 @@ def main(argv=None):
 
     # Setup logging.
     setup_logging(config.agent.log_level)
+
+    if not DatabaseManager.is_connected():
+        DatabaseManager.connect()
+    start_reminder_watcher()
+
     # Initialize controller and shared LLM agent.
     controller = create_controller(config)
 
-    # Start application.
-    if args.text:
+    try:
+        # Start application.
+        if args.text:
 
-        run_text_mode(controller)
+            run_text_mode(controller)
 
-    else:
+        else:
 
-        engine = Engine(run_voice_mode)
-        engine.start_streaming()
+            engine = Engine(run_voice_mode)
+            engine.start_streaming()
+    finally:
+        stop_reminder_watcher()
+        if DatabaseManager.is_connected():
+            DatabaseManager.close()
+
     return 0
 
 

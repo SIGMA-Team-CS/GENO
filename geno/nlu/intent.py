@@ -9,6 +9,10 @@ from typing import Any, Dict, FrozenSet
 # Actions requiring explicit user confirmation.
 CONFIRM_INTENTS: FrozenSet[str] = frozenset({
     "app.close",
+    "browser.firefox.close",
+    "system.basic_action",
+    "shell.run",
+    "display.control",
 })
 
 
@@ -16,6 +20,23 @@ CONFIRM_INTENTS: FrozenSet[str] = frozenset({
 ALLOWED_INTENTS: FrozenSet[str] = frozenset({
     "app.open",
     "app.close",
+    "app.analyze_support",
+    "system.basic_action",
+    "system.status",
+    "media.control",
+    "connectivity.control",
+    "clipboard.manage",
+    "browser.firefox",
+    "browser.firefox.close",
+    "desktop.linux_app",
+    "reminder.manage",
+    "reminder.watcher.start",
+    "reminder.watcher.stop",
+    "reminder.notify",
+    "shell.run",
+    "browser.web_app",
+    "web.search",
+    "display.control",
     "chat",
     "unknown",
 })
@@ -64,7 +85,21 @@ class Intent:
         )
 
 
-def needs_confirmation(intent_name: str) -> bool:
+def needs_confirmation(intent_name: str, entities: Dict[str, Any] | None = None) -> bool:
     """Check whether an intent requires user confirmation."""
 
-    return intent_name in CONFIRM_INTENTS
+    if intent_name not in CONFIRM_INTENTS:
+        return False
+
+    data = entities or {}
+    action = str(data.get("action") or data.get("action_type") or "").strip().lower()
+
+    # Only confirm system.basic_action when shutting down the system.
+    if intent_name == "system.basic_action":
+        return action == "shut down"
+
+    # Only confirm display.control when suspending the PC.
+    if intent_name == "display.control":
+        return action == "suspend"
+
+    return True

@@ -373,7 +373,14 @@ class GenoController:
                 continue
 
             try:
-                result = handler(**intent.entities)
+                call_entities = dict(intent.entities)
+                if intent.name == "shell.run" or (
+                    intent.name == "display.control"
+                    and str(call_entities.get("action", "")).strip().lower() == "suspend"
+                ):
+                    call_entities.setdefault("confirm", lambda _: True)
+
+                result = handler(**call_entities)
 
                 results.append({
                     "action": intent.name,

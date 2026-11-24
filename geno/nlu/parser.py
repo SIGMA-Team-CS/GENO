@@ -244,6 +244,11 @@ class LLMIntentParser:
             log.exception("Failed to parse tool calls in loop")
             return Intent.unknown(raw_text)
 
+    @staticmethod
+    def _has_non_empty_str(entities: Dict[str, Any], key: str) -> bool:
+        val = entities.get(key)
+        return isinstance(val, str) and bool(val.strip())
+
     def _build_action_intent(
         self,
         intent_name: str,
@@ -262,7 +267,7 @@ class LLMIntentParser:
 
         cleaned_entities = dict(entities or {})
 
-        if intent_name in ("app.open", "app.close"):
+        if intent_name == "app.analyze_support":
             if confidence < 0.7:
                 return None
 
@@ -277,12 +282,35 @@ class LLMIntentParser:
 
             cleaned_entities["app_name"] = app_name.strip()
 
+        elif intent_name == "shell.run":
+            if not self._has_non_empty_str(cleaned_entities, "script"):
+                log.warning("Missing or empty 'script' for 'shell.run'")
+                return None
+
+        elif intent_name == "web.search":
+            action = str(cleaned_entities.get("action") or "search").strip().lower()
+            if action == "fetch" and not self._has_non_empty_str(cleaned_entities, "url"):
+                log.warning("Missing 'url' for 'web.search' fetch")
+                return None
+            if action in ("search", "search_and_read") and not self._has_non_empty_str(cleaned_entities, "query"):
+                log.warning("Missing 'query' for 'web.search' %s", action)
+                return None
+
+        elif intent_name == "reminder.manage":
+            action = str(cleaned_entities.get("action") or "").strip().lower()
+            if action in ("add", "create") and not self._has_non_empty_str(cleaned_entities, "title"):
+                log.warning("Missing 'title' for 'reminder.manage' %s", action)
+                return None
+            if action in ("complete", "uncomplete", "update", "delete") and cleaned_entities.get("reminder_id") is None:
+                log.warning("Missing 'reminder_id' for 'reminder.manage' %s", action)
+                return None
+
         return Intent(
             name=intent_name,
             entities=cleaned_entities,
             confidence=confidence,
             raw_text=raw_text,
-            requires_confirmation=needs_confirmation(intent_name),
+            requires_confirmation=needs_confirmation(intent_name, cleaned_entities),
         )
 
     @staticmethod

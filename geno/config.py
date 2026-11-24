@@ -110,7 +110,7 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         api_key=api_key,
         temperature=_get_float(env, "GENO_LLM_TEMPERATURE", 0.0),
         timeout=_get_float(env, "GENO_LLM_TIMEOUT", 20.0),
-        max_tokens=_get_int(env, "GENO_LLM_MAX_TOKENS", 900),
+        max_tokens=_get_int(env, "GENO_LLM_MAX_TOKENS", 870),
     )
 
     agent = AgentConfig(

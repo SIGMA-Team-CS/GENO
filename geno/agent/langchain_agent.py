@@ -81,8 +81,19 @@ MULTIPLE TOOL CALLS:
 - If one action is unclear, ask for clarification instead of inventing its arguments.
 
 SUPPORTED ACTIONS:
-- Open applications (`open_app`).
-- Close applications (`close_app`).
+- Detect app automation support (AT-SPI2 / Playwright) via `analyze_app_support`.
+- Control system audio volume, mute/unmute, or system shutdown via `Basic_Actions`.
+- Read system status (battery, Wi-Fi, date/time) via `get_system_status`.
+- Control media playback via `media_control`.
+- Control Wi-Fi or Bluetooth via `connectivity_control`.
+- Read or copy clipboard text via `clipboard_manager`.
+- Control Mozilla Firefox via `firefox_controller` and `close_firefox`.
+- Control native Linux desktop apps via `linux_app_controller`.
+- Manage reminders and notifications via `reminder_tool`, `start_reminder_watcher`, `stop_reminder_watcher`, and `notify_reminder`.
+- Run safe Bash scripts on Linux via `run_shell_script`.
+- Control Chromium browsers or Electron apps via `web_app_controller`.
+- Search Google or fetch web page text via `web_search`.
+- Control Ubuntu/GNOME display, brightness, theme, Do Not Disturb, Night Light, notifications, lock screen, and suspend via `window_and_display`.
 
 TOOL RESULT HANDLING:
 - After a tool executes, carefully inspect its actual result.
