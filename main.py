@@ -13,12 +13,17 @@ import logging
 import sys
 import time
 from pathlib import Path
+import re
+import os
 
-from database import DatabaseManager
+from database.db_manager import DatabaseManager
 # Agent components
+import database.link_db_with_ai
 from geno.agent.langchain_agent import GenoLangChainAgent
 from geno.agent.registry import build_default_registry
 from geno.agent.controller import GenoController
+from tools.reminder_tool import start_reminder_watcher, stop_reminder_watcher
+
 
 # Configuration
 from geno.config import load_config
@@ -32,6 +37,7 @@ from geno.audio_ai.audio_convert import (
     say,
     delete_audio,
 )
+
 from audio.player import Player
 from audio.engine import Engine
 
@@ -46,7 +52,7 @@ log = logging.getLogger("geno")
 # Configuration
 # =========================
 
-controller=None
+controller = None
 
 LANGUAGE = "ar"
 
@@ -58,14 +64,32 @@ CHECK_INTERVAL = 0.5
 # =========================
 
 def make_parser(config):
-    """Create the LLM parser and its agent."""
+    """Create one shared LLM agent and parser."""
 
     agent = GenoLangChainAgent(config.llm)
 
-    return LLMIntentParser(
+    parser = LLMIntentParser(
         config.llm,
         agent=agent,
     )
+
+    return parser
+
+
+# =========================
+# Language Detection
+# =========================
+
+def get_current_language() -> str:
+    """Get the language detected for the current request."""
+
+    if controller is not None:
+        language = controller.current_language
+
+        if language in ("ar", "en"):
+            return language
+
+    return LANGUAGE
 
 
 # =========================
@@ -73,32 +97,44 @@ def make_parser(config):
 # =========================
 
 def speak(text: str):
-    """Convert text to audio, play it, then delete the audio file."""
+    """Generate and play speech using the detected language."""
 
     if not text:
         return
 
     audio_path = None
 
+    language = get_current_language()
+
     try:
-        # Convert text to an audio file
-        audio_path = asyncio.run(say(text, LANGUAGE))
+        while True:
+            try:
+              text=re.sub(r'[^\w\s]','',text)
+              audio_path = asyncio.run(
+            say(text, language)
+               )
+              if audio_path :
+                  break
+            except Exception as e:
+                log.warning(f"tts faild: {e}")
+            time.sleep(1)      
 
         if not audio_path:
             log.warning("TTS did not return an audio path.")
             return
-        player=Player()
-        # Play generated audio
-        player.play_file(audio_path)
 
+        player = Player()
+
+        player.play_file(audio_path)
+        delete_audio(audio_path)
     except Exception:
         log.exception("Audio playback error")
 
     finally:
-        # Delete audio file after playback
         if audio_path:
             try:
                 delete_audio(audio_path)
+
             except Exception:
                 log.exception("Audio deletion error")
 
@@ -115,30 +151,27 @@ def on_result(
     awaiting_confirmation=False,
     cancelled=False,
 ):
-    """Display and speak controller responses."""
+    """
+    Display and speak LLM-generated responses.
 
-    response = None
+    No hardcoded conversational or execution responses.
+    """
 
-    if message:
-        response = str(message)
-
-    elif cancelled:
-        response = "Operation cancelled."
-
-    elif awaiting_confirmation:
-        response = "Waiting for confirmation."
-
-    elif result is not None:
-        response = str(
-            getattr(result, "message", result)
+    if not message:
+        log.warning(
+            "No LLM-generated response received for intent: %s",
+            getattr(intent, "name", "unknown"),
         )
+        return
 
-    elif intent is not None:
-        response = f"{intent.name} {intent.entities}"
+    response = str(message).strip()
 
-    if response:
-        print(f"\n[Geno] {response}")
-        speak(response)
+    if not response:
+        return
+
+    print(f"\n[Geno] {response}")
+
+    speak(response)
 
 
 # =========================
@@ -146,49 +179,24 @@ def on_result(
 # =========================
 
 def run_voice_mode(INPUT_AUDIO):
-    """Watch for an audio file, transcribe it, then delete it."""
-
-    INPUT_AUDIO = Path(INPUT_AUDIO)
-
-    print("[Geno] Voice mode started.")
-    print(f"[Geno] Watching: {INPUT_AUDIO}")
-
-    while True:
-        try:
-            # Check if audio file exists
-            if not INPUT_AUDIO.is_file():
-                time.sleep(CHECK_INTERVAL)
-                continue
-
-            # Convert audio to text
-            transcript = sound_to_text(str(INPUT_AUDIO))
-
-            # Delete audio file immediately after transcription
-            try:
-                delete_audio(str(INPUT_AUDIO))
-            except Exception:
-                log.exception("Audio deletion error")
-
-            # Process transcript
-            if not transcript or not transcript.strip():
-                return
-
+    """Transcribe a single recorded audio file and process the transcript."""
+    audio_path = Path(INPUT_AUDIO)
+    if not audio_path.is_file():
+        return
+    try:
+        transcript = sound_to_text(str(audio_path))
+        if transcript and transcript.strip():
             print(f"\n[You] {transcript}")
-
             if controller is not None:
                 controller.handle_text(transcript)
-            return
-
-        except KeyboardInterrupt:
-            print("\n[Geno] Shutting down...")
-            break
-
-        except FileNotFoundError:
-            continue
-
+    except Exception:
+        log.exception("Voice processing error")
+    finally:
+        try:
+            delete_audio(str(audio_path))
         except Exception:
-            log.exception("Voice processing error")
-            time.sleep(CHECK_INTERVAL)
+            os.exception("Audio deletion error")
+            
 # =========================
 # Text Mode
 # =========================
@@ -201,6 +209,7 @@ def run_text_mode(controller):
 
     while True:
         try:
+
             text = input("\nYou: ").strip()
 
             if text.lower() == "exit":
@@ -219,11 +228,16 @@ def run_text_mode(controller):
 # =========================
 
 def create_controller(config):
-    """Initialize and return GenoController."""
+    """Initialize and connect all Geno components."""
 
+    # Create parser and shared agent.
     parser = make_parser(config)
 
+    # Build desktop action registry.
     registry = build_default_registry()
+
+    # Use the exact same agent instance.
+    agent = parser.agent
 
     return GenoController(
         config,
@@ -231,6 +245,7 @@ def create_controller(config):
         registry=registry,
         on_result=on_result,
         language=LANGUAGE,
+        agent=agent,
     )
 
 
@@ -242,7 +257,7 @@ def main(argv=None):
     global controller
 
     arg_parser = argparse.ArgumentParser(
-        description="Geno - Voice-controlled assistant"
+        description="Geno - Bilingual AI Desktop Assistant"
     )
 
     arg_parser.add_argument(
@@ -253,21 +268,33 @@ def main(argv=None):
 
     args = arg_parser.parse_args(argv)
 
-    # Load configuration
+    # Load configuration.
     config = load_config()
 
-    # Setup logging
+    # Setup logging.
     setup_logging(config.agent.log_level)
 
-    # Initialize controller
+    if not DatabaseManager.is_connected():
+        DatabaseManager.connect()
+    start_reminder_watcher()
+
+    # Initialize controller and shared LLM agent.
     controller = create_controller(config)
 
-    # Start application
-    if args.text:
-        run_text_mode(controller)
-    else:
-        engine = Engine(run_voice_mode)
-        engine.start_streaming()
+    try:
+        # Start application.
+        if args.text:
+
+            run_text_mode(controller)
+
+        else:
+
+            engine = Engine(run_voice_mode)
+            engine.start_streaming()
+    finally:
+        stop_reminder_watcher()
+        if DatabaseManager.is_connected():
+            DatabaseManager.close()
 
     return 0
 

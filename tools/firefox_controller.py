@@ -488,10 +488,11 @@ def _execute_action(
         return True, f"Clicked '{element_name}'."
 
     if action in {"type", "fill"}:
-        if not element_name.strip():
-            return False, "Error: 'element_name' is required for 'type'."
         if text_data == "":
             return False, "Error: 'text_data' is required for 'type'."
+        if not element_name.strip():
+            ActionChains(driver).send_keys(text_data).perform()
+            return True, f"Typed '{text_data}' into the currently focused element."
         el = _locate_element(driver, element_name, for_input=True)
         el.click()
         try:
@@ -583,7 +584,23 @@ def _execute_action(
         driver.refresh()
         return True, f"Reloaded {driver.current_url}"
 
+    if action in {"open", "launch"}:
+        if text_data.strip():
+            url = text_data.strip()
+            if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
+                url = "https://" + url
+            driver.get(url)
+        return True, f"Opened Firefox ({driver.title or driver.current_url})."
+
     return False, f"Error: Unknown action '{action}'."
+
+
+def _first_step_str(step: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for k in keys:
+        val = step.get(k)
+        if val is not None and str(val).strip():
+            return str(val)
+    return ""
 
 
 def firefox_controller(
@@ -633,8 +650,23 @@ def firefox_controller(
                 ok, msg = _execute_action(
                     driver,
                     action=step_action,
-                    element_name=str(step.get("element_name", "")),
-                    text_data=str(step.get("text_data", "")),
+                    element_name=_first_step_str(
+                        step,
+                        (
+                            "element_name",
+                            "element",
+                            "selector",
+                            "target",
+                            "name",
+                            "field",
+                            "label",
+                            "placeholder",
+                            "input",
+                        ),
+                    ),
+                    text_data=_first_step_str(
+                        step, ("text_data", "key", "keys", "shortcut", "text", "url", "value", "direction")
+                    ),
                     tab_index=step.get("tab_index"),
                     max_elements=max_elements,
                 )

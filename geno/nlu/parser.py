@@ -1,333 +1,412 @@
-"""LangChain-based intent parser over any OpenAI/OpenRouter-compatible endpoint.
-
-Uses LangChain's ChatOpenAI, ChatPromptTemplate, and tool-calling agent (with JSON
-response support), falling back to a keyword matcher when offline or if no API key
-is configured.
-"""
+"""LLM-based intent parser for Geno."""
 
 from __future__ import annotations
 
 import json
 import logging
-import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-import requests
-from langchain_core.messages import AIMessage, BaseMessage
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import Runnable
 from pydantic import BaseModel, Field
 
-from geno.agent.langchain_agent import GenoLangChainAgent, build_chat_model
-from geno.agent.tools import get_langchain_tools, tool_call_to_intent_parts
+from geno.agent.langchain_agent import GenoLangChainAgent
+from geno.agent.tools import get_langchain_tools
 from geno.config import LLMConfig
-from geno.nlu.intent import ALLOWED_INTENTS, Intent, IntentParseError, needs_confirmation
+from geno.nlu.intent import (
+    ALLOWED_INTENTS,
+    Intent,
+    needs_confirmation,
+)
 
 log = logging.getLogger(__name__)
 
-_SYSTEM_PROMPT = SYSTEM_PROMPT = """You are Geno, a bilingual Linux desktop voice assistant.
-You may either invoke one of the bound tools OR return a single JSON object and nothing else.
 
-## 1. Language
-- Support Arabic and English.
-- Always respond in the user's language. For mixed-language requests, use the dominant language.
-- Arabic responses MUST use full Tashkeel (diacritics) on all Arabic words to ensure accurate TTS pronunciation.
-- Follow correct Arabic grammar, syntax, and pronunciation.
-- Keep responses short, clear, and natural to minimize token usage.
-- Avoid unnecessary explanations and repetition.
-- Preserve the original spoken text when extracting entity values.
-- Never add or modify words inside extracted entity values.
-
-## 2. Allowed Intent Names
-Only use these exact intent names:
---------------------------------------------------
-app.open, app.close, unknown
-Never invent or return any other intent.
----------------------------------------------
-## 3. Entity Rules
-
-- app.open / app.close:
-  entities.app_name -> exact spoken application name (string).
-
-- media.* / volume.get / volume.mute / volume.unmute:
-  entities must be an empty object: {{}}.
------------------------------------------------
-
-
-## 4. Intent Recognition
-- Understand the user's actual intent, not just individual keywords.
-- Extract all required entities accurately.
-- Use the single best matching intent.
-- Do not guess missing application names, values, or parameters.
-- Do not invent entity values.
-- If a required entity is missing or ambiguous, do not invoke a tool.
-- If the request is conversational or unsupported, return unknown.
-
-## 5. Confidence
-- Confidence must be a number between 0.0 and 1.0.
-- Execute a tool only when confidence is >= 0.7.
-- If confidence is below 0.7, return unknown.
-- Never increase confidence just to force tool execution.
-
-## 6. Validation
------------------------------------------------------
-----------------------------------------------------
-- Required entities must be present and have the correct types.
-- Never pass invalid, incomplete, or assumed parameters to a tool.
-
-## 7. Safety
-- Be especially careful with system.shutdown, system.reboot, and system.suspend.
-- Never execute disruptive commands based on ambiguous requests.
-- Do not interpret casual conversation as a desktop command.
-- Never execute an unsupported action.
-
-## 8. Output Format
-When a command is supported and sufficiently clear:
-- Invoke the single best matching bound tool.
-- Use only its actual available schema and arguments.
-
-When a command is unclear, unsupported, incomplete, or has confidence below 0.7:
-- Return exactly this JSON structure:
-
-{{
-  "name": "unknown",
-  "entities": {{}},
-  "confidence": 0.3
-}}
-
-When returning JSON:
-- Output raw JSON only.
-- Use exactly these keys: "name", "entities", "confidence".
-- Do not use Markdown fences.
-- Do not add explanations or any additional text.
-- Ensure the JSON is valid.
-"""
-
-_REQUEST_TEMPLATE = """Transcript: {text}
-
-Understand the user's command in Arabic or English.
-Invoke the matching bound tool if the intent is clear and confidence is >= 0.7.
-Otherwise, return valid JSON only."""
 class IntentSchema(BaseModel):
-    """Pydantic schema representing a parsed Geno intent."""
+    """Schema representing a parsed Geno intent."""
 
-    name: str = Field(default="unknown", description="Canonical intent name from ALLOWED_INTENTS")
-    entities: Dict[str, Any] = Field(default_factory=dict, description="Extracted parameters for the intent")
-    confidence: float = Field(default=0.5, ge=0.0, le=1.0, description="Confidence score between 0.0 and 1.0")
+    name: str = Field(default="unknown")
+
+    entities: Dict[str, Any] = Field(
+        default_factory=dict
+    )
+
+    confidence: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+    )
 
 
-def _extract_entity(text: str, entity_re: Optional[re.Pattern[str]]) -> Optional[str]:
-    if entity_re is None:
-        return None
-    match = entity_re.search(text)
-    return match.group(1).strip() if match else None
-
-#--------------------------needed edit after adding new tool--------------------------------------------
-def _fallback_parse(text: str) -> Intent:
-    lowered = text.strip()
-    patterns = [
-        (
-            "app.open",
-            [
-                r"\bopen\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
-                r"\blaunch\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
-                r"\bstart\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
-
-                r"(?:افتح|افتحلي|شغل|شغّل|تشغيل|ابدأ)\s+(?:لي\s+)?(?:التطبيق|تطبيق|البرنامج|برنامج)?\s*(.+)",
-            ],
-        ),
-        (
-            "app.close",
-            [
-                r"\bclose\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
-                r"\bkill\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
-                r"\bquit\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
-                r"\bexit\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)",
-
-                r"(?:اقفل|أقفل|اغلق|أغلق|قفل|سكر|اخرج من|انهى|أنهي)\s+(?:لي\s+)?(?:التطبيق|تطبيق|البرنامج|برنامج)?\s*(.+)",
-            ],
-        ),
-    ]
-
-    for intent_name, regexes in patterns:
-        for rx in regexes:
-            match = re.search(rx, lowered, re.I)
-
-            if match:
-                app_name = match.group(1).strip()
-
-                if not app_name:
-                    continue
-
-                # Remove unnecessary punctuation
-                app_name = app_name.strip(" .،,!?؟")
-
-                if not app_name:
-                    continue
-
-                entities = {
-                    "app_name": app_name
-                }
-
-                return Intent(
-                    name=intent_name,
-                    entities=entities,
-                    confidence=0.7,
-                    raw_text=text,
-                    requires_confirmation=needs_confirmation(intent_name),
-                )
-    return Intent.unknown(text)
-#------------------------------------------------------------------------------------------------------------------
 class LLMIntentParser:
-    """LangChain-powered intent parser with tool-calling, structured JSON validation, and offline fallback."""
+    """LLM-powered parser for desktop commands and conversations."""
 
     def __init__(
         self,
         config: LLMConfig,
-        session: Optional[requests.Session] = None,
+        session=None,
         *,
         llm: Optional[Runnable] = None,
         agent: Optional[GenoLangChainAgent] = None,
         bind_tools: bool = True,
     ):
         self.config = config
-        self.session = session
-        self._llm = llm
-        self._agent = agent
-        self._bind_tools = bind_tools
-        self.prompt = ChatPromptTemplate.from_messages(
-            [
-                ("system", _SYSTEM_PROMPT),
-                ("human", _REQUEST_TEMPLATE),
-            ]
+
+        # Use the same agent instance throughout the application.
+        self.agent = agent or GenoLangChainAgent(
+            config,
+            llm=llm,
+            tools=(
+                get_langchain_tools()
+                if bind_tools
+                else []
+            ),
         )
-        self._chain: Optional[Runnable] = None
 
-    @property
-    def chain(self) -> Runnable:
-        """Build or return the LangChain Runnable pipeline (ChatPromptTemplate | ChatOpenAI)."""
-        if self._chain is None:
-            model = self._llm or build_chat_model(self.config)
-            if self._bind_tools and hasattr(model, "bind_tools"):
-                try:
-                    model = model.bind_tools(get_langchain_tools())
-                except Exception as exc:
-                    log.debug("Could not bind tools to model (%s); using plain prompt chain", exc)
-            self._chain = self.prompt | model
-        return self._chain
+    def _history_messages(self) -> List[Any]:
+        """Return a shallow copy of prior conversation messages from the agent."""
 
-    def parse(self, text: str) -> Intent:
-        if not self.config.api_key:
-            log.debug("no LLM API key; using keyword fallback parser")
-            return _fallback_parse(text)
+        history = getattr(self.agent, "chat_history", None)
+        if not history:
+            return []
+        return list(history)
 
-        # Support legacy injected requests.Session for backward-compatible unit tests
-        if self.session is not None and self._llm is None and self._agent is None:
-            return self._parse_via_session(text)
+    def parse(self, text: str) -> Intent | list[Intent]:
+        """
+        Understand user input through the LLM using a multi-turn tool loop
+        without executing side-effecting tools during parsing.
+
+        Returns:
+            - Intent when one action is requested.
+            - list[Intent] when multiple actions are requested.
+            - Intent(name="chat", ...) for normal conversation.
+        """
+
+        if not text or not text.strip():
+            return Intent.unknown(text or "")
+
+        text = text.strip()
 
         try:
-            if self._agent is not None:
-                response = self._agent.invoke_raw(text)
-            else:
-                response = self.chain.invoke({"text": text})
-        except Exception as exc:
-            log.warning("LangChain LLM call failed: %s; falling back to keyword parser", exc)
-            return _fallback_parse(text)
+            messages: List[Any] = [
+                *self._history_messages(),
+                HumanMessage(content=text),
+            ]
+            response = self.agent.invoke_raw(messages)
 
-        # 1. Check if the LangChain model returned a tool call
-        if isinstance(response, AIMessage) and getattr(response, "tool_calls", None):
-            tool_intent = GenoLangChainAgent._message_to_intent(response, raw_text=text)
-            if tool_intent is not None:
-                return tool_intent
+        except Exception:
+            log.exception("LLM intent parsing failed")
+            return Intent.unknown(text)
 
-        # 2. Otherwise extract string content from AIMessage / BaseMessage / str
-        if isinstance(response, BaseMessage):
-            content = response.content if isinstance(response.content, str) else json.dumps(response.content)
-        elif isinstance(response, dict):
-            content = json.dumps(response)
-        else:
-            content = str(response)
+        if not isinstance(response, AIMessage):
+            log.warning("Unexpected LLM response type")
+            return Intent.unknown(text)
 
-        parsed = self._validate(content, text)
-        if parsed.name == "unknown":
-            fallback = _fallback_parse(text)
-            if fallback.name != "unknown":
-                return fallback
-        return parsed
-
-    def _parse_via_session(self, text: str) -> Intent:
-        assert self.session is not None
-        payload: Dict[str, Any] = {
-            "model": self.config.model,
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": _REQUEST_TEMPLATE.format(text=text)},
-            ],
-            "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
-            "stream": False,
-        }
-        try:
-            response = self.session.post(
-                f"{self.config.base_url.rstrip('/')}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self.config.api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-                timeout=self.config.timeout,
+        # 1. Handle one or multiple tool calls through iterative planning loop.
+        tool_calls = getattr(response, "tool_calls", None)
+        if tool_calls:
+            return self._run_tool_loop_intents(
+                first_response=response,
+                messages=messages,
+                raw_text=text,
             )
-        except requests.RequestException as exc:
-            log.warning("LLM request failed: %s; falling back to keyword parser", exc)
-            return _fallback_parse(text)
 
-        if response.status_code != 200:
-            log.warning("LLM returned %s; falling back to keyword parser", response.status_code)
-            return _fallback_parse(text)
+        # 2. Normal conversational response.
+        content = self._get_content(response)
 
-        try:
-            data = response.json()
-            content = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, ValueError) as exc:
-            log.warning("Malformed LLM response: %s; falling back to keyword parser", exc)
-            return _fallback_parse(text)
+        if not content:
+            return Intent.unknown(text)
 
-        return self._validate(content, text)
-
-    @staticmethod
-    def _validate(content: str, raw_text: str) -> Intent:
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
-            cleaned = content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-            try:
-                data = json.loads(cleaned)
-            except json.JSONDecodeError:
-                return Intent.unknown(raw_text)
-
-        if not isinstance(data, dict):
-            return Intent.unknown(raw_text)
-
-        raw_name = str(data.get("name", "unknown")).strip()
-        raw_entities = data.get("entities") if isinstance(data.get("entities"), dict) else {}
-        try:
-            raw_conf = float(data.get("confidence", 0.5))
-        except (TypeError, ValueError):
-            raw_conf = 0.5
-        raw_conf = max(0.0, min(1.0, raw_conf))
-
-        schema = IntentSchema(name=raw_name, entities=raw_entities, confidence=raw_conf)
-        name, entities = tool_call_to_intent_parts(schema.name, schema.entities)
-        confidence = schema.confidence
-
-        if name not in ALLOWED_INTENTS:
-            name = "unknown"
-            confidence = min(confidence, 0.2)
+        stripped = content.lstrip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            parsed = self._validate(content, text)
+            if isinstance(parsed, list):
+                return parsed
+            if parsed.name != "unknown":
+                return parsed
 
         return Intent(
-            name=name,
-            entities=entities,
+            name="chat",
+            entities={"response": content},
+            confidence=0.95,
+            raw_text=text,
+            requires_confirmation=False,
+        )
+
+    def _run_tool_loop_intents(
+        self,
+        *,
+        first_response: AIMessage,
+        messages: List[Any],
+        raw_text: str,
+        max_steps: int = 1,
+    ) -> Intent | list[Intent]:
+        """
+        Collect distinct requested Intents across tool-call turns without
+        repeating identical tool calls in a loop.
+        """
+
+        intents: List[Intent] = []
+        seen_calls: set[str] = set()
+        current_response: Optional[AIMessage] = first_response
+        step = 0
+
+        try:
+            while current_response is not None and step < max_steps:
+                step += 1
+                tool_calls = getattr(current_response, "tool_calls", None) or []
+
+                if not tool_calls:
+                    break
+
+                messages.append(current_response)
+                new_calls_in_step = 0
+
+                for index, call in enumerate(tool_calls, start=1):
+                    tool_name = str(call.get("name", ""))
+                    tool_args = dict(call.get("args") or {})
+                    call_id = str(call.get("id") or f"call_{step}_{index}")
+
+                    call_signature = json.dumps(
+                        {"name": tool_name, "args": tool_args},
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    )
+
+                    if call_signature in seen_calls:
+                        messages.append(
+                            ToolMessage(
+                                content=json.dumps(
+                                    {
+                                        "tool": tool_name,
+                                        "arguments": tool_args,
+                                        "status": "already_planned",
+                                        "note": "This exact tool call is already queued. Do not repeat it.",
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                                tool_call_id=call_id,
+                            )
+                        )
+                        continue
+
+                    seen_calls.add(call_signature)
+                    new_calls_in_step += 1
+
+                    intent_name, entities = self._tool_to_intent(
+                        tool_name,
+                        tool_args,
+                    )
+
+                    intent = self._build_action_intent(
+                        intent_name=intent_name,
+                        entities=entities,
+                        raw_text=raw_text,
+                        confidence=0.95,
+                    )
+
+                    if intent is not None:
+                        intents.append(intent)
+
+                    messages.append(
+                        ToolMessage(
+                            content=json.dumps(
+                                {
+                                    "tool": tool_name,
+                                    "arguments": tool_args,
+                                    "status": "planned_in_queue",
+                                    "note": "Action added to execution queue. Only call a tool if another distinct action is still needed.",
+                                },
+                                ensure_ascii=False,
+                            ),
+                            tool_call_id=call_id,
+                        )
+                    )
+
+                # Stop early if the model produced zero new calls or reached max_steps.
+                if new_calls_in_step == 0 or step >= max_steps:
+                    break
+
+                next_res = self.agent.invoke_raw(messages)
+                current_response = (
+                    next_res if isinstance(next_res, AIMessage) else None
+                )
+
+            if not intents:
+                return Intent.unknown(raw_text)
+
+            if len(intents) == 1:
+                return intents[0]
+
+            return intents
+
+        except Exception:
+            log.exception("Failed to parse tool calls in loop")
+            if len(intents) == 1:
+                return intents[0]
+            if intents:
+                return intents
+            return Intent.unknown(raw_text)
+
+    @staticmethod
+    def _has_non_empty_str(entities: Dict[str, Any], key: str) -> bool:
+        val = entities.get(key)
+        return isinstance(val, str) and bool(val.strip())
+
+    def _build_action_intent(
+        self,
+        intent_name: str,
+        entities: Dict[str, Any],
+        raw_text: str,
+        confidence: float = 0.95,
+    ) -> Optional[Intent]:
+        """Validate and construct a single desktop action Intent."""
+
+        if intent_name not in ALLOWED_INTENTS:
+            log.warning("Unsupported intent '%s'", intent_name)
+            return None
+
+        if intent_name in ("unknown", "chat"):
+            return None
+
+        cleaned_entities = dict(entities or {})
+
+        if intent_name == "app.analyze_support":
+            if confidence < 0.7:
+                return None
+
+            app_name = cleaned_entities.get("app_name")
+            if not isinstance(app_name, str) or not app_name.strip():
+                log.warning(
+                    "Invalid app_name for '%s': %r",
+                    intent_name,
+                    app_name,
+                )
+                return None
+
+            cleaned_entities["app_name"] = app_name.strip()
+
+        elif intent_name == "shell.run":
+            if not self._has_non_empty_str(cleaned_entities, "script"):
+                log.warning("Missing or empty 'script' for 'shell.run'")
+                return None
+
+        elif intent_name == "web.search":
+            action = str(cleaned_entities.get("action") or "search").strip().lower()
+            if action == "fetch" and not self._has_non_empty_str(cleaned_entities, "url"):
+                log.warning("Missing 'url' for 'web.search' fetch")
+                return None
+            if action in ("search", "search_and_read") and not self._has_non_empty_str(cleaned_entities, "query"):
+                log.warning("Missing 'query' for 'web.search' %s", action)
+                return None
+
+        elif intent_name == "reminder.manage":
+            action = str(cleaned_entities.get("action") or "").strip().lower()
+            if action in ("add", "create") and not self._has_non_empty_str(cleaned_entities, "title"):
+                log.warning("Missing 'title' for 'reminder.manage' %s", action)
+                return None
+            if action in ("complete", "uncomplete", "update", "delete") and cleaned_entities.get("reminder_id") is None:
+                log.warning("Missing 'reminder_id' for 'reminder.manage' %s", action)
+                return None
+
+        return Intent(
+            name=intent_name,
+            entities=cleaned_entities,
             confidence=confidence,
             raw_text=raw_text,
-            requires_confirmation=needs_confirmation(name),
+            requires_confirmation=needs_confirmation(intent_name, cleaned_entities),
         )
+
+    @staticmethod
+    def _tool_to_intent(
+        tool_name: str,
+        tool_args: Dict[str, Any],
+    ):
+        """Map registered tool names to supported intents."""
+
+        from geno.agent.tools import tool_call_to_intent_parts
+
+        return tool_call_to_intent_parts(
+            tool_name,
+            tool_args,
+        )
+
+    @staticmethod
+    def _get_content(response: AIMessage) -> str:
+        """Extract readable text from an AIMessage."""
+
+        content = response.content
+
+        if isinstance(content, str):
+            return content.strip()
+
+        if isinstance(content, list):
+            parts = []
+
+            for item in content:
+                if isinstance(item, dict):
+                    text = item.get("text")
+                    if text:
+                        parts.append(str(text))
+                elif isinstance(item, str) and item.strip():
+                    parts.append(item.strip())
+
+            return " ".join(parts).strip()
+
+        return ""
+
+    def _validate(
+        self,
+        content: str,
+        raw_text: str,
+    ) -> Intent | list[Intent]:
+        """Validate a JSON intent response (single object or list)."""
+
+        try:
+            data = json.loads(content)
+        except Exception:
+            log.debug("Invalid JSON intent response")
+            return Intent.unknown(raw_text)
+
+        items = data if isinstance(data, list) else [data]
+        parsed_intents: List[Intent] = []
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+
+            try:
+                schema = IntentSchema(**item)
+            except Exception:
+                continue
+
+            if schema.name == "chat":
+                answer = schema.entities.get("response")
+                if isinstance(answer, str) and answer.strip():
+                    parsed_intents.append(
+                        Intent(
+                            name="chat",
+                            entities={"response": answer.strip()},
+                            confidence=schema.confidence,
+                            raw_text=raw_text,
+                            requires_confirmation=False,
+                        )
+                    )
+                continue
+
+            action_intent = self._build_action_intent(
+                intent_name=schema.name,
+                entities=schema.entities,
+                raw_text=raw_text,
+                confidence=schema.confidence,
+            )
+            if action_intent is not None:
+                parsed_intents.append(action_intent)
+
+        if not parsed_intents:
+            return Intent.unknown(raw_text)
+
+        if len(parsed_intents) == 1:
+            return parsed_intents[0]
+
+        return parsed_intents

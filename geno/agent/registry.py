@@ -2,8 +2,27 @@
 
 from __future__ import annotations
 import logging
-from typing import Any, Callable, Dict, Optional
-from geno.agent.tools import open_app, close_app
+from typing import Callable, Dict, Optional
+
+from geno.agent.tools import (
+    analyze_app_support,
+    Basic_Actions,
+    get_system_status,
+    media_control,
+    connectivity_control,
+    clipboard_manager,
+    firefox_controller,
+    close_firefox,
+    linux_app_controller,
+    reminder_tool,
+    start_reminder_watcher,
+    stop_reminder_watcher,
+    notify_reminder,
+    run_shell_script,
+    web_app_controller,
+    web_search,
+    window_and_display,
+)
 
 log = logging.getLogger(__name__)
 Handler = Callable[..., object]
@@ -27,7 +46,22 @@ class ActionRegistry:
 def build_default_registry() -> "ActionRegistry":
     registry = ActionRegistry()
 #-----------------connect between tool and intent----------------
-    registry.register("app.open", open_app)# for example connect
-    registry.register("app.close", close_app)#for example too 
+    registry.register("app.analyze_support", analyze_app_support)
+    registry.register("system.basic_action", Basic_Actions)
+    registry.register("system.status", get_system_status)
+    registry.register("media.control", media_control)
+    registry.register("connectivity.control", connectivity_control)
+    registry.register("clipboard.manage", clipboard_manager)
+    registry.register("browser.firefox", firefox_controller)
+    registry.register("browser.firefox.close", close_firefox)
+    registry.register("desktop.linux_app", linux_app_controller)
+    registry.register("reminder.manage", reminder_tool)
+    registry.register("reminder.watcher.start", start_reminder_watcher)
+    registry.register("reminder.watcher.stop", stop_reminder_watcher)
+    registry.register("reminder.notify", notify_reminder)
+    registry.register("shell.run", run_shell_script)
+    registry.register("browser.web_app", web_app_controller)
+    registry.register("web.search", web_search)
+    registry.register("display.control", window_and_display)
 #----------------------------------------------------------------
     return registry

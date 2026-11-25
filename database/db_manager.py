@@ -44,6 +44,69 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
     """,
+    """CREATE TABLE IF NOT EXISTS ai_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    memory_type TEXT NOT NULL
+        CHECK (memory_type IN ('long_term', 'learning')),
+
+    category TEXT NOT NULL,
+
+    subject TEXT NOT NULL DEFAULT 'general',
+
+    context_or_issue TEXT,
+
+    content TEXT NOT NULL,
+
+    priority INTEGER NOT NULL DEFAULT 5
+        CHECK (priority BETWEEN 1 AND 10),
+
+    confidence REAL NOT NULL DEFAULT 1.0
+        CHECK (confidence BETWEEN 0.0 AND 1.0),
+
+    source TEXT NOT NULL DEFAULT 'user_explicit',
+
+    usage_count INTEGER NOT NULL DEFAULT 0,
+
+    is_active INTEGER NOT NULL DEFAULT 1
+        CHECK (is_active IN (0, 1)),
+
+    last_used_at TEXT,
+
+    created_at TEXT NOT NULL DEFAULT
+        (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    updated_at TEXT NOT NULL DEFAULT
+        (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    expires_at TEXT
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_memory_type_active
+    ON ai_memory (memory_type, is_active);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_memory_category
+    ON ai_memory (category);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_memory_subject
+    ON ai_memory (subject);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_memory_priority
+    ON ai_memory (priority DESC);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_memory_expires
+    ON ai_memory (expires_at)
+    WHERE expires_at IS NOT NULL;
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_memory_last_used
+    ON ai_memory (last_used_at);
+    """,
     """
     CREATE TABLE IF NOT EXISTS reminders (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,6 +130,17 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     # ------------------------------------------------------------------
     # Triggers to automatically maintain `updated_at` in SQLite
     # ------------------------------------------------------------------
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_ai_memory_updated_at
+    AFTER UPDATE ON ai_memory
+    FOR EACH ROW
+    WHEN NEW.updated_at = OLD.updated_at
+    BEGIN
+        UPDATE ai_memory
+        SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = OLD.id;
+    END;
+    """,
     """
     CREATE TRIGGER IF NOT EXISTS trg_messages_updated_at
     AFTER UPDATE ON messages
