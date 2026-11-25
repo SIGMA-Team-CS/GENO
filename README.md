@@ -44,3 +44,11 @@ System packages installed by `setup.sh`: `portaudio19-dev python3-venv playerctl
 brightnessctl gnome-screenshot wl-clipboard speech-dispatcher libnotify-bin
 libglib2.0-bin procps`.
 
+### Optional GUI Automation Dependencies (`dogtail` & `ponytail`)
+Native Linux desktop UI automation (`tools.analyze_app_support` and `tools.linux_app_controller`) uses AT-SPI2 via `dogtail` as an optional dependency so that importing non-GUI tools (`web_app_controller`, `web_search`, `window_and_display`, `run_shell_script`, `reminder_tool`, etc.) never initializes AT-SPI2 or Wayland Ponytail at import time:
+- **Python optional extra**: `pip install "geno[gui]"` (installs `dogtail>=2.1.2`).
+- **System-level AT-SPI2 & Wayland Ponytail packages** (Ubuntu/Debian):
+  ```bash
+  sudo apt install python3-pyatspi python3-gi gnome-ponytail-daemon python3-gnome-ponytail-daemon
+  ```
+
