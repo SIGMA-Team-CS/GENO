@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
+from langchain.agents import create_agent
+from langchain.agents.middleware import (
+    ModelCallLimitMiddleware,
+    ModelRetryMiddleware,
+    wrap_tool_call,
+)
 from langchain_core.messages import (
     AIMessage,
+    BaseMessage,
     HumanMessage,
     SystemMessage,
     ToolMessage,
@@ -16,9 +25,12 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command, interrupt
 
-from geno.agent.tools import get_langchain_tools
+from geno.agent.tools import get_langchain_tools, shell_confirmation_granted
 from geno.config import LLMConfig
+from tools.run_shell_script import script_needs_confirmation
 
 log = logging.getLogger(__name__)
 
@@ -34,11 +46,14 @@ LANGUAGE & OUTPUT:
 CONVERSATION & HONESTY:
 - Distinguish questions from commands ("What is Firefox?" = answer; "Open Firefox" = command). Introduce yourself as Geno when asked.
 - Answer general questions and simple math directly in plain text (never JSON) without unnecessary tool calls.
-- Only claim capabilities backed by your registered tools. Never invent tool names, arguments, or results, and never expose raw tool output unless asked.
-- Confirm success only when tool output confirms it; if a tool fails, explain briefly.
+- Only claim capabilities backed by your registered tools. Never invent tool names, arguments, or results, and never expose raw tool output or internal parameter/code names (like element_name, text_data, press_key) to the user.
+- Confirm success only when tool output confirms it; if a tool fails, explain briefly in plain user language.
 
-MULTIPLE ACTIONS:
-- If the user requests multiple desktop actions, emit ALL needed tool calls together in a single turn in the requested order (do not stop early or ask before executing already-requested actions).
+MULTIPLE ACTIONS & UI WORKFLOW:
+- Execute ONLY what the user actually requested; do NOT invent extra follow-up steps.
+- For UI tasks on pages/settings where labels may be in another language (e.g., Danish/Arabic Chrome settings) or inside a newly opened dialog: NEVER guess labels blindly in one sequence. First navigate/click, then call `explore` to read the EXACT visible element labels, then continue step by step using those exact labels.
+- If a UI action fails because an element was not found, DO NOT give up immediately: call `explore` to see the real elements on screen and retry with the exact visible label.
+- If the user requests multiple desktop actions, call tools step by step until all requested actions are completed.
 
 TOOL SELECTION PRIORITY (STRICT):
 - ALWAYS pick the most specific dedicated tool first.
@@ -56,8 +71,60 @@ TOOL SELECTION PRIORITY (STRICT):
 """
 
 
+@dataclass
+class AgentTurnResult:
+    """Outcome of a single ReAct agent turn (completed or paused awaiting confirmation)."""
+
+    text: str = ""
+    interrupted: bool = False
+    interrupt_payload: Optional[Dict[str, Any]] = None
+    executed_records: List[Dict[str, Any]] = field(default_factory=list)
+    thread_id: str = ""
+
+
+def _build_shell_confirmation_middleware(confirm_destructive: bool):
+    """Pause the ReAct loop ONLY when `run_shell_script` runs a modifying command."""
+
+    @wrap_tool_call
+    def guard_shell_tool(request: Any, handler: Any) -> Any:
+        tc = request.tool_call
+        if tc.get("name") == "run_shell_script":
+            args = tc.get("args") or {}
+            script = str(args.get("script") or "")
+            needs_confirm, reason = script_needs_confirmation(script)
+            if needs_confirm:
+                if not confirm_destructive:
+                    with shell_confirmation_granted():
+                        return handler(request)
+
+                approved = interrupt(
+                    {
+                        "tool": "run_shell_script",
+                        "script": script,
+                        "reason": reason,
+                    }
+                )
+                if not approved:
+                    return ToolMessage(
+                        content=json.dumps(
+                            {
+                                "status": "rejected",
+                                "reason": "User declined execution of this shell command.",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        tool_call_id=tc.get("id") or "call_rejected",
+                        name="run_shell_script",
+                    )
+                with shell_confirmation_granted():
+                    return handler(request)
+        return handler(request)
+
+    return guard_shell_tool
+
+
 def build_chat_model(config: LLMConfig) -> ChatOpenAI:
-    """Create the configured Groq chat model."""
+    """Create the configured chat model."""
 
     kwargs: Dict[str, Any] = {
         "model": config.model,
@@ -66,7 +133,7 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
         "temperature": config.temperature,
         "timeout": config.timeout,
         "max_tokens": config.max_tokens,
-        "max_retries": 2,
+        "max_retries": 1,
     }
     if config.reasoning_effort:
         kwargs["reasoning_effort"] = config.reasoning_effort
@@ -75,7 +142,7 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
 
 
 class GenoLangChainAgent:
-    """Bilingual LangChain agent with unlimited temporary session memory."""
+    """Bilingual LangChain ReAct agent built with `create_agent`."""
 
     def __init__(
         self,
@@ -84,6 +151,8 @@ class GenoLangChainAgent:
         llm: Optional[Runnable] = None,
         tools: Optional[List[BaseTool]] = None,
         max_history_messages: Optional[int] = None,
+        confirm_destructive: bool = True,
+        max_model_calls: int = 8,
     ):
         self.config = config
 
@@ -105,6 +174,11 @@ class GenoLangChainAgent:
         self._base_llm = llm
         self._model = None
         self._chain: Optional[Runnable] = None
+        self._react_agent: Optional[Any] = None
+        self._checkpointer = InMemorySaver()
+        self._confirm_destructive = confirm_destructive
+        self._max_model_calls = max_model_calls
+        self._turn_input_counts: Dict[str, int] = {}
 
         # Temporary session memory in RAM only: unlimited when max_history_messages is None
         self.chat_history: List[Any] = []
@@ -216,6 +290,156 @@ class GenoLangChainAgent:
             self._chain = self.prompt | model
 
         return self._chain
+
+    @property
+    def react_agent(self) -> Any:
+        """Return the LangChain v1 `create_agent` ReAct graph with retry and smart confirmation."""
+
+        if self._react_agent is None:
+            middleware = [
+                ModelCallLimitMiddleware(
+                    run_limit=self._max_model_calls,
+                    exit_behavior="end",
+                ),
+                ModelRetryMiddleware(
+                    max_retries=3,
+                    initial_delay=3.0,
+                    backoff_factor=2.0,
+                    max_delay=30.0,
+                    jitter=True,
+                ),
+                _build_shell_confirmation_middleware(self._confirm_destructive),
+            ]
+            self._react_agent = create_agent(
+                model=self.model,
+                tools=self.tools,
+                system_prompt=AGENT_SYSTEM_PROMPT,
+                middleware=middleware,
+                checkpointer=self._checkpointer,
+            )
+
+        return self._react_agent
+
+    def _prepare_agent_messages(self, user_text: str) -> List[BaseMessage]:
+        """Build the message list passed into `react_agent` for a new user turn."""
+
+        return [*self.chat_history, HumanMessage(content=user_text)]
+
+    def _parse_react_result(
+        self,
+        result: Dict[str, Any],
+        thread_id: str,
+    ) -> AgentTurnResult:
+        """Extract either a pending confirmation interrupt or the completed response & tool records."""
+
+        interrupts = result.get("__interrupt__")
+        if interrupts:
+            first = interrupts[0]
+            payload = getattr(first, "value", first)
+            if not isinstance(payload, dict):
+                payload = {"value": payload}
+            return AgentTurnResult(
+                interrupted=True,
+                interrupt_payload=payload,
+                thread_id=thread_id,
+            )
+
+        input_len = self._turn_input_counts.pop(thread_id, 0)
+        all_messages = list(result.get("messages") or [])
+        new_messages = all_messages[input_len:] if input_len <= len(all_messages) else all_messages
+
+        tool_outputs_by_id: Dict[str, str] = {}
+        for msg in new_messages:
+            if isinstance(msg, ToolMessage):
+                call_id = str(getattr(msg, "tool_call_id", "") or "")
+                if call_id:
+                    tool_outputs_by_id[call_id] = self._extract_text_content(msg.content)
+
+        executed_records: List[Dict[str, Any]] = []
+        step_idx = 0
+        for msg in new_messages:
+            if not isinstance(msg, AIMessage):
+                continue
+            tcs = getattr(msg, "tool_calls", None) or []
+            if not tcs:
+                continue
+            step_idx += 1
+            for tc in tcs:
+                tname = str(tc.get("name", ""))
+                targs = dict(tc.get("args") or {})
+                cid = str(tc.get("id") or "")
+                raw_out = tool_outputs_by_id.get(cid, "")
+                lowered = raw_out.strip().lower()
+                if '"status": "rejected"' in lowered or "'status': 'rejected'" in lowered:
+                    status = "rejected"
+                elif lowered.startswith("error:") or lowered.startswith("failed"):
+                    status = "failed"
+                else:
+                    status = "success"
+                executed_records.append(
+                    {
+                        "step": step_idx,
+                        "tool": tname,
+                        "arguments": targs,
+                        "status": status,
+                        "result": raw_out,
+                    }
+                )
+
+        final_text = ""
+        for msg in reversed(new_messages):
+            if isinstance(msg, AIMessage):
+                extracted = self._extract_text_content(msg.content)
+                if extracted:
+                    final_text = extracted
+                    break
+
+        return AgentTurnResult(
+            text=final_text,
+            interrupted=False,
+            executed_records=executed_records,
+            thread_id=thread_id,
+        )
+
+    def invoke_agent_turn(
+        self,
+        user_text: str,
+        *,
+        thread_id: Optional[str] = None,
+        confirm_destructive: Optional[bool] = None,
+    ) -> AgentTurnResult:
+        """Run one ReAct turn via `create_agent` (may pause on modifying shell commands)."""
+
+        if (
+            confirm_destructive is not None
+            and confirm_destructive != self._confirm_destructive
+        ):
+            self._confirm_destructive = confirm_destructive
+            self._react_agent = None
+
+        tid = thread_id or f"turn-{uuid4().hex}"
+        messages = self._prepare_agent_messages(user_text)
+        self._turn_input_counts[tid] = len(messages)
+
+        result = self.react_agent.invoke(
+            {"messages": messages},
+            config={"configurable": {"thread_id": tid}},
+        )
+        return self._parse_react_result(result, tid)
+
+    def resume_agent_turn(
+        self,
+        approved: bool,
+        *,
+        thread_id: str,
+    ) -> AgentTurnResult:
+        """Resume a paused `create_agent` turn after the user approves or declines."""
+
+        result = self.react_agent.invoke(
+            Command(resume=bool(approved)),
+            config={"configurable": {"thread_id": thread_id}},
+        )
+        return self._parse_react_result(result, thread_id)
 
     def invoke_raw(
         self,

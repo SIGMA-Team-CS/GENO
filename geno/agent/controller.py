@@ -48,8 +48,12 @@ class GenoController:
         self.state = State.IDLE
         self.command_text = ""
 
-        # Support multiple intents in one request.
+        # Support multiple intents in one request (legacy path).
         self.current_intents: list[Intent] = []
+
+        # Pending ReAct (`create_agent`) confirmation state.
+        self._pending_thread_id: Optional[str] = None
+        self._pending_interrupt: Optional[dict[str, Any]] = None
 
         self.current_language = language
 
@@ -130,11 +134,98 @@ class GenoController:
             log.exception("LLM response generation failed")
             return ""
 
+    def _uses_react_agent(self) -> bool:
+        """Return True when the configured agent supports `create_agent` ReAct turns."""
+        return (
+            self.agent is not None
+            and callable(getattr(self.agent, "invoke_agent_turn", None))
+            and callable(getattr(self.agent, "resume_agent_turn", None))
+        )
+
+    def _handle_react_turn(self, user_prompt: str, turn: Any) -> None:
+        """Handle either a confirmation pause or completion from a `create_agent` turn."""
+
+        if getattr(turn, "interrupted", False):
+            payload = getattr(turn, "interrupt_payload", None) or {}
+            self.state = State.CONFIRMING
+            self._pending_thread_id = str(getattr(turn, "thread_id", "") or "")
+            self._pending_interrupt = payload
+
+            script = payload.get("script") or payload.get("value") or ""
+            reason = payload.get("reason") or "modifying system state"
+            question = self._llm_response(
+                tool_name="confirmation",
+                tool_result=(
+                    f"The assistant wants to run a shell command: {script} "
+                    f"(Reason: {reason}). "
+                    "Ask the user briefly in plain language whether they want to run it. "
+                    "Do not execute anything yet."
+                ),
+            )
+
+            self.on_result(
+                None,
+                awaiting_confirmation=True,
+                message=question,
+            )
+            log.info("awaiting confirmation for shell command")
+            return
+
+        executed_records = list(getattr(turn, "executed_records", None) or [])
+        final_text = str(getattr(turn, "text", "") or "").strip()
+
+        if not final_text:
+            final_text = self._llm_response(
+                tool_name="agent_actions",
+                tool_result=json.dumps(executed_records, ensure_ascii=False)
+                if executed_records
+                else "The request was processed.",
+            )
+
+        log.info(
+            "ReAct turn completed (%d tool call(s))",
+            len(executed_records),
+        )
+
+        self.on_result(
+            None,
+            result=executed_records,
+            message=final_text,
+        )
+
+        self._record_turn(
+            user_prompt,
+            final_text,
+            executed_records=executed_records,
+        )
+        self._reset()
+
     def _execute_command(self) -> None:
         if not self.command_text:
             return
 
         user_prompt = self.command_text
+
+        # Preferred path: LangChain v1 `create_agent` ReAct loop with smart confirmation.
+        if self._uses_react_agent():
+            try:
+                turn = self.agent.invoke_agent_turn(
+                    user_prompt,
+                    confirm_destructive=self.config.agent.confirm_destructive,
+                )
+            except Exception:
+                log.exception("ReAct agent execution failed")
+                response = self._llm_response(
+                    tool_name="agent",
+                    tool_result="ERROR: The assistant encountered a temporary error while processing the request.",
+                )
+                self.on_result(None, message=response)
+                self._record_turn(user_prompt, response)
+                self._reset()
+                return
+
+            self._handle_react_turn(user_prompt, turn)
+            return
 
         try:
             parsed = self.parser.parse(self.command_text)
@@ -275,6 +366,86 @@ class GenoController:
         self._run_actions(intents)
 
     def _handle_confirm(self, text: str) -> None:
+
+        # ReAct (`create_agent`) confirmation resume path.
+        if self._pending_thread_id:
+            user_prompt = self.command_text or text
+            decision = self.confirm.interpret(text)
+            thread_id = self._pending_thread_id
+
+            if decision == ConfirmationResult.YES:
+                self._pending_thread_id = None
+                self._pending_interrupt = None
+                self.state = State.IDLE
+                try:
+                    turn = self.agent.resume_agent_turn(
+                        True,
+                        thread_id=thread_id,
+                    )
+                except Exception:
+                    log.exception("Failed to resume ReAct turn after approval")
+                    response = self._llm_response(
+                        tool_name="confirmation",
+                        tool_result="ERROR: Failed to execute the approved command.",
+                    )
+                    self.on_result(None, message=response)
+                    self._record_turn(user_prompt, response)
+                    self._reset()
+                    return
+
+                self._handle_react_turn(user_prompt, turn)
+                return
+
+            if decision == ConfirmationResult.NO:
+                self._pending_thread_id = None
+                self._pending_interrupt = None
+                self.state = State.IDLE
+                executed_records: list[dict[str, Any]] = []
+                response = ""
+                try:
+                    turn = self.agent.resume_agent_turn(
+                        False,
+                        thread_id=thread_id,
+                    )
+                    response = str(getattr(turn, "text", "") or "").strip()
+                    executed_records = list(getattr(turn, "executed_records", None) or [])
+                except Exception:
+                    log.exception("Failed to resume ReAct turn after cancellation")
+
+                if not response:
+                    response = self._llm_response(
+                        tool_name="confirmation",
+                        tool_result="The user declined the command. Nothing was executed.",
+                    )
+
+                self.on_result(
+                    None,
+                    cancelled=True,
+                    message=response,
+                )
+                self._record_turn(
+                    user_prompt,
+                    response,
+                    executed_records=executed_records,
+                )
+                log.info("user cancelled the pending shell command")
+                self._reset()
+                return
+
+            response = self._llm_response(
+                tool_name="confirmation",
+                tool_result=(
+                    "The user's answer was unclear. "
+                    "Ask them to answer yes or no. "
+                    "Do not execute any action."
+                ),
+            )
+            self.on_result(
+                None,
+                awaiting_confirmation=True,
+                message=response,
+            )
+            return
 
         if not self.current_intents:
             self._reset()
@@ -460,3 +631,5 @@ class GenoController:
         self.state = State.IDLE
         self.command_text = ""
         self.current_intents = []
+        self._pending_thread_id = None
+        self._pending_interrupt = None

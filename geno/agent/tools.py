@@ -1,6 +1,8 @@
 """LangChain @tool definitions wrapping Geno's desktop actions."""
 from __future__ import annotations
-from typing import Any, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from langchain_core.tools import BaseTool, tool
 
 from tools.analyze_app_support import analyze_app_support
@@ -83,9 +85,9 @@ clipboard_manager_tool = tool(
 firefox_controller_tool = tool(
     description=(
         "Controls Mozilla Firefox on Ubuntu via Selenium. "
-        "Actions: navigate, explore, click, type, press_key, read, scroll, back, forward, reload, "
+        "Actions: open, navigate, explore, click, type, press_key, read, scroll, back, forward, reload, "
         "list_tabs, switch_tab, new_tab, close_tab, close_browser, sequence. "
-        "Key params: action, element_name, text_data, steps, tab_index."
+        "Key params: action, element_name, text_data (URL/text/key), steps, tab_index."
     )
 )(firefox_controller)
 close_firefox_tool = tool(
@@ -107,6 +109,19 @@ reminder_tool_lc = tool(
         "Key params: action, title, description, details, due_time, in_minutes, in_seconds, reminder_id, notify."
     )
 )(reminder_tool)
+_SHELL_CONFIRMED: ContextVar[bool] = ContextVar("_SHELL_CONFIRMED", default=False)
+
+
+@contextmanager
+def shell_confirmation_granted() -> Iterator[None]:
+    """Temporarily mark the current run_shell_script invocation as user-approved."""
+    token = _SHELL_CONFIRMED.set(True)
+    try:
+        yield
+    finally:
+        _SHELL_CONFIRMED.reset(token)
+
+
 def _start_reminder_watcher_lc(idle_check_seconds: float = 60.0) -> None:
     return start_reminder_watcher(idle_check_seconds=idle_check_seconds)
 
@@ -116,9 +131,10 @@ def _run_shell_script_lc(
     timeout: float = 10,
     cwd: Optional[str] = None,
 ) -> Dict[str, Any]:
+    confirm_cb = (lambda _: True) if _SHELL_CONFIRMED.get() else None
     if cwd is None:
-        return run_shell_script(script=script, timeout=timeout)
-    return run_shell_script(script=script, timeout=timeout, cwd=cwd)
+        return run_shell_script(script=script, timeout=timeout, confirm=confirm_cb)
+    return run_shell_script(script=script, timeout=timeout, cwd=cwd, confirm=confirm_cb)
 
 
 def _window_and_display_lc(
@@ -159,9 +175,9 @@ run_shell_script_tool = tool(
 web_app_controller_tool = tool(
     description=(
         "Controls Chromium browsers (Chrome, Brave, Edge) or Electron apps (VS Code, Discord, etc.) via Playwright CDP. "
-        "Actions: list_tabs, switch_tab, new_tab, close_tab, navigate, explore, click, type, press_key, read, "
+        "Actions: open, list_tabs, switch_tab, new_tab, close_tab, navigate, explore, click, type, press_key, read, "
         "scroll, back, forward, reload, sequence. "
-        "Key params: app_name, action, element_name, text_data, steps, tab_index, port."
+        "Key params: app_name, action, element_name, text_data (required for navigate URL, type text, press_key shortcut like 'Control+Shift+I', or scroll direction), steps, tab_index, port."
     )
 )(web_app_controller)
 web_search_tool = tool(

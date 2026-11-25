@@ -425,6 +425,41 @@ def _validate_cwd(cwd: Optional[str | Path]) -> tuple[Optional[str], Optional[st
     return str(resolved), None
 
 
+def script_needs_confirmation(script: str) -> tuple[bool, str]:
+    """Check whether a Bash script requires explicit user confirmation before execution.
+
+    Returns ``(False, "")`` for read-only scripts (run directly) as well as invalid/denied
+    scripts (so ``run_shell_script`` can return its denial immediately without prompting).
+    Returns ``(True, reason)`` only for allowed scripts that modify state or run code.
+    """
+    if not isinstance(script, str) or not script.strip():
+        return False, ""
+    if len(script) > MAX_SCRIPT_LENGTH or "\x00" in script:
+        return False, ""
+
+    cleaned = _strip_comments(script)
+    if not cleaned.strip():
+        return False, ""
+    if _FORK_BOMB_RE.search(cleaned) or _SECRET_PATHS_RE.search(cleaned):
+        return False, ""
+
+    segments = _extract_command_segments(cleaned)
+    needs_confirmation = _has_file_write_redirect(cleaned)
+
+    for tokens in segments:
+        for tok in tokens:
+            if _SECRET_PATHS_RE.search(tok):
+                return False, ""
+        denial_reason, seg_needs_confirm = _inspect_segment(tokens)
+        if denial_reason is not None:
+            return False, ""
+        needs_confirmation |= seg_needs_confirm
+
+    if needs_confirmation:
+        return True, "script modifies files, permissions, or system state"
+    return False, ""
+
+
 def run_shell_script(
     script: str,
     timeout: int | float = DEFAULT_TIMEOUT,

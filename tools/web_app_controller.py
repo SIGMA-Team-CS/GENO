@@ -345,9 +345,11 @@ def _locate_element(page: Page, element_name: str, *, for_input: bool = False):
     else:
         candidates = (
             page.get_by_role("button", name=target, exact=False).first,
+            page.get_by_role("checkbox", name=target, exact=False).first,
             page.get_by_role("link", name=target, exact=False).first,
             page.get_by_role("tab", name=target, exact=False).first,
             page.get_by_role("menuitem", name=target, exact=False).first,
+            page.get_by_role("switch", name=target, exact=False).first,
             page.get_by_label(target, exact=False).first,
             page.get_by_text(target, exact=False).first,
         )
@@ -363,14 +365,37 @@ def _locate_element(page: Page, element_name: str, *, for_input: bool = False):
 
 
 def _read_page_text(page: Page) -> str:
-    """Extract clean visible main content without footer/contentinfo clutter."""
+    """Extract clean visible main content (including open Shadow DOM like chrome://settings)."""
     js = """() => {
         const root = document.querySelector('#search, main, [role="main"], article') || document.body;
         if (!root) return '';
-        let text = root.innerText || '';
-        for (const noise of root.querySelectorAll('footer, [role="contentinfo"]')) {
-            const t = (noise.innerText || '').trim();
-            if (t) text = text.replace(t, '');
+        let text = (root.innerText || '').trim();
+        if (!text) {
+            const parts = [];
+            const walk = (node) => {
+                if (!node) return;
+                if (node.nodeType === Node.TEXT_NODE) {
+                    const t = (node.textContent || '').trim();
+                    if (t) parts.push(t);
+                    return;
+                }
+                if (node.nodeType !== Node.ELEMENT_NODE) return;
+                const tag = node.tagName.toLowerCase();
+                if (tag === 'script' || tag === 'style') return;
+                const style = window.getComputedStyle(node);
+                if (style && (style.display === 'none' || style.visibility === 'hidden')) return;
+                if (node.shadowRoot) {
+                    for (const child of node.shadowRoot.childNodes) walk(child);
+                }
+                for (const child of node.childNodes) walk(child);
+            };
+            walk(root);
+            text = parts.join('\\n');
+        } else {
+            for (const noise of root.querySelectorAll('footer, [role="contentinfo"]')) {
+                const t = (noise.innerText || '').trim();
+                if (t) text = text.replace(t, '');
+            }
         }
         return text.trim();
     }"""
@@ -383,34 +408,47 @@ def _explore_page(page: Page, max_elements: int) -> str:
     js = """(limit) => {
         const selector = [
             'a[href]', 'button', 'input', 'textarea', 'select',
+            'cr-button', 'cr-icon-button', 'cr-checkbox', 'cr-toggle',
             '[role="button"]', '[role="link"]', '[role="textbox"]',
             '[role="searchbox"]', '[role="tab"]', '[role="menuitem"]',
+            '[role="checkbox"]', '[role="switch"]',
             '[contenteditable="true"]'
         ].join(',');
         const out = [];
         const seen = new Set();
-        for (const el of document.querySelectorAll(selector)) {
-            const rect = el.getBoundingClientRect();
-            if (rect.width === 0 || rect.height === 0) continue;
-            const style = window.getComputedStyle(el);
-            if (style.visibility === 'hidden' || style.display === 'none') continue;
-            const role = el.getAttribute('role') || el.tagName.toLowerCase();
-            const label = (
-                el.getAttribute('aria-label') ||
-                el.getAttribute('placeholder') ||
-                el.getAttribute('title') ||
-                el.innerText ||
-                el.value ||
-                el.getAttribute('name') ||
-                ''
-            ).replace(/\\s+/g, ' ').trim().slice(0, 80);
-            if (!label) continue;
-            const key = `[${role}] ${label}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            out.push(key);
-            if (out.length >= limit) break;
-        }
+
+        const collect = (root) => {
+            if (!root || out.length >= limit) return;
+            for (const el of root.querySelectorAll(selector)) {
+                if (out.length >= limit) break;
+                const rect = el.getBoundingClientRect();
+                if (rect.width === 0 || rect.height === 0) continue;
+                const style = window.getComputedStyle(el);
+                if (style.visibility === 'hidden' || style.display === 'none') continue;
+                const role = el.getAttribute('role') || el.tagName.toLowerCase();
+                const label = (
+                    el.getAttribute('aria-label') ||
+                    el.getAttribute('placeholder') ||
+                    el.getAttribute('title') ||
+                    el.innerText ||
+                    el.textContent ||
+                    el.value ||
+                    el.getAttribute('name') ||
+                    ''
+                ).replace(/\\s+/g, ' ').trim().slice(0, 80);
+                if (!label) continue;
+                const key = `[${role}] ${label}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                out.push(key);
+            }
+            for (const el of root.querySelectorAll('*')) {
+                if (out.length >= limit) break;
+                if (el.shadowRoot) collect(el.shadowRoot);
+            }
+        };
+
+        collect(document);
         return out;
     }"""
     elements = page.evaluate(js, max_elements) or []
@@ -471,6 +509,15 @@ def _execute_action(
         next_page = remaining[-1] if remaining else page
         return True, f"Closed tab ({closed_url}).", next_page
 
+    if action in {"open", "launch"}:
+        page.bring_to_front()
+        if text_data.strip():
+            url = text_data.strip()
+            if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
+                url = "https://" + url
+            page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        return True, f"Opened {page.title() or page.url or 'application'}.", page
+
     if action in {"navigate", "goto"}:
         if not text_data.strip():
             return False, "Error: 'text_data' (URL) is required for 'navigate'.", page
@@ -499,10 +546,12 @@ def _execute_action(
         return True, f"Clicked '{element_name}'.", page
 
     if action in {"type", "fill"}:
-        if not element_name.strip():
-            return False, "Error: 'element_name' is required for 'type'.", page
         if text_data == "":
             return False, "Error: 'text_data' is required for 'type'.", page
+        if not element_name.strip():
+            page.bring_to_front()
+            page.keyboard.type(text_data)
+            return True, f"Typed '{text_data}' into the currently focused element.", page
         loc = _locate_element(page, element_name, for_input=True)
         loc.wait_for(state="visible", timeout=10000)
         loc.click(timeout=5000)
@@ -510,10 +559,14 @@ def _execute_action(
         return True, f"Typed '{text_data}' into '{element_name}'.", page
 
     if action == "press_key":
-        if not text_data.strip():
+        key_combo = text_data.strip()
+        if not key_combo:
             return False, "Error: 'text_data' (key name) is required for 'press_key'.", page
-        page.keyboard.press(text_data.strip())
-        if text_data.strip().lower() in {"enter", "return"}:
+        # Normalize common LLM shortcut aliases (e.g. "Ctrl+Shift+I" -> "Control+Shift+I")
+        key_combo = re.sub(r"\bCtrl\b", "Control", key_combo, flags=re.IGNORECASE)
+        page.bring_to_front()
+        page.keyboard.press(key_combo)
+        if key_combo.lower() in {"enter", "return"}:
             time.sleep(1.0)
             if not _wait_for_human_captcha(page):
                 try:
@@ -521,7 +574,7 @@ def _execute_action(
                 except Exception:
                     pass
                 return False, f"Blocked: CAPTCHA was not solved within {int(DEFAULT_CAPTCHA_TIMEOUT)}s; closed tab.", page
-        return True, f"Pressed key '{text_data.strip()}'.", page
+        return True, f"Pressed key '{key_combo}'.", page
 
     if action == "read":
         if not _wait_for_human_captcha(page):
@@ -564,6 +617,14 @@ def _execute_action(
         return True, f"Reloaded {page.url}", page
 
     return False, f"Error: Unknown action '{action}'.", page
+
+
+def _first_step_str(step: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for k in keys:
+        val = step.get(k)
+        if val is not None and str(val).strip():
+            return str(val)
+    return ""
 
 
 def web_app_controller(
@@ -622,8 +683,23 @@ def web_app_controller(
                             browser,
                             page,
                             action=step_action,
-                            element_name=str(step.get("element_name", "")),
-                            text_data=str(step.get("text_data", "")),
+                            element_name=_first_step_str(
+                                step,
+                                (
+                                    "element_name",
+                                    "element",
+                                    "selector",
+                                    "target",
+                                    "name",
+                                    "field",
+                                    "label",
+                                    "placeholder",
+                                    "input",
+                                ),
+                            ),
+                            text_data=_first_step_str(
+                                step, ("text_data", "key", "keys", "shortcut", "text", "url", "value", "direction")
+                            ),
                             tab_index=step.get("tab_index"),
                             max_elements=max_elements,
                         )

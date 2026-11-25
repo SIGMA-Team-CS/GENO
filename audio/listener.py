@@ -48,9 +48,12 @@ class Listener:
     def stream(self, dtype='float32'):
         return sd.InputStream(samplerate=self.__rate, channels=self.__channels, dtype=dtype, blocksize=self.__block_size, callback=self.audio_callback)
 
-    def start_recording(self):
+    def clear_queue(self):
         with self.__q.mutex:
             self.__q.queue.clear()
+
+    def start_recording(self):
+        self.clear_queue()
 
         self.__recorded_frames = []
         self.__is_recording = True

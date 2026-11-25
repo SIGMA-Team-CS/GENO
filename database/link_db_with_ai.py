@@ -309,12 +309,16 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
         tools: Optional[List[BaseTool]] = None,
         max_history_messages: Optional[int] = None,
         extractor_llm: Optional[Runnable] = None,
+        confirm_destructive: bool = True,
+        max_model_calls: int = 8,
     ) -> None:
         super().__init__(
             config,
             llm=llm,
             tools=tools,
             max_history_messages=max_history_messages,
+            confirm_destructive=confirm_destructive,
+            max_model_calls=max_model_calls,
         )
         self.memory_manager = get_shared_memory_manager()
         self.recent_history_limit = (
@@ -524,6 +528,23 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
                 )
         with self._llm_call_lock:
             return self.model.invoke(list(messages))
+
+    def _prepare_agent_messages(self, user_text: str) -> List[BaseMessage]:
+        """
+        تجهيز رسائل `create_agent` بالذاكرة الدلالية المسترجعة مرة واحدة
+        بدون تكرار AGENT_SYSTEM_PROMPT (لأن `create_agent` يضيفه تلقائياً).
+        """
+        with self._memory_lock:
+            history_snapshot = list(self.chat_history)
+
+        ordered: List[BaseMessage] = []
+        mem_msg = self._retrieve_memory_once_for_query(user_text)
+        if mem_msg is not None:
+            ordered.append(mem_msg)
+
+        ordered.extend(history_snapshot)
+        ordered.append(HumanMessage(content=user_text))
+        return ordered
 
     def invoke_raw(self, text_or_messages: str | List[Any]) -> Any:
         msgs: List[Any] = (

@@ -333,6 +333,14 @@ def _execute_action(
     return False, f"Error: Unknown action '{action}'."
 
 
+def _first_step_str(step: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for k in keys:
+        val = step.get(k)
+        if val is not None and str(val).strip():
+            return str(val)
+    return ""
+
+
 def linux_app_controller(
     app_name: str,
     action: str,
@@ -389,8 +397,22 @@ def linux_app_controller(
                 ok, msg = _execute_action(
                     app,
                     action=step_action,
-                    element_name=str(step.get("element_name", "")),
-                    text_data=str(step.get("text_data", "")),
+                    element_name=_first_step_str(
+                        step,
+                        (
+                            "element_name",
+                            "element",
+                            "target",
+                            "name",
+                            "field",
+                            "label",
+                            "placeholder",
+                            "input",
+                        ),
+                    ),
+                    text_data=_first_step_str(
+                        step, ("text_data", "key", "keys", "shortcut", "text", "value")
+                    ),
                     max_elements=max_elements,
                 )
                 results.append(f"Step {idx}/{total}: {msg}")

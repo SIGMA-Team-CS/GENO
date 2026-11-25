@@ -2,6 +2,7 @@ from vosk import Model, KaldiRecognizer
 from audio.listener import Listener as lsn
 from audio.player import Player as ply
 import json
+import re
 import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -41,12 +42,21 @@ class Engine:
                         self.__listener.stop_recording(path)
                         self.__player.play_file("public/stop_listening.mp3")
                         self.caller(path)
+                        # Discard audio captured while processing/speaking TTS so
+                        # Geno never re-triggers wake-word detection on its own echo.
+                        self.__listener.clear_queue()
+                        self.__rec.Reset()
                         continue
 
-                    if any(geno.lower() in text.lower() for geno in self.__keyword_variations):
+                    lowered = text.lower()
+                    if any(
+                        re.search(rf"\b{re.escape(kw)}\b", lowered)
+                        for kw in self.__keyword_variations
+                    ):
                         log(f"\n======= YOU SAID GENO, Final Result: {text}")
                         self.__player.play_file("public/listening.mp3")
                         self.__listener.start_recording()
+                        self.__rec.Reset()
 
                 else:
                     partial = json.loads(self.__rec.PartialResult())
