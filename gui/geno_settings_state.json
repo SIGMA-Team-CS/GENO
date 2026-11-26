@@ -1,0 +1,33 @@
+{
+  "voice_style": "Calm",
+  "speaking_speed": 54,
+  "volume": 67,
+  "wake_word": true,
+  "speak_responses": true,
+  "confirmation_sounds": true,
+  "process_offline": true,
+  "launch_at_login": false,
+  "plan": "free_plan",
+  "selected_provider": "Grok (xAI)",
+  "provider_configs": {
+    "Grok (xAI)": {
+      "model_name": "grok-4",
+      "api_key": ""
+    },
+    "GPT (OpenAI)": {
+      "model_name": "gpt-4o",
+      "api_key": ""
+    },
+    "Claude (Anthropic)": {
+      "model_name": "claude-sonnet-4",
+      "api_key": ""
+    },
+    "Gemini (Google)": {
+      "model_name": "gemini-2.5-pro",
+      "api_key": ""
+    }
+  },
+  "local_models_installed": false,
+  "mcp_base_url": "http://127.0.0.1:7421/mcp",
+  "mcp_api_key": "geno_mcp_7f3a91c2d84e5b06"
+}

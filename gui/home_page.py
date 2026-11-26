@@ -1,13 +1,25 @@
-import os
 import math
 import tkinter as tk
 import customtkinter as ctk
-from PIL import Image
-from help_page import HelpPage
-from terminal_page import TerminalPage
-from history_page import HistoryPage
-from settings_page import SettingsPage
-
+from tkinter import filedialog
+from PIL import Image, ImageDraw
+import os, sys
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+try:
+    from database import DatabaseManager, UserPreferenceManager
+    if not DatabaseManager.is_connected():
+        DatabaseManager.connect()
+    DB_AVAILABLE = True
+except Exception:
+    DB_AVAILABLE = False
+from gui.help_page import HelpPage
+from gui.terminal_page import TerminalPage
+from gui.history_page import HistoryPage
+from gui.settings_page import GenoSettingsPage
+from gui.upgrade_page import UpgradePage
+from gui.login_page import LoginPage
+from gui.signup_page import SignUpPage
 # =====================================================================
 # 1. إعدادات المظهر والنافذة (Window Setup)
 # =====================================================================
@@ -25,12 +37,15 @@ app.configure(fg_color="#0B0B0D")
 # =====================================================================
 # 2. متغيرات التحكم (Global Variables)
 # =====================================================================
-# المتغير ده بيعرفنا النظام بيسمع (True) ولا متوقف (False)
-is_listening = True 
+# حالات النظام الأربعة: "waiting", "listening", "reasoning", "speaking"
+system_status = "waiting"
+# علو الصوت بالديسيبل (أقل من -11 يعني هدوء، حولين -11 أو أعلى يعني كلام)
+current_gain = -60.0 
 
 # المتغيرات دي بتاعة الرياضيات عشان نخلي الدوائر تلف والموجات تنبض
 angle = 0.0
 pulse_phase = 0.0
+badge_pulse_phase = 0.0
 
 # القواميس دي (Dictionaries) بنخزن فيها أزرار القائمة الجانبية عشان نقدر نغير لونها بسهولة
 sidebar_buttons = {}
@@ -68,23 +83,17 @@ def switch_sidebar_tab(selected_name):
             btn.configure(fg_color="transparent", text_color="#6E6E77")
             sidebar_indicators[name].configure(fg_color="transparent")
 
-        # لو الصفحة المطلوبة متسجلة في القاموس، اخفي كل الصفحات التانية واظهرها هي
-        if selected_name in pages:
-            for page_name, frame in pages.items():
-                if page_name == selected_name:
-                    if page_name == "home":
-                        frame.place(relx=0.5, rely=0.5, anchor="center")
-                    else:
-                        # تحديث صفحة الهيستوري كل ما تفتحها عشان تعرض أحدث أوامر
-                        if page_name == "history":
-                            pages["history"].destroy()
-                            pages["history"] = HistoryPage(center_frame, app)
-                            pages["history"].pack(fill="both", expand=True)
-                            continue
-                        frame.pack(fill="both", expand=True)
+    # إظهار الصفحة المطلوبة مرة واحدة فقط بدون تكرار
+    if selected_name in pages:
+        for page_name, frame in pages.items():
+            if page_name == selected_name:
+                if page_name == "home":
+                    frame.place(relx=0.5, rely=0.5, anchor="center")
                 else:
-                    frame.place_forget()
-                    frame.pack_forget()
+                    frame.pack(fill="both", expand=True)
+            else:
+                frame.place_forget()
+                frame.pack_forget()
     
 # =====================================================================
 #   بالنافذة الرئيسية(Terminal, History, Settings) ربط دوال الصفحات   
@@ -101,9 +110,6 @@ def run_command(cmd):
     cmd = cmd.strip()
     if not cmd:
         return
-    # تسجيل الأمر في الهيستوري
-    app.command_history.append(f"> {cmd}")
-    
     # طباعة الأمر في شاشة التيرمينال
     if hasattr(app, "terminal_log_box"):
         app.terminal_log_box.configure(state="normal")
@@ -125,6 +131,204 @@ def on_theme_change(new_mode):
     # تقدر تربط تغيير ألوان الهيدر والسايد بار هنا مستقبلاً لو حبيت تدعم الـ Light Mode
     pass
 
+upgrade_overlay = None
+
+def apply_selected_plan(plan_key):
+    """تحديث الباقة في صفحة الإعدادات وصفحة المعلومات في نفس اللحظة"""
+    plan_id = "echo_plan" if plan_key == "echo" else "free_plan"
+    plan_display = "Echo" if plan_key == "echo" else "Free"
+
+    if "settings" in pages and hasattr(pages["settings"], "sync_plan_ui"):
+        pages["settings"].sync_plan_ui(plan_id)
+
+    if "help" in pages and hasattr(pages["help"], "set_subscription_plan"):
+        pages["help"].set_subscription_plan(plan_display)
+
+def open_upgrade_page():
+    global upgrade_overlay
+    if upgrade_overlay and upgrade_overlay.winfo_exists():
+        return
+
+    def close_upgrade():
+        global upgrade_overlay
+        if upgrade_overlay and upgrade_overlay.winfo_exists():
+            upgrade_overlay.destroy()
+        upgrade_overlay = None
+
+    def handle_plan_select(plan_key):
+        apply_selected_plan(plan_key)
+        close_upgrade()
+
+    upgrade_overlay = UpgradePage(
+        app,
+        on_close=close_upgrade,
+        on_select=handle_plan_select
+    )
+    upgrade_overlay.place(x=0, y=0, relwidth=1, relheight=1)
+    upgrade_overlay.lift()
+
+auth_overlay = None
+current_user = None
+
+
+def close_auth_page():
+    global auth_overlay
+    if auth_overlay and auth_overlay.winfo_exists():
+        auth_overlay.destroy()
+    auth_overlay = None
+
+
+def set_logged_in_ui(display_name: str, email: str = ""):
+    """تحديث الهيدر بعد تسجيل الدخول أو إنشاء حساب جديد"""
+    global current_user
+    clean_name = (display_name or email.split("@")[0] or "Visionary").strip()
+    current_user = {"name": clean_name, "email": email}
+
+    # تحديث اسم الترحيب في الهيدر وحفظه في الداتابيز
+    user_input.delete(0, "end")
+    user_input.insert(0, clean_name)
+    user_input.configure(text_color="#F5F5F7")
+    if DB_AVAILABLE and clean_name != "Visionary":
+        try:
+            UserPreferenceManager.set_preference("name", clean_name)
+        except Exception:
+            pass
+
+    # تبديل أزرار Log in / Sign up بزرار Log out
+    for w in auth_buttons_row.winfo_children():
+        w.destroy()
+
+    logout_btn = ctk.CTkButton(
+        auth_buttons_row,
+        text="Log out",
+        font=("Segoe UI", 11, "bold"),
+        width=92,
+        height=26,
+        corner_radius=13,
+        fg_color="#1A0E10",
+        hover_color="#2D1518",
+        border_width=0.7,
+        border_color="#FF453A",
+        text_color="#FF5D58",
+        command=handle_logout,
+    )
+    logout_btn.pack(side="left")
+
+
+def handle_logout():
+    """إعادة الهيدر لحالة الضيف وعرض أزرار Log in و Sign up"""
+    global current_user
+    current_user = None
+    default_avatar = load_safe_icon("icons/user_icon.png", size=(60, 60))
+    user_avatar_label.configure(image=default_avatar, text="" if default_avatar else "🕵")
+    user_avatar_label._avatar_ref = default_avatar
+    if DB_AVAILABLE:
+        try:
+            UserPreferenceManager.set_preference("avatar_path", "")
+        except Exception:
+            pass
+    for w in auth_buttons_row.winfo_children():
+        w.destroy()
+
+    btn_in = ctk.CTkButton(
+        auth_buttons_row,
+        text="Log in",
+        font=("Segoe UI", 11, "bold"),
+        width=70,
+        height=26,
+        corner_radius=13,
+        fg_color="#0C0405",
+        hover_color="#1E1E24",
+        border_width=0.7,
+        border_color="#2C2C34",
+        text_color="#F5F5F7",
+        command=open_login_page,
+    )
+    btn_in.pack(side="left", padx=(0, 6))
+
+    btn_up = ctk.CTkButton(
+        auth_buttons_row,
+        text="Sign up",
+        font=("Segoe UI", 11, "bold"),
+        width=70,
+        height=26,
+        corner_radius=13,
+        fg_color="#0C0405",
+        hover_color="#2C2C34",
+        border_width=0.7,
+        border_color="#2C2C34",
+        text_color="#FFFFFF",
+        command=open_signup_page,
+    )
+    btn_up.pack(side="left")
+
+
+def _handle_login_submit(email, password):
+    # تقدر تربط التحقق بالداتابيز هنا، ولو غلط تنادي:
+    # if auth_overlay: auth_overlay.show_error("Invalid email or password.")
+    # return
+    saved_first = ""
+    if DB_AVAILABLE:
+        try:
+            saved_first = UserPreferenceManager.get_value("name", "")
+        except Exception:
+            saved_first = ""
+    name_to_show = saved_first if (saved_first and saved_first != "Visionary") else email.split("@")[0]
+    close_auth_page()
+    set_logged_in_ui(name_to_show, email)
+
+
+def _handle_signup_submit(first_name, last_name, email, password):
+    # تقدر تحفظ الحساب الجديد في الداتابيز هنا، ولو الإيميل متسجل قبل كده تنادي:
+    # if auth_overlay: auth_overlay.show_error("This email is already registered.")
+    # return
+    close_auth_page()
+    set_logged_in_ui(first_name, email)
+
+
+def _handle_google_auth():
+    close_auth_page()
+    existing = user_input.get().strip()
+    name_to_show = existing if (existing and existing not in ("Visionary", "Enter your name...")) else "Google User"
+    set_logged_in_ui(name_to_show, "google@geno.app")
+
+
+def _handle_forgot_password(email):
+    if auth_overlay and auth_overlay.winfo_exists():
+        if email and "@" in email:
+            auth_overlay.show_error(f"Reset link sent to {email}")
+        else:
+            auth_overlay.show_error("Enter your email above first, then click Forgot password.")
+
+
+def open_login_page():
+    global auth_overlay
+    close_auth_page()
+    auth_overlay = LoginPage(
+        app,
+        on_close=close_auth_page,
+        on_login=_handle_login_submit,
+        on_google_login=_handle_google_auth,
+        on_signup=open_signup_page,
+        on_forgot_password=_handle_forgot_password,
+    )
+    auth_overlay.place(x=0, y=0, relwidth=1, relheight=1)
+    auth_overlay.lift()
+
+
+def open_signup_page():
+    global auth_overlay
+    close_auth_page()
+    auth_overlay = SignUpPage(
+        app,
+        on_close=close_auth_page,
+        on_signup=_handle_signup_submit,
+        on_google_signup=_handle_google_auth,
+        on_login=open_login_page,
+    )
+    auth_overlay.place(x=0, y=0, relwidth=1, relheight=1)
+    auth_overlay.lift()
+
 #  ربط الدوال بـ app عشان ملفات صاحبك تشوفها وتشتغل بيها علطول
 app._write_boot_log = _write_boot_log
 app.run_command = run_command
@@ -132,84 +336,142 @@ app.submit_terminal_command = submit_terminal_command
 app.on_theme_change = on_theme_change  
 
 
+def set_status(new_status: str):
+    """بتستقبل الحالة من main.py وتغير النصوص والألوان في الواجهة"""
+    global system_status
+    valid_statuses = ("waiting", "listening", "reasoning", "speaking")
+    if new_status not in valid_statuses:
+        return
+    system_status = new_status
 
-def toggle_listening():
-    """عقل النظام: بتبدل بين وضع الاستماع ووضع الإيقاف (وبتغير لون زرار اللينكس)"""
-    global is_listening
-    if is_listening:
-        # لو هو كان بيسمع وهنوقفه
-        is_listening = False
-        
-        # تغيير نصوص الحالة في نص الشاشة للإيقاف
-        status_tag.configure(text="●   V O I C E   I N P U T   P A U S E D", text_color="#6E6E77")
-        main_title.configure(text="Listening paused")
-        sub_title.configure(text="Press the center button when you're ready.")
-        
-        # >>> التعديل بتاعك: نرجع نقطة اللينكس خضراء لأن المايك وقف <<<
-        linux_dot.configure(text_color="#10B981")
-        linux_text.configure(text="Ready on Linux")
-    else:
-        # لو هو كان متوقف وهنشغله
-        is_listening = True
-        
-        # تغيير نصوص الحالة في نص الشاشة للتشغيل
+    if new_status == "waiting":
+        status_tag.configure(text="●   W A I T I N G", text_color="#6E6E77")
+        main_title.configure(text="Ready when you are")
+        sub_title.configure(text="Press the center button or speak to start.")
+        linux_text.configure(text="Ready", text_color="#6E6E77")
+    elif new_status == "listening":
         status_tag.configure(text="●   L I S T E N I N G   N O W", text_color="#FF453A")
         main_title.configure(text="I'm listening")
         sub_title.configure(text="Speak naturally. GENO will turn your words into action.")
-        
-        # >>> التعديل بتاعك: نخلي نقطة اللينكس حمراء تنبيه إن المايك شغال <<<
-        linux_dot.configure(text_color="#FF453A")
-        linux_text.configure(text="Recording on Linux")
+        linux_text.configure(text="Listening", text_color="#4ADE80")
+    elif new_status == "reasoning":
+        status_tag.configure(text="●   R E A S O N I N G", text_color="#F59E0B")
+        main_title.configure(text="Thinking...")
+        sub_title.configure(text="Processing your request and preparing action.")
+        linux_text.configure(text="Reasoning", text_color="#F59E0B")
+    elif new_status == "speaking":
+        status_tag.configure(text="●   S P E A K I N G", text_color="#3B82F6")
+        main_title.configure(text="GENO is speaking")
+        sub_title.configure(text="Delivering your response.")
+        linux_text.configure(text="Speaking", text_color="#60A5FA")
+
+
+def set_gain(gain_value: float):
+    """بتستقبل مستوى علو الصوت (dB) من محرك الصوت"""
+    global current_gain
+    try:
+        current_gain = float(gain_value)
+    except (TypeError, ValueError):
+        pass
+
+
+def toggle_listening():
+    """لما تدوس على الدائرة أو Space، بتبدل بين waiting و listening"""
+    if system_status == "waiting":
+        set_status("listening")
+    else:
+        set_status("waiting")
 
 def select_command(cmd_text):
-    """لما تدوس على أي زرار اقتراح من الـ 3 اللي تحت، بيكتب الكلمة في النص ويوقف الاستماع"""
-    global is_listening
-    is_listening = False
-    status_tag.configure(text="●   V O I C E   I N P U T   P A U S E D", text_color="#6E6E77")
+    set_status("waiting")
     main_title.configure(text=cmd_text)
-    sub_title.configure(text="Press the center button when you're ready.")
-    # برضه نرجع نقطة اللينكس خضراء لأن الاستماع وقف
-    linux_dot.configure(text_color="#10B981")
-    linux_text.configure(text="Ready on Linux")
+    sub_title.configure(text="Press the center button when you're ready.")    
 
 
 # =====================================================================
 # 4. دالة الرسم والأنيميشن (Animation Loop)
 # =====================================================================
 def animate_home_orb():
-    global angle, pulse_phase
-    orb_canvas.delete("all") # مسح الشاشة القديمة
-    cx, cy = 210, 155 # إحداثيات مركز الدائرة
+    global angle, pulse_phase, badge_pulse_phase
+    if (
+        not orb_canvas.winfo_ismapped()
+        or (upgrade_overlay and upgrade_overlay.winfo_exists())
+        or (auth_overlay and auth_overlay.winfo_exists())
+    ):
+        app.after(120, animate_home_orb)
+        return
+    orb_canvas.delete("all")
+    cx, cy = 210, 155
 
-    # لو النظام بيسمع، بنخلي الموجات تتغير وتنبض بسرعة
-    if is_listening:
-        angle += 0.012
-        pulse_phase += 0.12
-        pulse = math.sin(pulse_phase) * 4.5
+    badge_pulse_phase += 0.16
+    pulse_factor = (math.sin(badge_pulse_phase) + 1.0) / 2.0
+    linux_dot_canvas.delete("all")
+    if system_status == "listening":
+        halo_r = 4.5 + pulse_factor * 3.5
+        linux_dot_canvas.create_oval(9 - halo_r, 9 - halo_r, 9 + halo_r, 9 + halo_r, fill="#163524", outline="")
+        linux_dot_canvas.create_oval(5, 5, 13, 13, fill="#4ADE80", outline="")
+    elif system_status == "reasoning":
+        halo_r = 4.5 + pulse_factor * 3.5
+        linux_dot_canvas.create_oval(9 - halo_r, 9 - halo_r, 9 + halo_r, 9 + halo_r, fill="#33230A", outline="")
+        linux_dot_canvas.create_oval(5, 5, 13, 13, fill="#F59E0B", outline="")
+    elif system_status == "speaking":
+        halo_r = 4.5 + pulse_factor * 3.5
+        linux_dot_canvas.create_oval(9 - halo_r, 9 - halo_r, 9 + halo_r, 9 + halo_r, fill="#13253D", outline="")
+        linux_dot_canvas.create_oval(5, 5, 13, 13, fill="#3B82F6", outline="")
+    else:  # waiting
+        linux_dot_canvas.create_oval(4.5, 4.5, 13.5, 13.5, fill="#1E1E24", outline="")
+        linux_dot_canvas.create_oval(6, 6, 12, 12, fill="#6E6E77", outline="")
 
-        # الألوان الحمراء المتوهجة
+
+    # حساب معامل علو الصوت بناءً على -11 dB
+    # لو الصوت -50 (واطي) المعامل يقرب من 0.1، لو -11 يبقى حوالي 1.0، لو -2 (عالي) يوصل لـ 2.0
+    voice_intensity = max(0.15, min(2.2, (current_gain + 35.0) / 24.0))
+
+    if system_status == "listening":
+        angle += 0.014
+        pulse_phase += 0.14
+        pulse = math.sin(pulse_phase) * (4.5 * voice_intensity)
         outer_halo_fill, outer_halo_border = "#130D10", "#281519"
         mid_halo_fill, mid_halo_border = "#1C1014", "#421B21"
         core_fill, core_outline = "#FF4B3E", "#FF6B5E"
         brain_stroke, wave_color, action_col = "#3A0D0B", "#1F0706", "#B93832"
-    else:
-        # لو واقف، بنصفر النبض ونخلي الألوان رمادي هادية
+        dot_color = "#FF453A"
+    elif system_status == "reasoning":
+        angle += 0.035  # بتلف أسرع وهو بيفكر
+        pulse_phase += 0.18
+        pulse = math.sin(pulse_phase) * 3.5
+        outer_halo_fill, outer_halo_border = "#14110A", "#2E2310"
+        mid_halo_fill, mid_halo_border = "#1F190E", "#4A3616"
+        core_fill, core_outline = "#F59E0B", "#FBBF24"
+        brain_stroke, wave_color, action_col = "#451A03", "#290F02", "#D97706"
+        dot_color = "#F59E0B"
+    elif system_status == "speaking":
+        angle += 0.015
+        pulse_phase += 0.20
+        pulse = math.sin(pulse_phase) * (5.0 * max(0.8, voice_intensity))
+        outer_halo_fill, outer_halo_border = "#0B111A", "#15253B"
+        mid_halo_fill, mid_halo_border = "#101926", "#1E3A5F"
+        core_fill, core_outline = "#3B82F6", "#60A5FA"
+        brain_stroke, wave_color, action_col = "#0F172A", "#090D16", "#2563EB"
+        dot_color = "#3B82F6"
+    else:  # "waiting"
+        angle += 0.004  # حركة بطيئة هادية في وضع الانتظار
         pulse = 0
         outer_halo_fill, outer_halo_border = "#0E0E11", "#19191E"
         mid_halo_fill, mid_halo_border = "#121216", "#222229"
         core_fill, core_outline = "#1C1C21", "#2C2C35"
         brain_stroke, wave_color, action_col = "#71717A", "#A1A1AA", "#52525B"
+        dot_color = "#52525B"
 
-    # رسم الهالات الخارجية (بتكبر وتصغر مع متغير pulse)
+    # الهالات الخارجية
     r_outer = 112 + pulse
     orb_canvas.create_oval(cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer, fill=outer_halo_fill, outline=outer_halo_border, width=1)
     
     r_mid = 86 + (pulse * 0.65)
     orb_canvas.create_oval(cx - r_mid, cy - r_mid, cx + r_mid, cy + r_mid, fill=mid_halo_fill, outline=mid_halo_border, width=1)
 
-    #  (MIND, VOICE, ACTION)الكلمات اللي حوالين المدار 
-    # بزاوية 120 درجة بين كل كلمة والتانية
-    r_text = r_outer + 26  # مسافة المدار الخاص بالكلمات بره الهالة الخارجية
+    # الكلمات الدوارة
+    r_text = r_outer + 26
     orbit_words = [
         ("MIND", "#52525B", 0),
         ("VOICE", "#52525B", (2 * math.pi) / 3),
@@ -220,34 +482,40 @@ def animate_home_orb():
         wy = cy + r_text * math.sin(angle + offset)
         orb_canvas.create_text(wx, wy, text=word, fill=col, font=("Segoe UI", 8, "bold"))
 
-    # النقاط اللي بتلف في المدارات الدائرية
+    # النقاط المدارية
     d1_x, d1_y = cx + r_outer * math.cos(angle), cy + r_outer * math.sin(angle)
-    orb_canvas.create_oval(d1_x - 3, d1_y - 3, d1_x + 3, d1_y + 3, fill="#FF453A" if is_listening else "#52525B", outline="")
+    orb_canvas.create_oval(d1_x - 3, d1_y - 3, d1_x + 3, d1_y + 3, fill=dot_color, outline="")
 
     d2_x, d2_y = cx + r_mid * math.cos(-angle * 0.75 + 2.2), cy + r_mid * math.sin(-angle * 0.75 + 2.2)
-    orb_canvas.create_oval(d2_x - 2.5, d2_y - 2.5, d2_x + 2.5, d2_y + 2.5, fill="#71717A" if is_listening else "#3F3F46", outline="")
+    orb_canvas.create_oval(d2_x - 2.5, d2_y - 2.5, d2_x + 2.5, d2_y + 2.5, fill="#71717A" if system_status != "waiting" else "#3F3F46", outline="")
 
-    # رسم المخ والموجات في المركز
+    # المخ
     r_core = 52 + (pulse * 0.2)
     orb_canvas.create_oval(cx - r_core, cy - r_core, cx + r_core, cy + r_core, fill=core_fill, outline=core_outline, width=1.5)
 
     bumps = [(cx - 17, cy - 11, 12), (cx - 22, cy, 12), (cx - 17, cy + 11, 12), (cx - 8, cy - 15, 11), (cx - 8, cy + 14, 11),
              (cx + 17, cy - 11, 12), (cx + 22, cy, 12), (cx + 17, cy + 11, 12), (cx + 8, cy - 15, 11), (cx + 8, cy + 14, 11)]
-    
     for bx, by, br in bumps:
         orb_canvas.create_oval(bx - br, by - br, bx + br, by + br, fill=core_fill, outline=brain_stroke, width=1.6)
     for bx, by, br in bumps:
         orb_canvas.create_oval(bx - (br - 1.6), by - (br - 1.6), bx + (br - 1.6), by + (br - 1.6), fill=core_fill, outline="")
 
-    # رسم الموجات الـ 5 اللي في نص المخ
+    # الموجات الـ 5 في النص (بتتفاعل مع current_gain)
     bars_x, base_h = [-12, -6, 0, 6, 12], [3.5, 8.5, 13.5, 8.5, 3.5]
     for i, dx in enumerate(bars_x):
-        h = max(2, base_h[i] + math.sin(pulse_phase * 1.7 + i) * 3.2) if is_listening else base_h[i] * 0.55
+        if system_status == "listening":
+            # كل ما الصوت يقرب أو يعلى عن -11، الموجة تكبر أكتر
+            dynamic_amp = 3.5 * voice_intensity
+            h = max(2, min(22, base_h[i] * max(0.5, voice_intensity * 0.8) + math.sin(pulse_phase * 1.7 + i) * dynamic_amp))
+        elif system_status == "speaking":
+            h = max(2, base_h[i] + math.sin(pulse_phase * 2.0 + i) * 4.5)
+        elif system_status == "reasoning":
+            h = max(2, base_h[i] * 0.8 + math.cos(pulse_phase + i) * 2.0)
+        else:  # waiting
+            h = base_h[i] * 0.45
         orb_canvas.create_line(cx + dx, cy - h, cx + dx, cy + h, fill=wave_color, width=2.4, capstyle="round")
 
-    # أمر تكرار الدالة كل 30 مللي ثانية عشان الأنيميشن ميقفش
     app.after(30, animate_home_orb)
-
 
 # =====================================================================
 # 5. واجهة المستخدم - الشريط الجانبي (Sidebar)
@@ -347,7 +615,7 @@ home_container.pack(side="left", fill="both", expand=True)
 
 # -------- الشريط العلوي --------
 header = ctk.CTkFrame(home_container, 
-                      height=68, 
+                      height=100, 
                       corner_radius=0, 
                       fg_color="#0B0B0D")
 header.pack(side="top", fill="x")
@@ -378,68 +646,185 @@ greeting_label = ctk.CTkLabel(welcome_box,
                               )
 greeting_label.pack(side="left", padx=(0, 0)) # مسافة 4 بيكسل بس بينه وبين الاسم
 
-# حقل إدخال الاسم  
+# قراءة الاسم المحفوظ في الداتابيز (لو مفيش اسم محفوظ يرجع "Visionary")
+saved_name = "Visionary"
+if DB_AVAILABLE:
+    try:
+        val = UserPreferenceManager.get_value("name", "Visionary")
+        if val and val.strip() and val != "Enter your name...":
+            saved_name = val.strip()
+    except Exception:
+        saved_name = "Visionary"
+
+# حقل إدخال الاسم
 user_input = ctk.CTkEntry(welcome_box,
+                          placeholder_text="Enter your name...",
+                          placeholder_text_color="#6E6E77",
                           font=("Segoe UI", 15),
-                          text_color="#A1A1AA",
+                          text_color="#F5F5F7" if saved_name != "Visionary" else "#A1A1AA",
                           fg_color="transparent",
                           border_width=0,
-                          width=150, 
-                          height=28
-)
-user_input.pack(side="left")
+                          width=170,
+                          height=28)
+user_input.pack(side="left",padx=(2, 0))
+user_input.insert(0, saved_name)
 
-# وضع الاسم الافتراضي
-user_input.insert(0, "Visionary")
-
-# 1. دالة لما تضغط بالماوس جوه المربع
+# 1. أول ما تدوس بالماوس على Visionary تختفي وتظهر Enter your name...
 def on_click(event):
     if user_input.get() == "Visionary":
         user_input.delete(0, "end")
         user_input.insert(0, "Enter your name...")
-        user_input.configure(text_color="#8E8E98")   
-        user_input.icursor(0)   # نجيب مؤشر الكتابة في أول الكلام
+        user_input.configure(text_color="#6E6E77")
+        user_input.icursor(0)
 
-# 2. دالة أول ما تدوس على أي حرف في الكيبورد عشان تكتب
+# 2. أول ما تكتب أول حرف، تتمسح Enter your name... ويكتب اسمك بالأبيض
 def on_type(event):
-    # لو النص لسه مكتوب وأنت بدأت تكتب حروفك
-    if user_input.get() == "Enter your name..." and event.char:
+    if user_input.get() == "Enter your name..." and event.char and event.char.isprintable():
         user_input.delete(0, "end")
-        user_input.configure(text_color="#F5F5F7")   # نرجع اللون أبيض لاسمك الحقيقي
+        user_input.configure(text_color="#F5F5F7")
 
-# 3. دالة لو دوست بره المربع (على العقل مثلاً) وكنت سايبه فاضي
-def on_leave(event):
-    if user_input.get() == "":
-        user_input.insert(0, "Enter your name...")
-        user_input.configure(text_color="#8E8E98")
+# 3. أول ما تدوس Enter أو تسيب المربع
+def save_user_name(event=None):
+    current_val = user_input.get().strip()
+    if not current_val or current_val == "Enter your name...":
+        user_input.delete(0, "end")
+        user_input.insert(0, "Visionary")
+        user_input.configure(text_color="#A1A1AA")
+    else:
+        user_input.configure(text_color="#F5F5F7")
+        if current_val != "Visionary" and DB_AVAILABLE:
+            try:
+                UserPreferenceManager.set_preference("name", current_val)
+            except Exception:
+                pass
+    if event and str(event.type) == "KeyPress":
+        app.focus()
 
-# ربط الدوال التلاتة بحركات الماوس والكيبورد
 user_input.bind("<FocusIn>", on_click)
 user_input.bind("<KeyPress>", on_type)
-user_input.bind("<FocusOut>", on_leave)
+user_input.bind("<FocusOut>", save_user_name)
+user_input.bind("<Return>", save_user_name)
 
-# (يمين قد شمال وفوق قد تحت)
-linux_badge = ctk.CTkFrame(header, 
-                           fg_color="#111315", 
-                           corner_radius=14, 
-                           border_width=1, 
-                           border_color="#1F2421", 
-                           height=28) 
-linux_badge.place(relx=1.0, rely=0.5, x=-25, anchor="e")
+# أزرار Upgrade و Log in و Sign up والأيقونة على اليمين في الهيدر
+header_right_box = ctk.CTkFrame(header, fg_color="transparent")
+header_right_box.place(relx=1.0, rely=0.45, x=-25, anchor="e")
 
-# >>> هدول المتغيرين اللي الفانكشن بتغير لونهم للـ أحمر أو الأخضر <<<
-linux_dot = ctk.CTkLabel(linux_badge, 
-                         text="●", 
-                         font=("Segoe UI", 10), 
-                         text_color="#FF453A") # بتبدأ أحمر لأن المايك شغال افتراضياً
-linux_dot.pack(side="left", padx=(10, 4), pady=2)
+upgrade_btn = ctk.CTkButton(header_right_box,
+                            text="✦ Upgrade",
+                            font=("Segoe UI", 12, "bold"),
+                            width=88,
+                            height=30,
+                            corner_radius=15,
+                            fg_color="#0C0405",
+                            hover_color="#1E1E24",
+                            border_width=.7,
+                            border_color="#2C2C34",
+                            text_color="#FFFFFF",
+                            command=open_upgrade_page)
+upgrade_btn.pack(side="left", padx=(0, 14), pady=(22, 0))
 
-linux_text = ctk.CTkLabel(linux_badge, 
-                          text="Recording on Linux", 
-                          font=("Segoe UI", 11), 
-                          text_color="#A1A1AA")
-linux_text.pack(side="left", padx=(0, 10), pady=2)
+auth_column = ctk.CTkFrame(header_right_box, fg_color="transparent")
+auth_column.pack(side="left")
 
+def make_circular_avatar(image_path: str, size=(60, 60)):
+    """بيفتح أي صورة ويقصّها بشكل دائري ناعم بنفس مقاس الأفاتار"""
+    try:
+        if not image_path or not os.path.exists(image_path):
+            return None
+        resample = getattr(Image, "Resampling", Image).LANCZOS
+        img = Image.open(image_path).convert("RGBA")
+
+        # قص مربع من منتصف الصورة عشان متتمطش
+        w, h = img.size
+        side = min(w, h)
+        left = (w - side) // 2
+        top = (h - side) // 2
+        img = img.crop((left, top, left + side, top + side)).resize(size, resample)
+
+        # ماسك دائري ناعم (Anti-aliased)
+        mask_size = (size[0] * 4, size[1] * 4)
+        mask = Image.new("L", mask_size, 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, mask_size[0] - 1, mask_size[1] - 1), fill=255)
+        mask = mask.resize(size, resample)
+
+        out = Image.new("RGBA", size, (0, 0, 0, 0))
+        out.paste(img, (0, 0), mask)
+        return ctk.CTkImage(light_image=out, dark_image=out, size=size)
+    except Exception:
+        return None
+
+
+def choose_profile_picture(_event=None):
+    """يفتح نافذة اختيار صورة ويحدث الأفاتار ويحفظ المسار في الداتابيز"""
+    file_path = filedialog.askopenfilename(
+        title="Select Profile Picture",
+        filetypes=[("Image Files", "*.png *.jpg *.jpeg *.webp *.bmp")],
+    )
+    if not file_path:
+        return
+
+    new_avatar = make_circular_avatar(file_path, size=(60, 60))
+    if new_avatar is not None:
+        user_avatar_label.configure(image=new_avatar, text="")
+        user_avatar_label._avatar_ref = new_avatar  # حفظ مرجع للصورة عشان متختفيش من الرام
+        if DB_AVAILABLE:
+            try:
+                UserPreferenceManager.set_preference("avatar_path", file_path)
+            except Exception:
+                pass
+saved_avatar_path = ""
+if DB_AVAILABLE:
+    try:
+        saved_avatar_path = UserPreferenceManager.get_value("avatar_path", "")
+    except Exception:
+        saved_avatar_path = ""
+
+user_avatar_img = (
+    make_circular_avatar(saved_avatar_path, size=(60, 60))
+    or load_safe_icon("icons/user_icon.png", size=(60, 60))
+)
+user_avatar_label = ctk.CTkLabel(
+    auth_column,
+    text="" if user_avatar_img else "🕵",
+    image=user_avatar_img,
+    font=("Segoe UI", 15),
+    text_color="#FF453A",
+    cursor="hand2",
+)
+user_avatar_label._avatar_ref = user_avatar_img
+user_avatar_label.pack(side="top", pady=(2, 5))
+user_avatar_label.bind("<Button-1>", choose_profile_picture)
+
+auth_buttons_row = ctk.CTkFrame(auth_column, fg_color="transparent")
+auth_buttons_row.pack(side="top")
+
+login_btn = ctk.CTkButton(auth_buttons_row,
+                          text="Log in",
+                          font=("Segoe UI", 11, "bold"),
+                          width=70,
+                          height=26,
+                          corner_radius=13,
+                          fg_color="#0C0405",
+                          hover_color="#1E1E24",
+                          border_width=.7,
+                          border_color="#2C2C34",
+                          text_color="#F5F5F7",
+                          command=open_login_page)
+login_btn.pack(side="left", padx=(0, 6))
+
+signup_btn = ctk.CTkButton(auth_buttons_row,
+                           text="Sign up",
+                           font=("Segoe UI", 11, "bold"),
+                           width=70,
+                           height=26,
+                           corner_radius=13,
+                           fg_color="#0C0405",
+                           hover_color="#2C2C34",
+                           border_width=.7,
+                           border_color="#2C2C34",
+                           text_color="#FFFFFF",
+                           command=open_signup_page)
+signup_btn.pack(side="left")
 
 # -------- الشريط السفلي --------
 footer = ctk.CTkFrame(home_container, 
@@ -466,11 +851,22 @@ ctk.CTkLabel(footer,
              text="Start or pause", 
              font=("Segoe UI", 11), 
              text_color="#52525B").pack(side="left")
-ctk.CTkLabel(footer, 
-             text="🔒  Voice stays on this device", 
-             font=("Segoe UI", 11), 
-             text_color="#52525B").pack(side="right", padx=28)
+# مؤشر الحالة على اليمين في الفوتر (Listening / Ready بنقطة بتنبض)
+footer_status_box = ctk.CTkFrame(footer, fg_color="transparent")
+footer_status_box.pack(side="right", padx=28, pady=8)
 
+linux_dot_canvas = tk.Canvas(footer_status_box,
+                             width=18,
+                             height=18,
+                             bg="#0B0B0D",
+                             highlightthickness=0)
+linux_dot_canvas.pack(side="left", padx=(0, 6))
+
+linux_text = ctk.CTkLabel(footer_status_box,
+                          text="Listening",
+                          font=("Segoe UI", 11, "bold"),
+                          text_color="#4ADE80")
+linux_text.pack(side="left")
 
 # =====================================================================
 # 7. واجهة المستخدم - منطقة الوسط والأنيميشن (Center Area)
@@ -543,16 +939,38 @@ for cmd in ['"Open Firefox"', '"Read this screen"', '"What time is it?"']:
 
 pages["home"] = inner_center
 pages["help"] = HelpPage(center_frame)
-pages["history"] = HistoryPage(center_frame, app)
-pages["terminal"] = TerminalPage(center_frame, app)
-pages["settings"] = SettingsPage(center_frame, app)
+def run_history_command(cmd):
+    switch_sidebar_tab("home")
+    app.run_command(cmd)
 
+pages["history"] = HistoryPage(center_frame, on_run_again=run_history_command)
+pages["terminal"] = TerminalPage(center_frame, app)
+def on_settings_plan_changed(new_plan_id):
+    plan_display = "Echo" if new_plan_id == "echo_plan" else "Free"
+    if "help" in pages and hasattr(pages["help"], "set_subscription_plan"):
+        pages["help"].set_subscription_plan(plan_display)
+
+pages["settings"] = GenoSettingsPage(
+    center_frame,
+    on_plan_changed=on_settings_plan_changed
+)
 # =====================================================================
 # 8. ربط الكيبورد وتشغيل النظام
 # =====================================================================
 # ربط زرار الـ Space عشان يوقف ويشغل زيه زي الماوس
-app.bind("<space>", lambda event: toggle_listening())
+def on_space_press(event):
+    if isinstance(app.focus_get(), (tk.Entry, ctk.CTkEntry)):
+        return
+    if (auth_overlay and auth_overlay.winfo_exists()) or (upgrade_overlay and upgrade_overlay.winfo_exists()):
+        return
+    toggle_listening()
 
+app.bind("<space>", on_space_press)
 # بندي أمر الأنيميشن إنه يشتغل، وبعدين بنشغل البرنامج الأساسي
+set_status("waiting")
 animate_home_orb()
-app.mainloop()
+def run_gui():
+    app.mainloop()
+
+if __name__ == "__main__":
+    run_gui()
