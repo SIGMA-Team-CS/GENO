@@ -248,7 +248,7 @@ class PlansRenderer:
         self.bg = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
 
         # low-res grid للـ glow
-        self.q = 4
+        self.q = 6
         self.gw, self.gh = max(8, w // self.q), max(8, h // self.q)
         self.gX = (np.arange(self.gw, dtype=np.float32) * self.q)[None, :]
         self.gY = (np.arange(self.gh, dtype=np.float32) * self.q)[:, None]
@@ -282,7 +282,7 @@ class PlansRenderer:
         d = ImageDraw.Draw(layer)
         ly = self.label_y - top
         d.line((self.cx - 24 * s, ly - 8 * s, self.cx + 24 * s, ly - 8 * s), fill=(235, 238, 255, 170), width=max(1, int(s)))
-        self._text_centered(d, (self.cx, ly + 6 * s), "UPGRADE", _font("bold", 9 * s), (235, 238, 255, 215), spacing=2.2 * s)
+        self._text_centered(d, (self.cx, ly + 6 * s), "UPGRADE", _font("bold", 10.5 * s), (235, 238, 255, 230), spacing=2.2 * s)
         ty = self.title_y - top
         # ظل ناعم
         sh = Image.new("RGBA", (w, H), (0, 0, 0, 0))
@@ -346,7 +346,7 @@ class PlansRenderer:
         W, H = cw + 2 * p, ch + 2 * p
         # glass fill
         if lit:
-            ct, cb, a_t, a_b = np.array((112, 142, 190)), np.array((66, 88, 134)), 0.80, 0.82
+          ct, cb, a_t, a_b = np.array((76, 100, 146)), np.array((42, 58, 96)), 0.84, 0.88
         else:
             ct, cb, a_t, a_b = np.array((34, 42, 72)), np.array((18, 22, 42)), 0.66, 0.74
         yy = np.linspace(0, 1, ch * SS, dtype=np.float32)[:, None, None]
@@ -572,8 +572,8 @@ def _make_page_class():
     class UpgradePage(ctk.CTkFrame):
         """صفحة Choose your plan. on_close() و on_select(plan_key) اختياريين."""
 
-        MAX_W = 1000
-        FPS = 30
+        MAX_W = 1440
+        FPS = 24
 
         def __init__(self, master, on_close=None, on_select=None, **kw):
             super().__init__(master, fg_color="#070915", corner_radius=0, **kw)
@@ -694,7 +694,7 @@ def _make_page_class():
                 else:
                     self._photo.paste(frame)
             spent = (time.perf_counter() - t_start) * 1000
-            self._job = self.after(max(5, int(1000 / self.FPS - spent)), self._tick)
+            self._job = self.after(max(8, int(1000 / self.FPS - spent)), self._tick)
 
     return UpgradePage
 
