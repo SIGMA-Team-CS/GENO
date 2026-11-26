@@ -342,8 +342,8 @@ def _first_step_str(step: dict[str, Any], keys: tuple[str, ...]) -> str:
 
 
 def linux_app_controller(
-    app_name: str,
-    action: str,
+    app_name: str = "",
+    action: str = "list_apps",
     element_name: str = "",
     text_data: str = "",
     steps: Optional[list[dict[str, Any]] | str] = None,

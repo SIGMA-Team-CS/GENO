@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, field
+import os
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     ModelCallLimitMiddleware,
+    ModelFallbackMiddleware,
     ModelRetryMiddleware,
     wrap_tool_call,
 )
@@ -173,6 +175,8 @@ class GenoLangChainAgent:
 
         self._base_llm = llm
         self._model = None
+        self._fallback_model = None
+        self._fallback_initialized = False
         self._chain: Optional[Runnable] = None
         self._react_agent: Optional[Any] = None
         self._checkpointer = InMemorySaver()
@@ -292,24 +296,59 @@ class GenoLangChainAgent:
         return self._chain
 
     @property
+    def fallback_model(self):
+        """Return an optional fallback LLM (separate TPM/TPD quota) for rate-limit resilience."""
+
+        if not self._fallback_initialized:
+            self._fallback_initialized = True
+            if self._base_llm is None:
+                env_fallback = os.getenv("GENO_LLM_FALLBACK_MODEL", "").strip()
+                if env_fallback:
+                    fb_name = env_fallback
+                elif "groq.com" in (self.config.base_url or "").lower():
+                    fb_name = (
+                        "openai/gpt-oss-120b"
+                        if self.config.model == "openai/gpt-oss-20b"
+                        else "openai/gpt-oss-20b"
+                    )
+                else:
+                    fb_name = ""
+
+                if fb_name and fb_name != self.config.model:
+                    self._fallback_model = build_chat_model(
+                        replace(self.config, model=fb_name)
+                    )
+
+        return self._fallback_model
+
+    @property
     def react_agent(self) -> Any:
-        """Return the LangChain v1 `create_agent` ReAct graph with retry and smart confirmation."""
+        """Return the LangChain v1 `create_agent` ReAct graph with retry, fallback, and smart confirmation."""
 
         if self._react_agent is None:
-            middleware = [
+            fb_model = self.fallback_model
+            middleware: List[Any] = [
                 ModelCallLimitMiddleware(
                     run_limit=self._max_model_calls,
                     exit_behavior="end",
                 ),
-                ModelRetryMiddleware(
-                    max_retries=3,
-                    initial_delay=3.0,
-                    backoff_factor=2.0,
-                    max_delay=30.0,
-                    jitter=True,
-                ),
-                _build_shell_confirmation_middleware(self._confirm_destructive),
             ]
+            if fb_model is not None:
+                middleware.append(ModelFallbackMiddleware(fb_model))
+
+            middleware.append(
+                ModelRetryMiddleware(
+                    max_retries=2,
+                    initial_delay=2.0,
+                    backoff_factor=2.0,
+                    max_delay=15.0,
+                    jitter=True,
+                    on_failure="error",
+                )
+            )
+            middleware.append(
+                _build_shell_confirmation_middleware(self._confirm_destructive)
+            )
             self._react_agent = create_agent(
                 model=self.model,
                 tools=self.tools,
@@ -390,9 +429,19 @@ class GenoLangChainAgent:
         for msg in reversed(new_messages):
             if isinstance(msg, AIMessage):
                 extracted = self._extract_text_content(msg.content)
-                if extracted:
-                    final_text = extracted
-                    break
+                if not extracted:
+                    continue
+                if extracted.startswith(
+                    (
+                        "Model call limits exceeded",
+                        "Tool call limits exceeded",
+                        "Model call failed after",
+                    )
+                ):
+                    log.warning("Agent hit middleware error/limit: %s", extracted)
+                    continue
+                final_text = extracted
+                break
 
         return AgentTurnResult(
             text=final_text,
@@ -699,7 +748,17 @@ class GenoLangChainAgent:
             )
 
         try:
-            response = self.model.invoke(messages)
+            try:
+                response = self.model.invoke(messages)
+            except Exception:
+                fb = self.fallback_model
+                if fb is None:
+                    raise
+                log.warning(
+                    "Primary model failed in generate_response; using fallback model.",
+                    exc_info=True,
+                )
+                response = fb.invoke(messages)
 
             log.info(
                 "Final LLM response type: %s",

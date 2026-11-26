@@ -34,6 +34,10 @@ class Listener:
         sd.wait()
         return audio[:, 0]
 
+    def float_to_pcm16_bytes(self, audio_chunk):
+        """Convert raw float32 microphone audio directly to PCM-16 bytes without spectral distortion."""
+        return np.clip(audio_chunk * 32767, -32768, 32767).astype(np.int16).tobytes()
+
     def reduce_noise(self, audio_chunk, prop_decrease=0.8):
         reduced_float = nr.reduce_noise(
             y=audio_chunk, 
@@ -42,8 +46,7 @@ class Listener:
             stationary=True, 
             prop_decrease=prop_decrease
         )
-        clean_int16 = np.clip(reduced_float * 32767, -32768, 32767).astype(np.int16)
-        return clean_int16.tobytes()
+        return self.float_to_pcm16_bytes(reduced_float)
 
     def stream(self, dtype='float32'):
         return sd.InputStream(samplerate=self.__rate, channels=self.__channels, dtype=dtype, blocksize=self.__block_size, callback=self.audio_callback)
@@ -63,10 +66,19 @@ class Listener:
         if self.__is_recording:
             self.__recorded_frames.append(chunk)
 
-    def stop_recording(self, save_path="command.wav"):
+    def stop_recording(self, save_path="command.wav", trim_trailing_seconds: float = 0.0):
         self.__is_recording = False
-        full_audio_bytes = b''.join(self.__recorded_frames)
+        frames = list(self.__recorded_frames)
         self.__recorded_frames = []
+
+        if trim_trailing_seconds > 0 and frames:
+            chunk_seconds = self.__block_size / float(self.__rate)
+            trim_chunks = int(trim_trailing_seconds / chunk_seconds)
+            # Always keep at least 2 chunks (~1s) of audio so short utterances like "نعم" are preserved.
+            if trim_chunks > 0 and len(frames) > trim_chunks + 2:
+                frames = frames[:-trim_chunks]
+
+        full_audio_bytes = b''.join(frames)
 
         if save_path and full_audio_bytes:
             Path(save_path).parent.mkdir(parents=True, exist_ok=True)
@@ -79,6 +91,12 @@ class Listener:
 
         audio_np = np.frombuffer(full_audio_bytes, dtype=np.int16)
         return full_audio_bytes, audio_np
+
+    def cancel_recording(self):
+        self.__is_recording = False
+        self.__recorded_frames = []
+        self.clear_queue()
+        log("\n[Recording Cancelled - No speech detected]")
 
     @property
     def is_recording(self):

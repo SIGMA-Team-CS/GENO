@@ -514,8 +514,19 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
             return self.chain.invoke({"messages": list(messages)})
 
     def _invoke_model_locked(self, messages: Sequence[BaseMessage]) -> Any:
+        msg_list = list(messages)
         with self._llm_call_lock:
-            return self.model.invoke(list(messages))
+            try:
+                return self.model.invoke(msg_list)
+            except Exception:
+                fb = getattr(self, "fallback_model", None)
+                if fb is not None:
+                    log.warning(
+                        "Primary model failed in _invoke_model_locked; using fallback model.",
+                        exc_info=True,
+                    )
+                    return fb.invoke(msg_list)
+                raise
 
     def _invoke_extractor_model(self, messages: Sequence[BaseMessage]) -> Any:
         if self.extractor_llm is not None:

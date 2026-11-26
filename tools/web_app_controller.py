@@ -335,13 +335,31 @@ def _locate_element(page: Page, element_name: str, *, for_input: bool = False):
             return loc
 
     if for_input:
-        candidates = (
-            page.get_by_label(target, exact=False).first,
+        safe_target = target.replace("\\", "\\\\").replace('"', '\\"')
+        candidates_list = [
             page.get_by_placeholder(target, exact=False).first,
-            page.get_by_role("textbox", name=target, exact=False).first,
             page.get_by_role("searchbox", name=target, exact=False).first,
+            page.get_by_role("textbox", name=target, exact=False).first,
             page.get_by_role("combobox", name=target, exact=False).first,
-        )
+            page.locator(
+                f'input[aria-label*="{safe_target}" i], textarea[aria-label*="{safe_target}" i]'
+            ).first,
+        ]
+        t_low = target.lower()
+        if any(k in t_low for k in ("search", "بحث", "combobox", "query", "input")):
+            candidates_list.extend(
+                [
+                    page.locator('input[name="search_query"]:visible').first,
+                    page.locator('input[type="search"]:visible').first,
+                    page.locator('input[name="q"]:visible, textarea[name="q"]:visible').first,
+                    page.locator('input[role="combobox"]:visible').first,
+                    page.locator(
+                        'input[placeholder*="search" i]:visible, input[placeholder*="بحث"]:visible'
+                    ).first,
+                ]
+            )
+        candidates_list.append(page.get_by_label(target, exact=False).first)
+        candidates = tuple(candidates_list)
     else:
         candidates = (
             page.get_by_role("button", name=target, exact=False).first,
@@ -555,7 +573,11 @@ def _execute_action(
         loc = _locate_element(page, element_name, for_input=True)
         loc.wait_for(state="visible", timeout=10000)
         loc.click(timeout=5000)
-        loc.fill(text_data, timeout=10000)
+        try:
+            loc.fill(text_data, timeout=5000)
+        except Exception:
+            page.keyboard.press("Control+a")
+            page.keyboard.type(text_data)
         return True, f"Typed '{text_data}' into '{element_name}'.", page
 
     if action == "press_key":
@@ -628,8 +650,8 @@ def _first_step_str(step: dict[str, Any], keys: tuple[str, ...]) -> str:
 
 
 def web_app_controller(
-    app_name: str,
-    action: str,
+    app_name: str = "chrome",
+    action: str = "explore",
     element_name: str = "",
     text_data: str = "",
     steps: Optional[list[dict[str, Any]] | str] = None,
@@ -642,7 +664,7 @@ def web_app_controller(
 ) -> str:
     action = action.strip().lower()
     if not app_name.strip():
-        return "Error: 'app_name' is required (e.g. 'chrome', 'brave', 'code', 'discord')."
+        app_name = "chrome"
 
     cdp_port, err = _ensure_cdp_port(app_name, port=port, user_data_dir=user_data_dir)
     if cdp_port is None:
