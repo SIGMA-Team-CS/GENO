@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GENO
+GenericName=AI Desktop Voice Assistant
+Comment=Bilingual (Arabic & English) AI desktop voice assistant for Linux
+Exec=geno
+Icon=io.github.sigma_team_cs.Geno
+Terminal=false
+Categories=Utility;Accessibility;AudioVideo;
+Keywords=AI;Voice;Assistant;Automation;Geno;
+StartupWMClass=Geno

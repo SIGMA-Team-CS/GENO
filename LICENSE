@@ -1,0 +1,54 @@
+GENO Sustainable Use & Paid Features License
+=============================================
+
+Copyright (c) 2026 SIGMA Team CS. All rights reserved.
+
+This license is modeled on the Fair-Code / Sustainable Use License approach
+(similar to n8n) to allow free personal and internal use of GENO Community
+Edition while reserving commercial/paid features and commercial hosting rights
+exclusively for SIGMA Team CS.
+
+1. GRANT OF LICENSE (FREE / COMMUNITY EDITION)
+Subject to the conditions below, you are granted a non-exclusive,
+royalty-free, worldwide license to use, run, study, and modify the Free /
+Community Edition components of GENO solely for:
+  (a) Personal, non-commercial use; or
+  (b) Internal business purposes (including internal automation, testing,
+      and development within your own organization).
+
+2. PAID / PRO / ECHO FEATURES RESTRICTION
+Certain advanced capabilities, plans, integrations, cloud sync, or enterprise
+modules designated as Paid / Pro / Echo features ("Paid Features") are NOT
+licensed for free use, modification, unlocking, or re-implementation.
+  (a) You may NOT bypass, unlock, disable, reverse-engineer, or remove any
+      license check, paywall, feature gate, or subscription enforcement.
+  (b) You may NOT build, copy, distribute, or self-implement Paid Features on
+      top of this codebase without a valid paid commercial license agreement
+      from SIGMA Team CS.
+
+3. LIMITATIONS ON COMMERCIAL DISTRIBUTION & HOSTING
+You may NOT, without prior written commercial license from SIGMA Team CS:
+  (a) Offer GENO (or any derivative work based on GENO) as a hosted service,
+      SaaS, managed voice assistant platform, or commercial third-party API;
+  (b) Resell, white-label, or commercially distribute modified versions of
+      GENO;
+  (c) Remove or obscure any copyright notices, attribution, or license files.
+
+4. CONTRIBUTIONS
+Any contribution submitted to the GENO repository (e.g., via Pull Request)
+grants SIGMA Team CS a perpetual, worldwide, royalty-free, irrevocable
+license to use, reproduce, modify, sublicense, and distribute the
+contribution under both this license and commercial licenses.
+
+5. COMMERCIAL LICENSING
+To obtain a commercial license, unlock Paid / Echo Features, or distribute
+GENO commercially, please contact SIGMA Team CS via:
+  https://github.com/SIGMA-Team-CS/GENO
+
+6. DISCLAIMER OF WARRANTY
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.

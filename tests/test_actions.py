@@ -5,11 +5,11 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
-from geno.actions import apps, audio, media, system
-from geno.actions.apps import open_app, close_app
-from geno.actions.audio import set_volume, adjust_volume, set_mute, get_volume
-from geno.actions.media import media_command
-from geno.actions.system import notify, clipboard_write, clipboard_read, lock_screen, get_time
+from actions import apps, audio, media, system
+from actions.apps import open_app, close_app
+from actions.audio import set_volume, adjust_volume, set_mute, get_volume
+from actions.media import media_command
+from actions.system import notify, clipboard_write, clipboard_read, lock_screen, get_time
 
 
 class _FakeModule:

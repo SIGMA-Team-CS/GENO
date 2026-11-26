@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=GENO Background Service
+Comment=Auto-starts GENO voice listener and AI background service without opening the GUI
+Exec=geno-daemon
+Icon=io.github.sigma_team_cs.Geno
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+OnlyShowIn=GNOME;KDE;XFCE;LXQt;MATE;Cinnamon;

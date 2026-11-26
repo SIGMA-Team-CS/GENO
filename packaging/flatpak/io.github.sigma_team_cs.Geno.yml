@@ -1,0 +1,45 @@
+# Flatpak manifest starter for GENO (io.github.sigma_team_cs.Geno)
+# Build locally once Python wheels are generated via flatpak-pip-generator:
+#   flatpak-builder --user --install --force-clean build-dir packaging/flatpak/io.github.sigma_team_cs.Geno.yml
+#   flatpak run io.github.sigma_team_cs.Geno
+
+id: io.github.sigma_team_cs.Geno
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+command: geno
+
+finish-args:
+  # Display (Wayland + X11 fallback for CustomTkinter / Tk)
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # Audio input/output (PulseAudio / PipeWire)
+  - --socket=pulseaudio
+  # Network access for LLM / STT / TTS APIs
+  - --share=network
+  # Desktop notifications, secret storage, background portal, and media controls
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.portal.Background
+  - --talk-name=org.mpris.MediaPlayer2.*
+  # Optional: AT-SPI2 accessibility bus for native app automation
+  - --talk-name=org.a11y.Bus
+
+modules:
+  # NOTE: Before publishing to Flathub (offline build), generate python3-deps.json using:
+  #   flatpak-pip-generator --requirements-file=requirements.txt --output=packaging/flatpak/python3-deps
+  # and include it here:
+  # - python3-deps.json
+
+  - name: geno
+    buildsystem: simple
+    build-commands:
+      - pip3 install --verbose --exists-action=i --no-index --find-links="file://${PWD}" --prefix=${FLATPAK_DEST} --no-build-isolation --no-deps .
+      - install -Dm644 data/io.github.sigma_team_cs.Geno.desktop ${FLATPAK_DEST}/share/applications/io.github.sigma_team_cs.Geno.desktop
+      - install -Dm644 data/io.github.sigma_team_cs.Geno.metainfo.xml ${FLATPAK_DEST}/share/metainfo/io.github.sigma_team_cs.Geno.metainfo.xml
+      - install -Dm644 data/icons/hicolor/256x256/apps/io.github.sigma_team_cs.Geno.png ${FLATPAK_DEST}/share/icons/hicolor/256x256/apps/io.github.sigma_team_cs.Geno.png
+      - install -Dm644 LICENSE ${FLATPAK_DEST}/share/licenses/geno/LICENSE
+    sources:
+      - type: dir
+        path: ../..

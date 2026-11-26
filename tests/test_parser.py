@@ -9,10 +9,10 @@ from unittest.mock import MagicMock
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 
-from geno.agent.langchain_agent import GenoLangChainAgent
-from geno.config import LLMConfig, OPENROUTER_BASE_URL, load_config
-from geno.nlu.intent import Intent
-from geno.nlu.parser import LLMIntentParser
+from agent.langchain_agent import GenoLangChainAgent
+from config import LLMConfig, OPENROUTER_BASE_URL, load_config
+from nlu.intent import Intent
+from nlu.parser import LLMIntentParser
 
 
 class _FakeResponse:

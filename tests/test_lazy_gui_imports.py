@@ -11,15 +11,17 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 
 class TestLazyGuiImports(unittest.TestCase):
     def test_importing_mcp_and_core_tools_does_not_import_dogtail_or_ponytail(self) -> None:
         """Importing core tools and GUI modules in a fresh Python process must not load dogtail or ponytail."""
-        code = """
+        code = f"""
 import sys
+sys.path.insert(0, {str(SRC_DIR)!r})
 from tools.web_app_controller import web_app_controller
 from tools.web_search import web_search
 from tools.window_and_display import window_and_display
@@ -32,7 +34,7 @@ from tools.analyze_app_support import analyze_app_support
 from tools.linux_app_controller import linux_app_controller
 
 loaded = [m for m in sys.modules if m == "dogtail" or m.startswith("dogtail.") or m == "ponytail" or m.startswith("ponytail.")]
-assert not loaded, f"Unexpectedly loaded GUI modules at import time: {loaded}"
+assert not loaded, f"Unexpectedly loaded GUI modules at import time: {{loaded}}"
 print("CLEAN_IMPORT_OK")
 """
         proc = subprocess.run(
@@ -47,9 +49,10 @@ print("CLEAN_IMPORT_OK")
 
     def test_clean_environment_without_dogtail_imports_and_reports_helpful_error(self) -> None:
         """When dogtail is unavailable, importing tools succeeds and invoking GUI automation returns a clear error."""
-        code = """
+        code = f"""
 import builtins
 import sys
+sys.path.insert(0, {str(SRC_DIR)!r})
 
 real_import = builtins.__import__
 def block_dogtail(name, globals=None, locals=None, fromlist=(), level=0):
@@ -66,10 +69,10 @@ from tools.analyze_app_support import analyze_app_support
 from tools.linux_app_controller import linux_app_controller
 
 res_list = linux_app_controller("", "list_apps")
-assert "dogtail" in res_list.lower() and "geno[gui]" in res_list, f"Unexpected list_apps message: {res_list}"
+assert "dogtail" in res_list.lower() and "geno[gui]" in res_list, f"Unexpected list_apps message: {{res_list}}"
 
 res_analyze = analyze_app_support("nonexistent_app_xyz_123")
-assert "dogtail" in res_analyze.lower() and "geno[gui]" in res_analyze, f"Unexpected analyze message: {res_analyze}"
+assert "dogtail" in res_analyze.lower() and "geno[gui]" in res_analyze, f"Unexpected analyze message: {{res_analyze}}"
 print("MISSING_DOGTAIL_HANDLED_OK")
 """
         proc = subprocess.run(

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.sigma_team_cs.Geno</id>
+  <name>GENO</name>
+  <summary>Bilingual AI desktop voice assistant for Linux</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary=https://github.com/SIGMA-Team-CS/GENO/blob/main/LICENSE</project_license>
+
+  <description>
+    <p>
+      GENO is a bilingual (Arabic and English) AI desktop voice assistant for Linux.
+      It supports voice wake-word activation, ReAct multi-step tool execution,
+      browser and desktop automation, reminders, and local SQLite memory.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github.sigma_team_cs.Geno.desktop</launchable>
+
+  <developer id="io.github.sigma_team_cs">
+    <name>SIGMA Team CS</name>
+  </developer>
+
+  <url type="homepage">https://github.com/SIGMA-Team-CS/GENO</url>
+  <url type="bugtracker">https://github.com/SIGMA-Team-CS/GENO/issues</url>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.0.1" date="2026-11-26">
+      <description>
+        <p>Initial production package layout with ReAct agent, voice pipeline, and desktop GUI.</p>
+      </description>
+    </release>
+  </releases>
+</component>
