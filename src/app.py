@@ -129,13 +129,15 @@ def _stream_daemon_logs(*, follow: bool = True, tail_lines: int = 80) -> int:
             return 0
 
 
-def _run_text_mode_standalone(config) -> int:
+def _run_text_mode_standalone(config, *, enable_tts: bool = False) -> int:
     """Interactive terminal text mode running the agent directly in-process."""
+    import asyncio
+    import re
+    from database.db_manager import DatabaseManager
+    import database.link_db_with_ai  # noqa: F401  (MUST import before GenoLangChainAgent)
     from agent.controller import GenoController
     from agent.langchain_agent import GenoLangChainAgent
     from agent.registry import build_default_registry
-    from database.db_manager import DatabaseManager
-    import database.link_db_with_ai  # noqa: F401
     from nlu.parser import LLMIntentParser
     from tools.reminder_tool import start_reminder_watcher, stop_reminder_watcher
 
@@ -143,9 +145,46 @@ def _run_text_mode_standalone(config) -> int:
         DatabaseManager.connect()
     start_reminder_watcher()
 
+    controller_ref: list = []
+
+    def _speak_response(response_text: str) -> None:
+        if not enable_tts or not response_text:
+            return
+        from audio.audio_convert import delete_audio, say
+        from audio.player import Player
+
+        lang = "ar"
+        if controller_ref:
+            cur = getattr(controller_ref[0], "current_language", None)
+            if cur in ("ar", "en"):
+                lang = cur
+
+        audio_path = None
+        try:
+            clean_text = re.sub(r"[^\w\s]", "", response_text)
+            for _ in range(3):
+                try:
+                    audio_path = asyncio.run(say(clean_text, lang))
+                    if audio_path:
+                        break
+                except Exception:
+                    time.sleep(1)
+            if audio_path:
+                Player().play_file(audio_path)
+        except Exception as exc:
+            log.warning("TTS playback failed in text mode: %s", exc)
+        finally:
+            if audio_path:
+                try:
+                    delete_audio(audio_path)
+                except Exception:
+                    pass
+
     def _print_result(_intent, *, message=None, **_kwargs):
         if message:
-            print(f"\n[Geno] {str(message).strip()}")
+            text_out = str(message).strip()
+            print(f"\n[Geno] {text_out}", flush=True)
+            _speak_response(text_out)
 
     agent = GenoLangChainAgent(
         config.llm,
@@ -160,8 +199,10 @@ def _run_text_mode_standalone(config) -> int:
         language="ar",
         agent=agent,
     )
+    controller_ref.append(controller)
 
-    print("[Geno] Text mode started. Type 'exit' to quit.")
+    mode_label = "Text + TTS mode" if enable_tts else "Text mode"
+    print(f"[Geno] {mode_label} started. Type 'exit' to quit.")
     try:
         while True:
             try:
@@ -227,9 +268,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="Disable microphone wake-word listener when running --daemon",
     )
     arg_parser.add_argument(
+        "--tts",
+        "--speak",
+        dest="tts",
+        action="store_true",
+        help="Enable voice speech playback (TTS) when running in --text mode",
+    )
+    arg_parser.add_argument(
         "--no-tts",
         action="store_true",
-        help="Disable speech playback when running --daemon / --voice",
+        help="Disable speech playback when running --daemon / --voice / --text",
     )
 
     args = arg_parser.parse_args(argv)
@@ -277,7 +325,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         config = load_config()
         setup_logging(config.agent.log_level)
-        return _run_text_mode_standalone(config)
+        return _run_text_mode_standalone(
+            config,
+            enable_tts=bool(args.tts and not args.no_tts),
+        )
 
     # Default mode: Process 1 (GUI Process).
     # Skip heavy config/logging imports here so the GUI opens as fast as possible.
