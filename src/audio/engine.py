@@ -3,6 +3,7 @@ from audio.listener import Listener as lsn
 from audio.player import Player as ply
 from paths import get_asset_path, get_cache_dir, resolve_model_path
 from utilities import log
+from collections import deque
 import json
 import queue
 import re
@@ -26,6 +27,9 @@ class Engine:
         busy_event: Optional[threading.Event] = None,
         manual_start_event: Optional[threading.Event] = None,
         manual_stop_event: Optional[threading.Event] = None,
+        wake_word_event: Optional[threading.Event] = None,
+        confirmation_sounds_event: Optional[threading.Event] = None,
+        volume_getter: Optional[Callable[[], int]] = None,
         on_state_change: Optional[Callable[[str], None]] = None,
     ):
         model_path = resolve_model_path(model or "models/vosk-model-small-en-us-0.15")
@@ -42,6 +46,9 @@ class Engine:
         self.__busy_event = busy_event
         self.__manual_start_event = manual_start_event
         self.__manual_stop_event = manual_stop_event
+        self.__wake_word_event = wake_word_event
+        self.__confirmation_sounds_event = confirmation_sounds_event
+        self.__volume_getter = volume_getter
         self.__on_state_change = on_state_change
         self.__listening_sound = str(get_asset_path("sounds/listening.mp3"))
         self.__stop_sound = str(get_asset_path("sounds/stop_listening.mp3"))
@@ -72,24 +79,46 @@ class Engine:
             return True
         return False
 
+    def _confirmation_sounds_enabled(self) -> bool:
+        if self.__confirmation_sounds_event is None:
+            return True
+        return self.__confirmation_sounds_event.is_set()
+
+    def _wake_word_required(self) -> bool:
+        if self.__wake_word_event is None:
+            return True
+        return self.__wake_word_event.is_set()
+
+    def _current_volume(self) -> Optional[int]:
+        if callable(self.__volume_getter):
+            try:
+                return int(self.__volume_getter())
+            except Exception:
+                return None
+        return None
+
     def _play_sound_async(self, sound_path: str) -> None:
-        """Play UI feedback chime asynchronously so it never delays recording or Whisper."""
+        """Play UI feedback chime asynchronously if confirmation sounds are enabled."""
+        if not self._confirmation_sounds_enabled():
+            return
+        vol = self._current_volume()
+
         def _worker() -> None:
             try:
-                self.__player.play_file(sound_path)
+                self.__player.play_file(sound_path, volume=vol)
             except Exception:
                 pass
 
         threading.Thread(target=_worker, name="geno-audio-chime", daemon=True).start()
 
-    def _begin_recording(self) -> tuple[bool, float, float, str]:
+    def _begin_recording(self, *, initial_chunks=None, already_spoken: bool = False) -> tuple[bool, float, float, str]:
         # Start recording FIRST, then play start chime asynchronously (0ms capture delay)
-        self.__listener.start_recording()
+        self.__listener.start_recording(initial_chunks=initial_chunks)
         self.__rec.Reset()
         self._emit_state("listening")
         self._play_sound_async(self.__listening_sound)
         started_at = time.monotonic()
-        return False, started_at, started_at, ""
+        return already_spoken, started_at, started_at, ""
 
     def _finish_recording(self, *, trim_trailing_seconds: float, has_spoken: bool = True) -> tuple[bool, str]:
         if not has_spoken and not self.__listener.has_recorded_audio(min_seconds=0.35):
@@ -116,6 +145,7 @@ class Engine:
             last_speech_time = 0.0
             last_partial = ""
             was_paused = False
+            pre_roll: "deque[bytes]" = deque(maxlen=2)
 
             while self.__stop_event is None or not self.__stop_event.is_set():
                 if self._is_paused():
@@ -124,6 +154,7 @@ class Engine:
                             self.__listener.cancel_recording()
                         self.__listener.clear_queue()
                         self.__rec.Reset()
+                        pre_roll.clear()
                         has_spoken = False
                         last_partial = ""
                         was_paused = True
@@ -195,12 +226,14 @@ class Engine:
                     continue
 
                 clean_bytes = self.__listener.reduce_noise(audio_float)
+                raw_bytes = self.__listener.float_to_pcm16_bytes(audio_float)
                 now = time.monotonic()
 
                 if self.__listener.is_recording:
                     # Save raw PCM audio for Whisper to avoid chunk-boundary noisereduce distortion.
-                    raw_bytes = self.__listener.float_to_pcm16_bytes(audio_float)
                     self.__listener.add_recorded_chunk(raw_bytes)
+                else:
+                    pre_roll.append(raw_bytes)
 
                 if self.__rec.AcceptWaveform(clean_bytes):
                     result = json.loads(self.__rec.Result())
@@ -213,11 +246,25 @@ class Engine:
                             last_partial = ""
                     elif text:
                         lowered = text.lower()
+                        if not self._wake_word_required():
+                            log(f"\n======= DIRECT SPEECH DETECTED (wake-word off): {text}")
+                            (
+                                has_spoken,
+                                recording_started_at,
+                                last_speech_time,
+                                last_partial,
+                            ) = self._begin_recording(
+                                initial_chunks=list(pre_roll),
+                                already_spoken=True,
+                            )
+                            pre_roll.clear()
+                            continue
                         if any(
                             re.search(rf"\b{re.escape(kw)}\b", lowered)
                             for kw in self.__keyword_variations
                         ):
                             log(f"\n======= YOU SAID GENO, Final Result: {text}")
+                            pre_roll.clear()
                             (
                                 has_spoken,
                                 recording_started_at,
@@ -232,6 +279,19 @@ class Engine:
                     if partial_text:
                         status_tag = "[REC]" if self.__listener.is_recording else "[IDLE]"
                         log(f"{status_tag} Listening: {partial_text}" + " " * 20, end="\r")
+                        if not self.__listener.is_recording and not self._wake_word_required():
+                            log(f"\n======= DIRECT SPEECH DETECTED (wake-word off): {partial_text}")
+                            (
+                                has_spoken,
+                                recording_started_at,
+                                last_speech_time,
+                                last_partial,
+                            ) = self._begin_recording(
+                                initial_chunks=list(pre_roll),
+                                already_spoken=True,
+                            )
+                            pre_roll.clear()
+                            continue
                         if self.__listener.is_recording and partial_text != last_partial:
                             has_spoken = True
                             last_speech_time = now

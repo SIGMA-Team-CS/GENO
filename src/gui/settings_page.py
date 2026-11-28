@@ -45,14 +45,23 @@ TEXT_SECONDARY  = "#8E8E93"
 TEXT_DARK       = "#0D0D0D"
 TEXT_GREEN      = "#5CE08B"
 
-FONT_FAMILY     = "Segoe UI" if platform.system() == "Windows" else "DejaVu Sans"
+FONT_FAMILY     = "Segoe UI" if platform.system() == "Windows" else "Noto Sans"
 FONT_MONO       = "Consolas" if platform.system() == "Windows" else "DejaVu Sans Mono"
 
-AI_PROVIDER_DEFAULTS = {
-    "Grok (xAI)": "grok-4",
-    "GPT (OpenAI)": "gpt-4o",
-    "Claude (Anthropic)": "claude-sonnet-4",
-    "Gemini (Google)": "gemini-2.5-pro",
+from llm_providers import (
+    PROVIDERS,
+    PROVIDER_BY_NAME,
+    PROVIDER_NAMES,
+    get_provider,
+)
+
+AI_PROVIDER_DEFAULTS = {p.name: p.default_model for p in PROVIDERS}
+
+# Voice tone presets: clicking Calm / Clear / Warm updates tone + recommended speed & volume
+VOICE_STYLE_PRESETS = {
+    "Calm": {"speaking_speed": 45, "volume": 65},
+    "Clear": {"speaking_speed": 60, "volume": 85},
+    "Warm": {"speaking_speed": 50, "volume": 75},
 }
 
 
@@ -61,9 +70,8 @@ AI_PROVIDER_DEFAULTS = {
 # ==============================================================================
 class GenoBackend:
     """
-    طبقة الربط بين الواجهة والداتابيز والسيستم والـ AI.
-    التيم يقدر يمرر object مخصص لـ GenoSettingsPage(parent, backend=...)
-    أو يعدّل الدوال دي مباشرة للربط مع SQLite و Linux و VOSK.
+    طبقة الربط بين صفحة الإعدادات وجدول `preferences` في SQLite و الـ Background Daemon (IPC)
+    وإعدادات تشغيل النظام (`Launch at startup`).
     """
     CONFIG_FILE = os.path.join(
         os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"),
@@ -71,83 +79,417 @@ class GenoBackend:
         "settings_state.json",
     )
 
+    _DB_SYSTEM_KEYS = (
+        "voice_style",
+        "speaking_speed",
+        "volume",
+        "wake_word",
+        "speak_responses",
+        "confirmation_sounds",
+        "process_offline",
+        "whisper_offline_installed",
+        "launch_at_startup",
+        "ai_mode",
+        "plan",
+        "selected_provider",
+        "llm_model",
+        "llm_base_url",
+        "llm_api_key",
+        "provider_configs",
+        "local_models_installed",
+        "local_llm_model",
+        "mcp_base_url",
+        "mcp_api_key",
+    )
+
     def __init__(self):
+        self._debounce_timers: dict[str, threading.Timer] = {}
+        self._lock = threading.Lock()
         self.state = self.load_settings()
 
     def load_settings(self) -> dict:
+        from secrets_store import (
+            KEYRING_SENTINEL,
+            get_mcp_api_key,
+            get_provider_api_key,
+            migrate_plaintext_keys_to_keyring,
+        )
+
+        # Move any legacy plaintext keys out of SQLite/JSON into OS Keyring automatically
+        migrate_plaintext_keys_to_keyring(self.CONFIG_FILE)
+
+        default_provider = PROVIDERS[0]
         default_state = {
             "voice_style": "Calm",          # Calm | Clear | Warm
             "speaking_speed": 55,           # 0 - 100
             "volume": 70,                   # 0 - 100
-            "wake_word": True,
-            "speak_responses": True,
-            "confirmation_sounds": True,
-            "process_offline": True,
-            "launch_at_login": False,
+            "wake_word": True,              # True: require "GENO", False: record directly on speech
+            "speak_responses": True,        # Enable/disable TTS playback
+            "confirmation_sounds": True,    # Start/stop listening chimes
+            "process_offline": False,
+            "whisper_offline_installed": False,
+            "launch_at_startup": False,     # Auto-start GENO daemon on boot/login
+            "ai_mode": "provider",          # provider | subscription | local
             "plan": "free_plan",            # free_plan | echo_plan
-            "selected_provider": "Grok (xAI)",
+            "selected_provider": default_provider.name,
+            "llm_model": default_provider.default_model,
+            "llm_base_url": default_provider.base_url,
+            "llm_api_key": "",
             "provider_configs": {
-                k: {"model_name": v, "api_key": ""} for k, v in AI_PROVIDER_DEFAULTS.items()
+                p.name: {"model_name": p.default_model, "api_key": "", "base_url": p.base_url}
+                for p in PROVIDERS
             },
             "local_models_installed": False,
+            "local_llm_model": "",
+            "ollama_installed": False,
+            "installed_ollama_models": [],
+            "can_use_local": False,
+            "whisper_download": {},
+            "llm_download": {},
             "mcp_base_url": "http://127.0.0.1:7421/mcp",
             "mcp_api_key": "geno_mcp_7f3a91c2d84e5b06",
         }
-        # [DB TEAM HOOK]: Replace JSON read with SQLite query
+
+        # 1. Load optional non-secret JSON fallback
         if os.path.exists(self.CONFIG_FILE):
             try:
                 with open(self.CONFIG_FILE, "r", encoding="utf-8") as f:
                     saved = json.load(f)
-                    default_state.update(saved)
+                    if isinstance(saved, dict):
+                        if "launch_at_login" in saved and "launch_at_startup" not in saved:
+                            saved["launch_at_startup"] = saved.pop("launch_at_login")
+                        if isinstance(saved.get("provider_configs"), dict):
+                            for pname, pcfg in saved["provider_configs"].items():
+                                if pname in PROVIDER_BY_NAME and isinstance(pcfg, dict):
+                                    clean_pcfg = {k: v for k, v in pcfg.items() if k != "api_key"}
+                                    default_state["provider_configs"][pname].update(clean_pcfg)
+                        for k, v in saved.items():
+                            if k not in ("provider_configs", "llm_api_key", "mcp_api_key"):
+                                default_state[k] = v
             except Exception:
                 pass
-        return default_state
 
-    def _persist(self):
-        # [DB TEAM HOOK]: Replace JSON write with SQLite UPDATE + COMMIT
+        # 2. Override with canonical SQLite `preferences` table values
         try:
-            os.makedirs(os.path.dirname(self.CONFIG_FILE), exist_ok=True)
-            with open(self.CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.state, f, indent=2)
+            from database.db_manager import DatabaseManager
+            from database.user_preference import UserPreferenceManager
+
+            if not DatabaseManager.is_connected():
+                DatabaseManager.connect()
+            db_settings = UserPreferenceManager.get_all_system_settings()
+            for k in self._DB_SYSTEM_KEYS:
+                if k not in db_settings:
+                    continue
+                if k == "provider_configs":
+                    try:
+                        parsed_map = json.loads(str(db_settings[k] or "{}"))
+                        if isinstance(parsed_map, dict):
+                            for pname, pcfg in parsed_map.items():
+                                if pname in PROVIDER_BY_NAME and isinstance(pcfg, dict):
+                                    clean_pcfg = {pk: pv for pk, pv in pcfg.items() if pk != "api_key"}
+                                    default_state["provider_configs"][pname].update(clean_pcfg)
+                    except Exception:
+                        pass
+                elif k in ("llm_api_key", "mcp_api_key"):
+                    # Never trust plaintext from SQLite when Keyring sentinel is stored
+                    val = str(db_settings[k] or "")
+                    if val and val != KEYRING_SENTINEL:
+                        default_state[k] = val
+                else:
+                    default_state[k] = db_settings[k]
         except Exception:
             pass
 
-    def update_setting(self, key: str, value):
-        self.state[key] = value
-        self._persist()
-        # [LINUX TEAM HOOK]: ~/.config/autostart/geno.desktop when key == "launch_at_login"
-        # [VOICE/AI TEAM HOOK]: Apply voice_style / speaking_speed / volume / wake_word live
+        if default_state.get("selected_provider") not in PROVIDER_BY_NAME:
+            default_state["selected_provider"] = default_provider.name
+        if default_state.get("ai_mode") not in ("provider", "subscription", "local"):
+            default_state["ai_mode"] = "provider"
 
-    def save_api_key(self, provider: str, model_name: str, api_key: str):
-        # [DB/SECURITY TEAM HOOK]: Store encrypted key or OS keyring
-        if "provider_configs" not in self.state:
+        # 3. Hydrate API keys strictly from OS Keyring into in-memory state only
+        for p in PROVIDERS:
+            kr_key = get_provider_api_key(p.name)
+            if kr_key:
+                default_state["provider_configs"][p.name]["api_key"] = kr_key
+        active_prov = default_state["selected_provider"]
+        default_state["llm_api_key"] = default_state["provider_configs"][active_prov].get("api_key", "")
+        mcp_kr = get_mcp_api_key()
+        if mcp_kr:
+            default_state["mcp_api_key"] = mcp_kr
+
+        return default_state
+
+    def _persist_json(self):
+        """Write ONLY non-secret UI preferences to JSON (never API keys!)."""
+        try:
+            from secrets_store import scrub_provider_configs_dict
+
+            os.makedirs(os.path.dirname(self.CONFIG_FILE), exist_ok=True)
+            safe_state = {
+                k: v for k, v in self.state.items()
+                if k not in ("llm_api_key", "mcp_api_key", "provider_configs")
+            }
+            safe_state["provider_configs"] = scrub_provider_configs_dict(
+                self.state.get("provider_configs", {})
+            )
+            with open(self.CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(safe_state, f, indent=2)
+        except Exception:
+            pass
+
+    def _commit_setting_worker(self, key: str, value) -> None:
+        """Persist validated system setting to SQLite `preferences`, apply OS hook, and notify daemon."""
+        try:
+            from database.db_manager import DatabaseManager
+            from database.user_preference import UserPreferenceManager
+
+            if not DatabaseManager.is_connected():
+                DatabaseManager.connect()
+            UserPreferenceManager.update_preference(key, value)
+            if key == "plan":
+                plan_display = "Echo" if value == "echo_plan" else "Free"
+                UserPreferenceManager.update_preference("subscription_plan", plan_display)
+        except Exception:
+            pass
+
+        if key == "launch_at_startup":
+            try:
+                from paths import apply_launch_at_startup
+                apply_launch_at_startup(bool(value), app_python=sys.executable)
+            except Exception:
+                pass
+
+        try:
+            from ipc import GenoIPCClient
+            GenoIPCClient().reload_settings({key: value})
+        except Exception:
+            pass
+
+        self._persist_json()
+
+    def update_setting(self, key: str, value):
+        if key == "launch_at_login":
+            key = "launch_at_startup"
+        self.state[key] = value
+
+        # Debounce rapid slider drags so SQLite & IPC aren't flooded
+        if key in ("speaking_speed", "volume"):
+            with self._lock:
+                old = self._debounce_timers.get(key)
+                if old is not None:
+                    old.cancel()
+                t = threading.Timer(0.15, self._commit_setting_worker, args=(key, value))
+                t.daemon = True
+                self._debounce_timers[key] = t
+                t.start()
+        else:
+            threading.Thread(
+                target=self._commit_setting_worker,
+                args=(key, value),
+                name=f"geno-setting-{key}",
+                daemon=True,
+            ).start()
+
+    def set_ai_mode(self, mode: str):
+        """Persist chosen AI execution mode (`provider` | `subscription` | `local`)."""
+        clean = (mode or "provider").strip().lower()
+        if clean not in ("provider", "subscription", "local"):
+            return
+        self.state["ai_mode"] = clean
+
+        def _worker():
+            try:
+                from database.db_manager import DatabaseManager
+                from database.user_preference import UserPreferenceManager
+
+                if not DatabaseManager.is_connected():
+                    DatabaseManager.connect()
+                UserPreferenceManager.update_preference("ai_mode", clean)
+            except Exception:
+                pass
+            try:
+                from ipc import GenoIPCClient
+                GenoIPCClient().reload_settings({"ai_mode": clean, "llm_reconfigure": True})
+            except Exception:
+                pass
+            self._persist_json()
+
+        threading.Thread(target=_worker, name="geno-set-ai-mode", daemon=True).start()
+
+    def save_api_key(self, provider: str, model_name: str, api_key: str) -> tuple[bool, str]:
+        """Store API key strictly in OS Keyring; store only non-secret provider metadata in SQLite."""
+        from secrets_store import (
+            KEYRING_SENTINEL,
+            scrub_provider_configs_dict,
+            set_provider_api_key,
+        )
+
+        spec = get_provider(provider)
+        base_url = spec.base_url
+        clean_model = (model_name or spec.default_model).strip()
+        clean_key = (api_key or "").strip()
+
+        # Store secret strictly in OS Keyring (never plaintext in SQLite or JSON)
+        try:
+            set_provider_api_key(spec.name, clean_key)
+        except Exception as exc:
+            return False, str(exc)
+
+        if "provider_configs" not in self.state or not isinstance(self.state["provider_configs"], dict):
             self.state["provider_configs"] = {}
-        self.state["selected_provider"] = provider
-        self.state["provider_configs"][provider] = {
-            "model_name": model_name,
-            "api_key": api_key,
+        self.state["ai_mode"] = "provider"
+        self.state["selected_provider"] = spec.name
+        self.state["llm_model"] = clean_model
+        self.state["llm_base_url"] = base_url
+        self.state["llm_api_key"] = clean_key
+        self.state["provider_configs"][spec.name] = {
+            "model_name": clean_model,
+            "api_key": clean_key,
+            "base_url": base_url,
         }
-        self._persist()
+
+        safe_cfg_json = json.dumps(
+            scrub_provider_configs_dict(self.state["provider_configs"]),
+            ensure_ascii=False,
+        )
+        key_marker = KEYRING_SENTINEL if clean_key else ""
+
+        def _worker():
+            try:
+                from database.db_manager import DatabaseManager
+                from database.user_preference import UserPreferenceManager
+
+                if not DatabaseManager.is_connected():
+                    DatabaseManager.connect()
+                UserPreferenceManager.update_preference("ai_mode", "provider")
+                UserPreferenceManager.update_preference("selected_provider", spec.name)
+                UserPreferenceManager.update_preference("llm_model", clean_model)
+                UserPreferenceManager.update_preference("llm_base_url", base_url)
+                UserPreferenceManager.update_preference("llm_api_key", key_marker)
+                UserPreferenceManager.update_preference("provider_configs", safe_cfg_json)
+            except Exception:
+                pass
+            try:
+                from ipc import GenoIPCClient
+                GenoIPCClient().reload_settings(
+                    {
+                        "ai_mode": "provider",
+                        "llm_reconfigure": True,
+                        "selected_provider": spec.name,
+                        "llm_model": clean_model,
+                    }
+                )
+            except Exception:
+                pass
+            self._persist_json()
+
+        threading.Thread(target=_worker, name="geno-save-provider", daemon=True).start()
+        return True, ""
 
     def set_plan(self, plan_id: str):
-        # [BILLING TEAM HOOK]: Verify payment status before upgrading to "echo_plan"
         self.state["plan"] = plan_id
-        self._persist()
+        self.update_setting("plan", plan_id)
 
-    def start_local_model_install(self, on_progress, on_complete):
-        """
-        [AI/LINUX TEAM HOOK]: استبدل الـ loop ده بتحميل الموديلات الحقيقي
-        وابعت النسبة المئوية (0..100) لدالة on_progress(pct).
-        """
+    def refresh_local_status(self) -> dict:
+        """Inspect real Whisper + Ollama local state on disk (safe to call off the GUI thread)."""
+        from local_models import get_full_local_status
+
+        info = get_full_local_status()
+        self.state["whisper_offline_installed"] = bool(info.get("whisper_installed", False))
+        self.state["ollama_installed"] = bool(info.get("ollama_installed", False))
+        self.state["installed_ollama_models"] = list(info.get("installed_models") or [])
+        self.state["can_use_local"] = bool(info.get("can_use_local", False))
+        self.state["local_models_installed"] = bool(info.get("can_use_local", False))
+        if info.get("active_model"):
+            self.state["local_llm_model"] = str(info["active_model"])
+        self.state["whisper_download"] = dict(info.get("whisper_download") or {})
+        self.state["llm_download"] = dict(info.get("download") or {})
+
+        # Never allow `process_offline` to stay ON if Whisper Turbo is not actually on disk
+        if not self.state["whisper_offline_installed"] and self.state.get("process_offline"):
+            self.state["process_offline"] = False
+            try:
+                from database.db_manager import DatabaseManager
+                from database.user_preference import UserPreferenceManager
+
+                if not DatabaseManager.is_connected():
+                    DatabaseManager.connect()
+                UserPreferenceManager.update_preference("process_offline", False)
+            except Exception:
+                pass
+
+        return info
+
+    def start_whisper_download(self, on_progress, on_complete, cancel_event=None):
+        """Download or resume Faster-Whisper `turbo` (`device='cpu'`, `compute_type='int8'`)."""
+        from local_models import download_whisper_turbo
+
         def worker():
-            for pct in range(0, 101, 2):
-                time.sleep(0.055)
-                on_progress(pct)
-            self.state["local_models_installed"] = True
-            self._persist()
-            on_complete()
+            res = download_whisper_turbo(
+                progress_callback=on_progress,
+                cancel_event=cancel_event,
+            )
+            self.refresh_local_status()
+            if res.get("success"):
+                try:
+                    from ipc import GenoIPCClient
+                    GenoIPCClient().reload_settings({"whisper_offline_installed": True})
+                except Exception:
+                    pass
+            on_complete(res)
 
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=worker, name="geno-dl-whisper", daemon=True).start()
+
+    def start_local_llm_download(self, on_progress, on_complete, cancel_event=None, target_model=None):
+        """Install/start Ollama if needed and pull+validate a local LLM."""
+        from local_models import download_best_local_llm
+
+        def worker():
+            res = download_best_local_llm(
+                progress_callback=on_progress,
+                cancel_event=cancel_event,
+                auto_install_ollama=True,
+                target_model=target_model,
+            )
+            self.refresh_local_status()
+            if res.get("success"):
+                try:
+                    from ipc import GenoIPCClient
+                    GenoIPCClient().reload_settings(
+                        {
+                            "local_models_installed": True,
+                            "local_llm_model": self.state.get("local_llm_model", ""),
+                            "llm_reconfigure": True,
+                        }
+                    )
+                except Exception:
+                    pass
+            on_complete(res)
+
+        threading.Thread(target=worker, name="geno-dl-local-llm", daemon=True).start()
+
+    def set_local_llm_model(self, model_name: str):
+        clean = (model_name or "").strip()
+        if not clean:
+            return
+        self.state["local_llm_model"] = clean
+
+        def _worker():
+            try:
+                from database.db_manager import DatabaseManager
+                from database.user_preference import UserPreferenceManager
+
+                if not DatabaseManager.is_connected():
+                    DatabaseManager.connect()
+                UserPreferenceManager.update_preference("local_llm_model", clean)
+            except Exception:
+                pass
+            try:
+                from ipc import GenoIPCClient
+                GenoIPCClient().reload_settings({"local_llm_model": clean, "llm_reconfigure": True})
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="geno-set-local-model", daemon=True).start()
 
 
 # ==============================================================================
@@ -218,16 +560,17 @@ class VoiceSegmentedControl(ctk.CTkFrame):
         self.buttons = {}
 
         for idx, val in enumerate(values):
-            self.grid_columnconfigure(idx, weight=1)
+            self.grid_columnconfigure(idx, weight=1, uniform="voice_seg")
             btn = ctk.CTkButton(
                 self,
                 text=val,
-                height=36,
+                width=10,
+                height=34,
                 corner_radius=8,
-                font=(FONT_FAMILY, 13, "bold"),
+                font=(FONT_FAMILY, 12, "bold"),
                 command=lambda v=val: self.select(v),
             )
-            btn.grid(row=0, column=idx, padx=4, pady=4, sticky="ew")
+            btn.grid(row=0, column=idx, padx=3, pady=4, sticky="ew")
             self.buttons[val] = btn
 
         self._refresh_styles()
@@ -258,27 +601,34 @@ class VoiceSegmentedControl(ctk.CTkFrame):
 #  CUSTOM WIDGET: SLEEK DARK DROPDOWN MENU
 # ==============================================================================
 class ModernDropdown(ctk.CTkFrame):
-    def __init__(self, master, root_window, options, initial, on_change=None, **kwargs):
+    """Scrollable dark dropdown whose popup tracks its trigger button live during scroll/resize."""
+
+    def __init__(self, master, root_window, options, initial, on_change=None, max_height=240, **kwargs):
         super().__init__(master, fg_color="transparent", **kwargs)
         self.root_window = root_window
-        self.options = options
+        self.options = list(options)
         self.selected = initial
         self.on_change = on_change
+        self.max_height = max_height
         self.popup = None
+        self._popup_canvas = None
+        self._popup_h = 0
+        self._track_job = None
         self._global_bound = False
 
         self.trigger = ctk.CTkButton(
             self,
             text=f"  {self.selected}",
             anchor="w",
-            height=42,
+            width=10,
+            height=40,
             corner_radius=10,
             fg_color=BG_INPUT,
             hover_color="#18181D",
             border_width=1,
             border_color=BORDER_INPUT,
             text_color=TEXT_PRIMARY,
-            font=(FONT_FAMILY, 13, "bold"),
+            font=(FONT_FAMILY, 12, "bold"),
             command=self.toggle_menu,
         )
         self.trigger.pack(fill="x")
@@ -293,53 +643,163 @@ class ModernDropdown(ctk.CTkFrame):
         self.arrow_lbl.place(relx=0.94, rely=0.5, anchor="center")
         self.arrow_lbl.bind("<Button-1>", lambda _e: self.toggle_menu())
 
+    def set_options(self, options, selected=None):
+        self.options = list(options)
+        if selected is not None:
+            self.selected = selected
+        elif self.options and self.selected not in self.options:
+            self.selected = self.options[0]
+        self.trigger.configure(text=f"  {self.selected}")
+        self.close_menu()
+
     def toggle_menu(self):
         if self.popup and self.popup.winfo_exists():
             self.close_menu()
         else:
             self.open_menu()
 
+    def _compute_popup_coords(self):
+        rx = self.root_window.winfo_rootx()
+        ry = self.root_window.winfo_rooty()
+        rw = self.root_window.winfo_width()
+        rh = self.root_window.winfo_height()
+
+        tx = self.trigger.winfo_rootx() - rx
+        ty = self.trigger.winfo_rooty() - ry
+        tw = max(120, self.trigger.winfo_width())
+        th = self.trigger.winfo_height()
+
+        # Auto-close if trigger scrolled out of the visible window bounds
+        if ty + th < 40 or ty > rh - 20 or not self.trigger.winfo_ismapped():
+            return None
+
+        # Open below the button when space permits, otherwise flip cleanly above
+        space_below = rh - (ty + th + 10)
+        if space_below >= min(self._popup_h, 140) or space_below >= ty:
+            py = ty + th + 4
+        else:
+            py = max(8, ty - self._popup_h - 4)
+
+        px = max(8, min(tx, max(8, rw - tw - 8)))
+        return px, py, tw
+
+    def _track_popup_position(self):
+        if not self.popup or not self.popup.winfo_exists() or not self.winfo_exists():
+            self._track_job = None
+            return
+        coords = self._compute_popup_coords()
+        if coords is None:
+            self.close_menu()
+            return
+        px, py, tw = coords
+        try:
+            self.popup.configure(width=tw)
+            self.popup.place(x=px, y=py)
+            self.popup.lift()
+        except Exception:
+            pass
+        self._track_job = self.after(20, self._track_popup_position)
+
     def open_menu(self):
         self.close_menu()
+        if not self.options:
+            return
         self.root_window.update_idletasks()
-        x = self.trigger.winfo_rootx() - self.root_window.winfo_rootx()
-        y = self.trigger.winfo_rooty() - self.root_window.winfo_rooty()
-        w = self.trigger.winfo_width()
+        row_h = 34
+        content_h = len(self.options) * (row_h + 2) + 12
+        self._popup_h = min(self.max_height, content_h)
+        coords = self._compute_popup_coords()
+        if coords is None:
+            return
+        px, py, tw = coords
 
-        menu_h = len(self.options) * 40 + 14
-        top_y = max(12, y - menu_h + 32)
-
-        self.popup = ctk.CTkFrame(
+        self.popup = tk.Frame(
             self.root_window,
-            width=w,
-            fg_color=BG_DROPDOWN,
-            border_width=1,
-            border_color="#323238",
-            corner_radius=12,
+            width=tw,
+            height=self._popup_h,
+            bg=BG_DROPDOWN,
+            highlightbackground="#383842",
+            highlightcolor="#383842",
+            highlightthickness=1,
+            bd=0,
         )
-        self.popup.place(x=x, y=top_y)
+        self.popup.pack_propagate(False)
+        self.popup.place(x=px, y=py)
         self.popup.lift()
+
+        canvas = tk.Canvas(
+            self.popup,
+            bg=BG_DROPDOWN,
+            bd=0,
+            highlightthickness=0,
+        )
+        self._popup_canvas = canvas
+        inner = tk.Frame(canvas, bg=BG_DROPDOWN, bd=0, highlightthickness=0)
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        if content_h > self.max_height:
+            sb = ctk.CTkScrollbar(
+                self.popup,
+                orientation="vertical",
+                command=canvas.yview,
+                width=10,
+                fg_color="transparent",
+                button_color="#3A3A44",
+                button_hover_color="#555562",
+            )
+            canvas.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y", padx=(0, 2), pady=4)
+
+        canvas.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+
+        def _scroll_popup(ev):
+            if not canvas.winfo_exists():
+                return "break"
+            if getattr(ev, "num", None) == 4:
+                canvas.yview_scroll(-2, "units")
+            elif getattr(ev, "num", None) == 5:
+                canvas.yview_scroll(2, "units")
+            elif getattr(ev, "delta", 0):
+                canvas.yview_scroll(-2 if ev.delta > 0 else 2, "units")
+            return "break"
 
         for opt in self.options:
             is_sel = opt == self.selected
-            btn = ctk.CTkButton(
-                self.popup,
+            bg = ACCENT_RED_BG if is_sel else BG_DROPDOWN
+            hov = "#2A1718" if is_sel else "#22222A"
+            fg = ACCENT_RED if is_sel else TEXT_PRIMARY
+            lbl = tk.Label(
+                inner,
                 text=f"  {opt}",
                 anchor="w",
-                width=w - 14,
-                height=36,
-                corner_radius=8,
-                fg_color=ACCENT_RED_BG if is_sel else "transparent",
-                hover_color="#2A1718" if is_sel else "#222228",
-                text_color=ACCENT_RED if is_sel else TEXT_PRIMARY,
-                font=(FONT_FAMILY, 13, "bold" if is_sel else "normal"),
-                command=lambda o=opt: self._choose(o),
+                bg=bg,
+                fg=fg,
+                font=(FONT_FAMILY, 10, "bold" if is_sel else "normal"),
+                padx=8,
+                pady=7,
+                bd=0,
+                highlightthickness=0,
+                cursor="hand2",
             )
-            btn.pack(padx=7, pady=2, fill="x")
+            lbl.pack(fill="x", padx=2, pady=1)
+            lbl.bind("<Enter>", lambda _e, w=lbl, h=hov: w.configure(bg=h))
+            lbl.bind("<Leave>", lambda _e, w=lbl, b=bg: w.configure(bg=b))
+            lbl.bind("<Button-1>", lambda _e, o=opt: self._choose(o))
+            lbl.bind("<Button-4>", _scroll_popup)
+            lbl.bind("<Button-5>", _scroll_popup)
+            lbl.bind("<MouseWheel>", _scroll_popup)
+
+        canvas.bind("<Button-4>", _scroll_popup)
+        canvas.bind("<Button-5>", _scroll_popup)
+        canvas.bind("<MouseWheel>", _scroll_popup)
 
         if not self._global_bound:
             self.root_window.bind("<Button-1>", self._on_global_click, add="+")
             self._global_bound = True
+
+        self._track_job = self.after(20, self._track_popup_position)
 
     def _on_global_click(self, event):
         if not self.winfo_exists():
@@ -361,9 +821,16 @@ class ModernDropdown(ctk.CTkFrame):
             self.on_change(option)
 
     def close_menu(self):
+        if self._track_job is not None:
+            try:
+                self.after_cancel(self._track_job)
+            except Exception:
+                pass
+            self._track_job = None
         if self.popup and self.popup.winfo_exists():
             self.popup.destroy()
         self.popup = None
+        self._popup_canvas = None
 
     def destroy(self):
         self.close_menu()
@@ -683,8 +1150,15 @@ class GenoSettingsPage(ctk.CTkFrame):
         self.toast_frame = None
         self.toast_timer = None
         self.installing_now = False
+        self.whisper_downloading = False
+        self.llm_downloading = False
+        self._whisper_cancel_event = None
+        self._llm_cancel_event = None
         self.upgrade_overlay = None
         self.toggle_vars = {}
+        self.toggle_switches = {}
+        self.slider_controls = {}
+        self._toggle_wrap_labels = []
         self.mcp_inner_entries = set()
         self._mcp_click_bound = False
 
@@ -706,6 +1180,7 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._build_top_cards()
         self._build_interactive_hub()
         self._build_mcp_section()
+        self._refresh_local_status_async()
 
     # --- Public API for Teammate's Home Header / Sidebar ---
     def open_upgrade(self):
@@ -723,6 +1198,11 @@ class GenoSettingsPage(ctk.CTkFrame):
             )
 
     def destroy(self):
+        # Signal any active local model download to pause cleanly (resumable on next launch)
+        if getattr(self, "_whisper_cancel_event", None) is not None:
+            self._whisper_cancel_event.set()
+        if getattr(self, "_llm_cancel_event", None) is not None:
+            self._llm_cancel_event.set()
         # تنظيف كل المؤقتات قبل إغلاق أو تبديل الصفحة
         if self.toast_timer:
             try:
@@ -788,13 +1268,23 @@ class GenoSettingsPage(ctk.CTkFrame):
         voice_card.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         self._card_section_label(voice_card, "V O I C E")
 
+        cur_style = self.backend.state["voice_style"]
+        preset_chk = VOICE_STYLE_PRESETS.get(cur_style)
+        if preset_chk and (
+            int(self.backend.state["speaking_speed"]) != preset_chk["speaking_speed"]
+            or int(self.backend.state["volume"]) != preset_chk["volume"]
+        ):
+            initial_seg = None
+        else:
+            initial_seg = cur_style
+
         self.voice_seg = VoiceSegmentedControl(
             voice_card,
             values=["Calm", "Clear", "Warm"],
-            initial=self.backend.state["voice_style"],
-            command=lambda val: self.backend.update_setting("voice_style", val),
+            initial=initial_seg,
+            command=self._on_voice_style_selected,
         )
-        self.voice_seg.pack(fill="x", padx=18, pady=(10, 18))
+        self.voice_seg.pack(fill="x", padx=16, pady=(10, 18))
 
         self._make_slider_row(
             voice_card,
@@ -817,8 +1307,8 @@ class GenoSettingsPage(ctk.CTkFrame):
 
         self._make_toggle_row(
             listen_card,
-            title='Wake word “Hey GENO”',
-            subtitle="Start listening hands-free",
+            title='Open on wake word “GENO”',
+            subtitle="Off: record directly as soon as you speak",
             key="wake_word",
             divider=True,
         )
@@ -832,7 +1322,7 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._make_toggle_row(
             listen_card,
             title="Confirmation sounds",
-            subtitle="Short tone when a command is heard",
+            subtitle="Start & stop listening chime tones",
             key="confirmation_sounds",
             divider=False,
         )
@@ -842,18 +1332,16 @@ class GenoSettingsPage(ctk.CTkFrame):
         sys_card.grid(row=0, column=2, sticky="nsew", padx=(10, 0))
         self._card_section_label(sys_card, "S Y S T E M")
 
+        self._offline_voice_slot = ctk.CTkFrame(sys_card, fg_color="transparent")
+        self._offline_voice_slot.pack(fill="x")
+        self._render_offline_voice_row()
+        tk.Frame(sys_card, height=1, bg="#2A2A30", bd=0, highlightthickness=0).pack(fill="x", padx=16, pady=2)
+
         self._make_toggle_row(
             sys_card,
-            title="Process voice offline",
-            subtitle="Audio never leaves this device",
-            key="process_offline",
-            divider=True,
-        )
-        self._make_toggle_row(
-            sys_card,
-            title="Launch at login",
-            subtitle="Ready as soon as you sign in",
-            key="launch_at_login",
+            title="Launch at startup",
+            subtitle="Start GENO automatically when device boots",
+            key="launch_at_startup",
             divider=False,
         )
 
@@ -874,9 +1362,26 @@ class GenoSettingsPage(ctk.CTkFrame):
             text_color=ACCENT_RED,
         ).pack(anchor="w", padx=18, pady=(16, 4))
 
+    def _on_voice_style_selected(self, style: str):
+        """Selecting Calm / Clear / Warm updates tone + preset speaking speed & volume sliders."""
+        self.backend.update_setting("voice_style", style)
+        preset = VOICE_STYLE_PRESETS.get(style)
+        if preset:
+            for key in ("speaking_speed", "volume"):
+                val = preset[key]
+                ctrl = self.slider_controls.get(key)
+                if ctrl is not None:
+                    slider, val_lbl = ctrl
+                    try:
+                        slider.set(val)
+                        val_lbl.configure(text=f"{int(val)}%")
+                    except Exception:
+                        pass
+                self.backend.update_setting(key, val)
+
     def _make_slider_row(self, card, label, key, initial, bottom_pad=12):
         hdr = ctk.CTkFrame(card, fg_color="transparent")
-        hdr.pack(fill="x", padx=18, pady=(6, 4))
+        hdr.pack(fill="x", padx=16, pady=(6, 4))
         ctk.CTkLabel(hdr, text=label, font=(FONT_FAMILY, 12), text_color=TEXT_SECONDARY).pack(side="left")
         val_lbl = ctk.CTkLabel(hdr, text=f"{int(initial)}%", font=(FONT_FAMILY, 12, "bold"), text_color=TEXT_PRIMARY)
         val_lbl.pack(side="right")
@@ -885,6 +1390,11 @@ class GenoSettingsPage(ctk.CTkFrame):
             iv = int(round(v))
             val_lbl.configure(text=f"{iv}%")
             self.backend.update_setting(key, iv)
+            # Clear active highlight on Calm/Clear/Warm when user manually customizes speed/volume
+            if hasattr(self, "voice_seg") and self.voice_seg.selected is not None:
+                preset = VOICE_STYLE_PRESETS.get(self.voice_seg.selected)
+                if not preset or preset.get(key) != iv:
+                    self.voice_seg.select(None, trigger=False)
 
         slider = ctk.CTkSlider(
             card,
@@ -899,42 +1409,209 @@ class GenoSettingsPage(ctk.CTkFrame):
             command=on_slide,
         )
         slider.set(initial)
-        slider.pack(fill="x", padx=16, pady=(0, bottom_pad))
+        slider.pack(fill="x", padx=14, pady=(0, bottom_pad))
+        self.slider_controls[key] = (slider, val_lbl)
+
+    def _render_offline_voice_row(self):
+        """Render `Process voice offline` in Card 3:
+        - Shows a Download / Resume / Cancel button + live progress bar when Whisper Turbo is NOT installed.
+        - Swaps automatically to the real CTkSwitch once Whisper Turbo is installed and ready.
+        """
+        slot = getattr(self, "_offline_voice_slot", None)
+        if slot is None or not slot.winfo_exists():
+            return
+        for w in slot.winfo_children():
+            w.destroy()
+
+        whisper_ok = bool(self.backend.state.get("whisper_offline_installed", False))
+        w_dl = self.backend.state.get("whisper_download") or {}
+        w_interrupted = (not whisper_ok) and (w_dl.get("status") == "interrupted")
+
+        row = ctk.CTkFrame(slot, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(12, 6 if (not whisper_ok and (w_interrupted or self.whisper_downloading)) else 12))
+        row.grid_columnconfigure(0, weight=1)
+        row.grid_columnconfigure(1, weight=0)
+
+        txt = ctk.CTkFrame(row, fg_color="transparent")
+        txt.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        t_lbl = ctk.CTkLabel(
+            txt,
+            text="Process voice offline",
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color=TEXT_PRIMARY,
+            justify="left",
+            anchor="w",
+            wraplength=150,
+        )
+        t_lbl.pack(anchor="w", fill="x")
+
+        if whisper_ok:
+            sub_txt = "Audio never leaves this device"
+            sub_col = TEXT_SECONDARY
+        elif self.whisper_downloading:
+            sub_txt = "Downloading voice model..."
+            sub_col = TEXT_PRIMARY
+        elif w_interrupted:
+            w_pct = float(w_dl.get("percent") or 0.0)
+            sub_txt = f"Interrupted at {w_pct:.0f}% — click Resume"
+            sub_col = "#F59E0B"
+        else:
+            sub_txt = "Download Whisper Turbo to enable"
+            sub_col = TEXT_SECONDARY
+
+        self.whisper_status_lbl = ctk.CTkLabel(
+            txt,
+            text=sub_txt,
+            font=(FONT_FAMILY, 10.5),
+            text_color=sub_col,
+            justify="left",
+            anchor="w",
+            wraplength=150,
+        )
+        self.whisper_status_lbl.pack(anchor="w", fill="x", pady=(2, 0))
+
+        def _sync_wrap(ev, tl=t_lbl, sl=self.whisper_status_lbl):
+            w = max(100, ev.width - 108)
+            try:
+                tl.configure(wraplength=w)
+                sl.configure(wraplength=w)
+            except Exception:
+                pass
+
+        row.bind("<Configure>", _sync_wrap, add="+")
+
+        if whisper_ok:
+            # Model is downloaded & ready -> show the normal toggle switch
+            is_on = bool(self.backend.state.get("process_offline", False))
+            var = ctk.BooleanVar(value=is_on)
+            self.toggle_vars["process_offline"] = var
+            sw = ctk.CTkSwitch(
+                row,
+                text="",
+                width=44,
+                switch_width=42,
+                switch_height=22,
+                fg_color="#2D2D33",
+                progress_color=ACCENT_RED,
+                button_color="#FFFFFF",
+                button_hover_color="#F0F0F5",
+                variable=var,
+                command=lambda v=var: self.backend.update_setting("process_offline", v.get()),
+            )
+            self.toggle_switches["process_offline"] = sw
+            if is_on:
+                sw.select()
+            else:
+                sw.deselect()
+            sw.grid(row=0, column=1, sticky="e")
+            self.whisper_dl_btn = None
+            self.whisper_progress = None
+        else:
+            # Model not installed yet -> show Download / Resume / Cancel button in place of switch
+            btn_label = "Cancel" if self.whisper_downloading else ("Resume" if w_interrupted else "Download")
+            self.whisper_dl_btn = ctk.CTkButton(
+                row,
+                text=btn_label,
+                width=84,
+                height=30,
+                corner_radius=15,
+                fg_color="#2A1718" if self.whisper_downloading else ACCENT_RED,
+                hover_color="#3B1D1F" if self.whisper_downloading else ACCENT_RED_HOV,
+                text_color=ACCENT_RED if self.whisper_downloading else TEXT_DARK,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=self._trigger_whisper_download,
+            )
+            self.whisper_dl_btn.grid(row=0, column=1, sticky="e")
+
+            self.whisper_progress = ctk.CTkProgressBar(
+                slot,
+                height=5,
+                corner_radius=3,
+                fg_color="#2D2D33",
+                progress_color=ACCENT_RED,
+            )
+            self.whisper_progress.set((float(w_dl.get("percent") or 0.0) / 100.0) if w_interrupted else 0.0)
+            if w_interrupted or self.whisper_downloading:
+                self.whisper_progress.pack(fill="x", padx=16, pady=(0, 10))
 
     def _make_toggle_row(self, card, title, subtitle, key, divider=True):
         row = ctk.CTkFrame(card, fg_color="transparent")
-        row.pack(fill="x", padx=18, pady=12)
+        row.pack(fill="x", padx=16, pady=12)
+        row.grid_columnconfigure(0, weight=1)
+        row.grid_columnconfigure(1, weight=0)
 
         txt = ctk.CTkFrame(row, fg_color="transparent")
-        txt.pack(side="left", fill="x", expand=True)
-        ctk.CTkLabel(txt, text=title, font=(FONT_FAMILY, 13, "bold"), text_color=TEXT_PRIMARY).pack(anchor="w")
-        ctk.CTkLabel(txt, text=subtitle, font=(FONT_FAMILY, 11), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(2, 0))
+        txt.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        t_lbl = ctk.CTkLabel(
+            txt,
+            text=title,
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color=TEXT_PRIMARY,
+            justify="left",
+            anchor="w",
+            wraplength=170,
+        )
+        t_lbl.pack(anchor="w", fill="x")
+        s_lbl = ctk.CTkLabel(
+            txt,
+            text=subtitle,
+            font=(FONT_FAMILY, 10.5),
+            text_color=TEXT_SECONDARY,
+            justify="left",
+            anchor="w",
+            wraplength=170,
+        )
+        s_lbl.pack(anchor="w", fill="x", pady=(2, 0))
+
+        def _sync_wrap(ev, tl=t_lbl, sl=s_lbl):
+            w = max(110, ev.width - 70)
+            try:
+                tl.configure(wraplength=w)
+                sl.configure(wraplength=w)
+            except Exception:
+                pass
+
+        row.bind("<Configure>", _sync_wrap, add="+")
 
         is_on = bool(self.backend.state[key])
+        if key == "process_offline" and not self.backend.state.get("whisper_offline_installed"):
+            is_on = False
         var = ctk.BooleanVar(value=is_on)
         self.toggle_vars[key] = var
+
+        def _on_toggle(k=key, v=var):
+            if k == "process_offline":
+                if not self.backend.state.get("whisper_offline_installed"):
+                    v.set(False)
+                    sw_ref = self.toggle_switches.get(k)
+                    if sw_ref is not None and sw_ref.winfo_exists():
+                        sw_ref.deselect()
+                    self._guide_to_whisper_download()
+                    return
+            self.backend.update_setting(k, v.get())
 
         sw = ctk.CTkSwitch(
             row,
             text="",
-            width=46,
-            switch_width=44,
-            switch_height=24,
+            width=44,
+            switch_width=42,
+            switch_height=22,
             fg_color="#2D2D33",
             progress_color=ACCENT_RED,
             button_color="#FFFFFF",
             button_hover_color="#F0F0F5",
             variable=var,
-            command=lambda k=key, v=var: self.backend.update_setting(k, v.get()),
+            command=_on_toggle,
         )
+        self.toggle_switches[key] = sw
         if is_on:
             sw.select()
         else:
             sw.deselect()
-        sw.pack(side="right", padx=(10, 0))
+        sw.grid(row=0, column=1, sticky="e")
 
         if divider:
-            tk.Frame(card, height=1, bg="#2A2A30", bd=0, highlightthickness=0).pack(fill="x", padx=18, pady=2)
+            tk.Frame(card, height=1, bg="#2A2A30", bd=0, highlightthickness=0).pack(fill="x", padx=16, pady=2)
 
     # ==========================================================================
     #  SECTION 2: INTERACTIVE ORB + 3 HUB CARDS + DETAIL PANEL
@@ -1096,18 +1773,50 @@ class GenoSettingsPage(ctk.CTkFrame):
         self.plan_name_lbl = ctk.CTkLabel(left, text=plan_display, font=(FONT_FAMILY, 18, "bold"), text_color=TEXT_PRIMARY)
         self.plan_name_lbl.pack(anchor="w", pady=(2, 0))
 
+        right_btns = ctk.CTkFrame(panel, fg_color="transparent")
+        right_btns.pack(side="right", padx=18)
+
+        is_active = self.backend.state.get("ai_mode") == "subscription"
+        self.sub_mode_btn = ctk.CTkButton(
+            right_btns,
+            text="Active ✓" if is_active else "Use plan",
+            width=92,
+            height=38,
+            corner_radius=19,
+            fg_color=ACCENT_RED_BG if is_active else BG_INPUT,
+            hover_color="#2A1718" if is_active else "#202026",
+            border_width=1,
+            border_color=ACCENT_RED if is_active else BORDER_INPUT,
+            text_color=ACCENT_RED if is_active else TEXT_PRIMARY,
+            font=(FONT_FAMILY, 12, "bold"),
+            command=self._activate_subscription_mode,
+        )
+        self.sub_mode_btn.pack(side="left", padx=(0, 8))
+
         ctk.CTkButton(
-            panel,
+            right_btns,
             text="Upgrade",
-            width=108,
-            height=40,
-            corner_radius=20,
+            width=98,
+            height=38,
+            corner_radius=19,
             fg_color=ACCENT_RED,
             hover_color=ACCENT_RED_HOV,
             text_color=TEXT_DARK,
             font=(FONT_FAMILY, 13, "bold"),
             command=self._open_upgrade_modal,
-        ).pack(side="right", padx=22)
+        ).pack(side="left")
+
+    def _activate_subscription_mode(self):
+        self.backend.set_ai_mode("subscription")
+        if hasattr(self, "sub_mode_btn") and self.sub_mode_btn.winfo_exists():
+            self.sub_mode_btn.configure(
+                text="Active ✓",
+                fg_color=ACCENT_RED_BG,
+                border_color=ACCENT_RED,
+                text_color=ACCENT_RED,
+            )
+        plan_title = "GENO Echo" if self.backend.state["plan"] == "echo_plan" else "GENO Free"
+        self.show_toast(f"AI mode set to Subscription ({plan_title})", accent=TEXT_GREEN)
 
     def _open_upgrade_modal(self):
         if UpgradePage is None:
@@ -1146,6 +1855,14 @@ class GenoSettingsPage(ctk.CTkFrame):
 
     def _handle_plan_change(self, new_plan_id: str):
         self.sync_plan_ui(new_plan_id)
+        self.backend.set_ai_mode("subscription")
+        if hasattr(self, "sub_mode_btn") and self.sub_mode_btn.winfo_exists():
+            self.sub_mode_btn.configure(
+                text="Active ✓",
+                fg_color=ACCENT_RED_BG,
+                border_color=ACCENT_RED,
+                text_color=ACCENT_RED,
+            )
         if self.on_plan_changed:
             self.on_plan_changed(new_plan_id)
         plan_title = "GENO Echo" if new_plan_id == "echo_plan" else "GENO Free"
@@ -1165,25 +1882,29 @@ class GenoSettingsPage(ctk.CTkFrame):
         inner = ctk.CTkFrame(panel, fg_color="transparent")
         inner.pack(fill="both", expand=True, padx=20, pady=18)
 
-        cur_prov = self.backend.state["selected_provider"]
-        prov_cfg = self.backend.state["provider_configs"].get(
-            cur_prov, {"model_name": AI_PROVIDER_DEFAULTS[cur_prov], "api_key": ""}
+        cur_prov = self.backend.state.get("selected_provider", PROVIDER_NAMES[0])
+        if cur_prov not in PROVIDER_BY_NAME:
+            cur_prov = PROVIDER_NAMES[0]
+        spec = get_provider(cur_prov)
+        prov_cfg = self.backend.state.get("provider_configs", {}).get(
+            cur_prov, {"model_name": spec.default_model, "api_key": ""}
         )
 
-        # SELECT MODEL
-        ctk.CTkLabel(inner, text="SELECT MODEL", font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 6))
+        # 1) PROVIDER
+        ctk.CTkLabel(inner, text="PROVIDER", font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 6))
         self.provider_dd = ModernDropdown(
             inner,
             root_window=self.winfo_toplevel(),
-            options=list(AI_PROVIDER_DEFAULTS.keys()),
+            options=list(PROVIDER_NAMES),
             initial=cur_prov,
             on_change=self._on_provider_changed,
         )
         self.provider_dd.pack(fill="x", pady=(0, 14))
 
-        # MODEL NAME
+        # 2) MODEL NAME (editable input, pre-filled with provider default model)
         ctk.CTkLabel(inner, text="MODEL NAME", font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 6))
-        self.model_name_entry = ctk.CTkEntry(
+        saved_model_id = (prov_cfg.get("model_name") or spec.default_model).strip()
+        self.model_entry = ctk.CTkEntry(
             inner,
             height=42,
             corner_radius=10,
@@ -1191,12 +1912,16 @@ class GenoSettingsPage(ctk.CTkFrame):
             border_width=1,
             border_color=BORDER_INPUT,
             text_color=TEXT_PRIMARY,
-            font=(FONT_FAMILY, 13),
+            placeholder_text=spec.default_model,
+            placeholder_text_color="#6E6E74",
+            font=(FONT_MONO, 12),
         )
-        self.model_name_entry.insert(0, prov_cfg["model_name"])
-        self.model_name_entry.pack(fill="x", pady=(0, 14))
+        self.model_entry.insert(0, saved_model_id)
+        self.model_entry.pack(fill="x", pady=(0, 14))
+        self.model_entry.bind("<FocusIn>", lambda _e: self.model_entry.configure(border_color=ACCENT_RED))
+        self.model_entry.bind("<FocusOut>", lambda _e: self.model_entry.configure(border_color=BORDER_INPUT))
 
-        # API KEY (Masked with dots •)
+        # 3) API KEY (Always masked with dots • even while typing)
         ctk.CTkLabel(inner, text="API KEY", font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 6))
         self.api_key_entry = ctk.CTkEntry(
             inner,
@@ -1213,11 +1938,26 @@ class GenoSettingsPage(ctk.CTkFrame):
         )
         if prov_cfg.get("api_key"):
             self.api_key_entry.insert(0, prov_cfg["api_key"])
+            self.api_key_entry._entry.configure(show="•")
         self.api_key_entry.pack(fill="x", pady=(0, 16))
 
-        self.api_key_entry.bind("<FocusIn>", lambda _e: self.api_key_entry.configure(border_color=ACCENT_RED))
-        self.api_key_entry.bind("<FocusOut>", lambda _e: self.api_key_entry.configure(border_color=BORDER_INPUT))
-        self.api_key_entry.bind("<KeyRelease>", lambda _e: self._sync_save_key_button())
+        def _on_key_focus_in(_e):
+            self.api_key_entry.configure(border_color=ACCENT_RED)
+            self.api_key_entry._entry.configure(show="•")
+
+        def _on_key_focus_out(_e):
+            self.api_key_entry.configure(border_color=BORDER_INPUT)
+            if self.api_key_entry.get():
+                self.api_key_entry._entry.configure(show="•")
+
+        def _on_key_input(_e):
+            self.api_key_entry._entry.configure(show="•")
+            self._sync_save_key_button()
+
+        self.api_key_entry.bind("<FocusIn>", _on_key_focus_in, add="+")
+        self.api_key_entry.bind("<FocusOut>", _on_key_focus_out, add="+")
+        self.api_key_entry.bind("<KeyPress>", lambda _e: self.api_key_entry._entry.configure(show="•"), add="+")
+        self.api_key_entry.bind("<KeyRelease>", _on_key_input, add="+")
 
         self.save_key_btn = ctk.CTkButton(
             inner,
@@ -1233,15 +1973,19 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._sync_save_key_button()
 
     def _on_provider_changed(self, provider: str):
-        cfg = self.backend.state["provider_configs"].get(
-            provider, {"model_name": AI_PROVIDER_DEFAULTS[provider], "api_key": ""}
+        spec = get_provider(provider)
+        cfg = self.backend.state.get("provider_configs", {}).get(
+            spec.name, {"model_name": spec.default_model, "api_key": ""}
         )
-        self.model_name_entry.delete(0, "end")
-        self.model_name_entry.insert(0, cfg.get("model_name") or AI_PROVIDER_DEFAULTS[provider])
+        saved_model_id = (cfg.get("model_name") or spec.default_model).strip()
+        self.model_entry.delete(0, "end")
+        self.model_entry.configure(placeholder_text=spec.default_model)
+        self.model_entry.insert(0, saved_model_id)
 
         self.api_key_entry.delete(0, "end")
         if cfg.get("api_key"):
             self.api_key_entry.insert(0, cfg["api_key"])
+            self.api_key_entry._entry.configure(show="•")
         self._sync_save_key_button()
 
     def _sync_save_key_button(self):
@@ -1253,14 +1997,45 @@ class GenoSettingsPage(ctk.CTkFrame):
 
     def _save_provider_key(self):
         provider = self.provider_dd.selected
-        model_name = self.model_name_entry.get().strip() or AI_PROVIDER_DEFAULTS[provider]
+        spec = get_provider(provider)
+        model_name = (self.model_entry.get() or "").strip() or spec.default_model
         api_key = self.api_key_entry.get().strip()
         if not api_key:
             return
-        self.backend.save_api_key(provider, model_name, api_key)
-        self.show_toast(f"API key saved for {provider} ({model_name})", accent=TEXT_GREEN)
+        ok, _err_msg = self.backend.save_api_key(spec.name, model_name, api_key)
+        if not ok:
+            self.show_toast("Could not save API key securely on this system.", accent=ACCENT_RED, duration_ms=5000)
+            return
+        self.show_toast(f"API key saved for {spec.name} ({model_name})", accent=TEXT_GREEN)
 
-    # --- DETAIL PANEL 2: LOCAL MODELS ---
+    # --- DETAIL PANEL 2: LOCAL MODELS (OLLAMA LLM ONLY) ---
+    def _refresh_local_status_async(self):
+        """Check real Whisper + Ollama installation status off the GUI thread."""
+        def _worker():
+            try:
+                self.backend.refresh_local_status()
+            except Exception:
+                return
+            if self.winfo_exists():
+                self.after(0, self._apply_refreshed_local_ui)
+
+        threading.Thread(target=_worker, name="geno-local-status", daemon=True).start()
+
+    def _apply_refreshed_local_ui(self):
+        if not self.winfo_exists():
+            return
+        # Update Card 3 `Process voice offline` (Download button <-> Switch)
+        if not self.whisper_downloading:
+            self._render_offline_voice_row()
+
+        if (
+            self.active_hub_idx == 2
+            and hasattr(self, "local_inner")
+            and self.local_inner.winfo_exists()
+            and not self.llm_downloading
+        ):
+            self._draw_local_models_state()
+
     def _render_local_models_panel(self):
         panel = ctk.CTkFrame(
             self.detail_container,
@@ -1269,111 +2044,350 @@ class GenoSettingsPage(ctk.CTkFrame):
             border_color=BORDER_ACTIVE,
             corner_radius=16,
         )
-        panel.pack(fill="x", pady=(68, 0))
+        panel.pack(fill="x", pady=(48, 0))
 
         self.local_inner = ctk.CTkFrame(panel, fg_color="transparent")
         self.local_inner.pack(fill="both", expand=True, padx=22, pady=20)
         self._draw_local_models_state()
+        self._refresh_local_status_async()
 
     def _draw_local_models_state(self):
         for w in self.local_inner.winfo_children():
             w.destroy()
 
+        ollama_ok = bool(self.backend.state.get("ollama_installed", False))
+        can_use_local = bool(self.backend.state.get("can_use_local", False))
+        active_local_model = str(self.backend.state.get("local_llm_model") or "").strip()
+        installed_list = self.backend.state.get("installed_ollama_models") or []
+        l_dl = self.backend.state.get("llm_download") or {}
+        l_interrupted = (not can_use_local) and (l_dl.get("status") == "interrupted")
+
         ctk.CTkLabel(
             self.local_inner,
-            text="LOCAL STATE",
+            text="LOCAL AI MODEL · OLLAMA",
             font=(FONT_FAMILY, 10, "bold"),
             text_color=TEXT_SECONDARY,
         ).pack(anchor="w")
 
-        if self.backend.state["local_models_installed"]:
-            ctk.CTkLabel(
-                self.local_inner,
-                text="Installed and ready",
-                font=(FONT_FAMILY, 18, "bold"),
-                text_color=TEXT_GREEN,
-            ).pack(anchor="w", pady=(4, 4))
-            ctk.CTkLabel(
-                self.local_inner,
-                text="GENO now runs models on this device.",
-                font=(FONT_FAMILY, 12),
-                text_color=TEXT_SECONDARY,
-            ).pack(anchor="w")
-            return
+        if can_use_local:
+            headline = f"Ready · {active_local_model}" if active_local_model else "Installed and ready"
+            head_col = TEXT_GREEN
+            count_note = f" ({len(installed_list)} installed)" if len(installed_list) > 1 else ""
+            sub_msg = f"Ollama is installed and ready on this device{count_note}."
+            sub_col = TEXT_SECONDARY
+        elif l_interrupted:
+            l_pct = float(l_dl.get("percent") or 0.0)
+            headline = f"Interrupted ({l_pct:.0f}%)"
+            head_col = "#F59E0B"
+            sub_msg = str(l_dl.get("message") or "Download interrupted — click Resume to continue.")
+            sub_col = "#F59E0B"
+        elif ollama_ok:
+            headline = "No local model downloaded"
+            head_col = ACCENT_RED
+            sub_msg = "Ollama detected — download the best compatible LLM for your hardware."
+            sub_col = TEXT_SECONDARY
+        else:
+            headline = "Not installed"
+            head_col = ACCENT_RED
+            sub_msg = "Installs Ollama and downloads the best compatible LLM for your device."
+            sub_col = TEXT_SECONDARY
 
         ctk.CTkLabel(
             self.local_inner,
-            text="Not installed",
-            font=(FONT_FAMILY, 18, "bold"),
-            text_color=ACCENT_RED,
+            text=headline,
+            font=(FONT_FAMILY, 17, "bold"),
+            text_color=head_col,
         ).pack(anchor="w", pady=(4, 4))
-        ctk.CTkLabel(
-            self.local_inner,
-            text="Install the models to run GENO fully on this device.",
-            font=(FONT_FAMILY, 12),
-            text_color=TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(0, 14))
 
-        self.local_progress = ctk.CTkProgressBar(
+        self.llm_status_lbl = ctk.CTkLabel(
+            self.local_inner,
+            text=sub_msg,
+            font=(FONT_FAMILY, 11.5),
+            text_color=sub_col,
+            justify="left",
+            anchor="w",
+            wraplength=390,
+        )
+        self.llm_status_lbl.pack(anchor="w", pady=(0, 12))
+
+        self.llm_progress = ctk.CTkProgressBar(
             self.local_inner,
             height=6,
             corner_radius=3,
             fg_color="#2D2D33",
             progress_color=ACCENT_RED,
         )
-        self.local_progress.set(0)
+        self.llm_progress.set((float(l_dl.get("percent") or 0.0) / 100.0) if l_interrupted else (1.0 if can_use_local else 0.0))
+        if l_interrupted or self.llm_downloading:
+            self.llm_progress.pack(fill="x", pady=(0, 12))
 
-        self.install_btn = ctk.CTkButton(
-            self.local_inner,
-            text="Install",
+        self._llm_btn_row = ctk.CTkFrame(self.local_inner, fg_color="transparent")
+        self._llm_btn_row.pack(fill="x")
+
+        if can_use_local:
+            # If user has multiple downloaded Ollama models, allow switching active local model
+            if len(installed_list) > 1:
+                sel_row = ctk.CTkFrame(self.local_inner, fg_color="transparent")
+                sel_row.pack(fill="x", pady=(0, 12), before=self._llm_btn_row)
+                ctk.CTkLabel(
+                    sel_row,
+                    text="INSTALLED MODELS",
+                    font=(FONT_FAMILY, 9.5, "bold"),
+                    text_color=TEXT_SECONDARY,
+                ).pack(anchor="w", pady=(0, 5))
+                cur_sel = active_local_model if active_local_model in installed_list else installed_list[0]
+                self.local_model_dd = ModernDropdown(
+                    sel_row,
+                    root_window=self.winfo_toplevel(),
+                    options=list(installed_list),
+                    initial=cur_sel,
+                    on_change=self._on_local_model_selected,
+                )
+                self.local_model_dd.pack(fill="x")
+
+            # Model(s) downloaded -> show `Use model` + `Download another model` side by side
+            is_local_active = self.backend.state.get("ai_mode") == "local"
+            self.local_mode_btn = ctk.CTkButton(
+                self._llm_btn_row,
+                text="Active ✓" if is_local_active else "Use model",
+                width=120,
+                height=38,
+                corner_radius=19,
+                fg_color=ACCENT_RED_BG if is_local_active else ACCENT_RED,
+                hover_color="#2A1718" if is_local_active else ACCENT_RED_HOV,
+                border_width=1 if is_local_active else 0,
+                border_color=ACCENT_RED if is_local_active else ACCENT_RED,
+                text_color=ACCENT_RED if is_local_active else TEXT_DARK,
+                font=(FONT_FAMILY, 12, "bold"),
+                command=self._activate_local_mode,
+            )
+            self.local_mode_btn.pack(side="left", padx=(0, 10))
+
+            self.llm_dl_btn = ctk.CTkButton(
+                self._llm_btn_row,
+                text="Cancel" if self.llm_downloading else "Download another model",
+                width=172,
+                height=38,
+                corner_radius=19,
+                fg_color="#2A1718" if self.llm_downloading else BG_INPUT,
+                hover_color="#3B1D1F" if self.llm_downloading else "#202026",
+                border_width=1,
+                border_color=ACCENT_RED if self.llm_downloading else BORDER_INPUT,
+                text_color=ACCENT_RED if self.llm_downloading else TEXT_PRIMARY,
+                font=(FONT_FAMILY, 12, "bold"),
+                command=self._toggle_download_another_row,
+            )
+            self.llm_dl_btn.pack(side="left")
+
+            # Hidden-by-default inline drawer to enter/pick another model tag to download
+            self._another_model_row = ctk.CTkFrame(self.local_inner, fg_color="transparent")
+        else:
+            # No local model installed yet -> show ONLY Download LLM / Resume / Cancel (hide Use model until ready)
+            self.local_mode_btn = None
+            self._another_model_row = None
+            l_btn_text = (
+                "Cancel" if self.llm_downloading
+                else ("Resume" if l_interrupted else "Download LLM")
+            )
+            self.llm_dl_btn = ctk.CTkButton(
+                self._llm_btn_row,
+                text=l_btn_text,
+                width=136,
+                height=38,
+                corner_radius=19,
+                fg_color="#2A1718" if self.llm_downloading else ACCENT_RED,
+                hover_color="#3B1D1F" if self.llm_downloading else ACCENT_RED_HOV,
+                text_color=ACCENT_RED if self.llm_downloading else TEXT_DARK,
+                font=(FONT_FAMILY, 12, "bold"),
+                command=self._trigger_local_llm_download,
+            )
+            self.llm_dl_btn.pack(side="left")
+
+    def _on_local_model_selected(self, model_name: str):
+        self.backend.set_local_llm_model(model_name)
+        self.show_toast(f"Selected local model: {model_name}", accent=TEXT_GREEN)
+
+    def _toggle_download_another_row(self):
+        if self.llm_downloading:
+            if self._llm_cancel_event is not None:
+                self._llm_cancel_event.set()
+            return
+        row = getattr(self, "_another_model_row", None)
+        if row is None or not row.winfo_exists():
+            self._trigger_local_llm_download()
+            return
+        if row.winfo_ismapped():
+            row.pack_forget()
+            return
+
+        for w in row.winfo_children():
+            w.destroy()
+
+        from local_models import get_suggested_additional_models
+
+        installed = self.backend.state.get("installed_ollama_models") or []
+        suggested = get_suggested_additional_models(exclude_models=installed)
+        default_next = suggested[0] if suggested else "llama3.2:3b"
+
+        row.pack(fill="x", pady=(12, 0))
+        ctk.CTkLabel(
+            row,
+            text="MODEL TAG (OLLAMA)",
+            font=(FONT_FAMILY, 9.5, "bold"),
+            text_color=TEXT_SECONDARY,
+        ).pack(anchor="w", pady=(0, 5))
+
+        input_row = ctk.CTkFrame(row, fg_color="transparent")
+        input_row.pack(fill="x")
+        input_row.grid_columnconfigure(0, weight=1)
+
+        self._another_model_entry = ctk.CTkEntry(
+            input_row,
+            height=38,
+            corner_radius=10,
+            fg_color=BG_INPUT,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            placeholder_text="e.g. qwen3:4b, gemma3:4b, llama3.2:3b",
+            placeholder_text_color="#6E6E74",
+            font=(FONT_MONO, 12),
+        )
+        self._another_model_entry.insert(0, default_next)
+        self._another_model_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self._another_model_entry.bind("<FocusIn>", lambda _e: self._another_model_entry.configure(border_color=ACCENT_RED), add="+")
+        self._another_model_entry.bind("<FocusOut>", lambda _e: self._another_model_entry.configure(border_color=BORDER_INPUT), add="+")
+
+        ctk.CTkButton(
+            input_row,
+            text="Download",
             width=96,
             height=38,
             corner_radius=19,
             fg_color=ACCENT_RED,
             hover_color=ACCENT_RED_HOV,
             text_color=TEXT_DARK,
-            font=(FONT_FAMILY, 13, "bold"),
-            command=self._trigger_local_install,
-        )
-        self.install_btn.pack(anchor="w")
+            font=(FONT_FAMILY, 12, "bold"),
+            command=lambda: self._trigger_local_llm_download(
+                target_model=(self._another_model_entry.get() or "").strip() or default_next
+            ),
+        ).grid(row=0, column=1, sticky="e")
 
-    def _trigger_local_install(self):
-        if self.installing_now:
+    def _activate_local_mode(self):
+        if not self.backend.state.get("can_use_local", False):
+            self.show_toast("Install Ollama and download a local model first.", accent=ACCENT_RED)
             return
-        self.installing_now = True
+        self.backend.set_ai_mode("local")
+        if getattr(self, "local_mode_btn", None) is not None and self.local_mode_btn.winfo_exists():
+            self.local_mode_btn.configure(
+                text="Active ✓",
+                fg_color=ACCENT_RED_BG,
+                border_width=1,
+                border_color=ACCENT_RED,
+                text_color=ACCENT_RED,
+            )
+        model_name = self.backend.state.get("local_llm_model") or "Ollama"
+        self.show_toast(f"Local mode active ({model_name})", accent=TEXT_GREEN)
 
-        self.install_btn.pack_forget()
-        self.local_progress.pack(fill="x", pady=(0, 14))
-        self.install_btn.configure(
-            text="Installing 0%",
-            width=138,
-            fg_color=ACCENT_RED_DIM,
-            hover_color=ACCENT_RED_DIM,
-            state="disabled",
+    def _trigger_whisper_download(self):
+        if self.whisper_downloading:
+            if self._whisper_cancel_event is not None:
+                self._whisper_cancel_event.set()
+            return
+        self.whisper_downloading = True
+        self._whisper_cancel_event = threading.Event()
+        self._render_offline_voice_row()
+
+        def on_progress(pct, status_txt, _comp, _tot):
+            if self.winfo_exists():
+                self.after(0, lambda p=pct, s=status_txt: self._update_whisper_progress_ui(p, s))
+
+        def on_done(res):
+            if self.winfo_exists():
+                self.after(0, lambda r=res: self._finish_whisper_download_ui(r))
+
+        self.backend.start_whisper_download(on_progress, on_done, cancel_event=self._whisper_cancel_event)
+
+    def _update_whisper_progress_ui(self, pct: float, status_txt: str):
+        prog = getattr(self, "whisper_progress", None)
+        if prog is not None and prog.winfo_exists():
+            prog.set(max(0.0, min(1.0, float(pct) / 100.0)))
+        lbl = getattr(self, "whisper_status_lbl", None)
+        if lbl is not None and lbl.winfo_exists():
+            lbl.configure(text=status_txt, text_color=TEXT_PRIMARY)
+
+    def _finish_whisper_download_ui(self, res: dict):
+        self.whisper_downloading = False
+        self._whisper_cancel_event = None
+        self._render_offline_voice_row()
+        if res.get("success"):
+            self.show_toast("Offline voice model ready — you can enable Process voice offline now.", accent=TEXT_GREEN)
+        elif res.get("cancelled"):
+            self.show_toast("Voice model download paused — click Resume anytime.", accent="#F59E0B")
+        else:
+            err = str(res.get("error") or "Download interrupted")[:80]
+            self.show_toast(f"Voice model download failed: {err}", accent=ACCENT_RED, duration_ms=4500)
+
+    def _trigger_local_llm_download(self, target_model=None):
+        if self.llm_downloading:
+            if self._llm_cancel_event is not None:
+                self._llm_cancel_event.set()
+            return
+        self.llm_downloading = True
+        self._llm_cancel_event = threading.Event()
+
+        another_row = getattr(self, "_another_model_row", None)
+        if another_row is not None and another_row.winfo_exists() and another_row.winfo_ismapped():
+            another_row.pack_forget()
+
+        if hasattr(self, "llm_progress") and self.llm_progress.winfo_exists():
+            self.llm_progress.pack(fill="x", pady=(0, 12), before=self._llm_btn_row)
+            self.llm_progress.set(0.02)
+        if hasattr(self, "llm_dl_btn") and self.llm_dl_btn.winfo_exists():
+            self.llm_dl_btn.configure(
+                text="Cancel",
+                fg_color="#2A1718",
+                hover_color="#3B1D1F",
+                text_color=ACCENT_RED,
+            )
+        if hasattr(self, "llm_status_lbl") and self.llm_status_lbl.winfo_exists():
+            init_txt = f"Preparing {target_model}..." if target_model else "Checking Ollama & device hardware..."
+            self.llm_status_lbl.configure(text=init_txt, text_color=TEXT_PRIMARY)
+
+        def on_progress(pct, status_txt, _comp, _tot):
+            if self.winfo_exists():
+                self.after(0, lambda p=pct, s=status_txt: self._update_llm_progress_ui(p, s))
+
+        def on_done(res):
+            if self.winfo_exists():
+                self.after(0, lambda r=res: self._finish_local_llm_download_ui(r))
+
+        self.backend.start_local_llm_download(
+            on_progress,
+            on_done,
+            cancel_event=self._llm_cancel_event,
+            target_model=target_model,
         )
-        self.install_btn.pack(anchor="w")
 
-        def on_progress(pct):
-            if self.winfo_exists():
-                self.after(0, lambda p=pct: self._update_install_ui(p))
+    def _update_llm_progress_ui(self, pct: float, status_txt: str):
+        if hasattr(self, "llm_progress") and self.llm_progress.winfo_exists():
+            self.llm_progress.set(max(0.0, min(1.0, float(pct) / 100.0)))
+        if hasattr(self, "llm_status_lbl") and self.llm_status_lbl.winfo_exists():
+            self.llm_status_lbl.configure(text=status_txt, text_color=TEXT_PRIMARY)
 
-        def on_done():
-            if self.winfo_exists():
-                self.after(0, self._finish_install_ui)
-
-        self.backend.start_local_model_install(on_progress, on_done)
-
-    def _update_install_ui(self, pct):
-        if hasattr(self, "local_progress") and self.local_progress.winfo_exists():
-            self.local_progress.set(pct / 100.0)
-        if hasattr(self, "install_btn") and self.install_btn.winfo_exists():
-            self.install_btn.configure(text=f"Installing {pct}%")
-
-    def _finish_install_ui(self):
-        self.installing_now = False
+    def _finish_local_llm_download_ui(self, res: dict):
+        self.llm_downloading = False
+        self._llm_cancel_event = None
         if hasattr(self, "local_inner") and self.local_inner.winfo_exists():
             self._draw_local_models_state()
-        self.show_toast("Local models installed and ready", accent=TEXT_GREEN)
+        if res.get("success"):
+            model_name = res.get("selected_model") or self.backend.state.get("local_llm_model") or "Local LLM"
+            self.show_toast(f"Local LLM ready ({model_name}) — click Use local mode to activate.", accent=TEXT_GREEN)
+        elif res.get("cancelled"):
+            self.show_toast("Local LLM download paused — click Resume anytime.", accent="#F59E0B")
+        else:
+            err = str(res.get("error") or "Download interrupted")[:90]
+            self.show_toast(f"Local LLM stopped: {err} (see Logs)", accent=ACCENT_RED, duration_ms=5500)
 
 # ==========================================================================
     #  SECTION 3: CONNECT AS MCP

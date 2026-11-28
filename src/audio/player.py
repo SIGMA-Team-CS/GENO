@@ -15,10 +15,22 @@ class Player:
 
         sd.play(audio_data, samplerate=self.__rate, blocking=blocking)
 
-    def play_file(self, file_path):
+    def play_file(self, file_path, volume=None):
         import sounddevice as sd
 
+        gain = 1.0
+        if volume is not None:
+            try:
+                vol_pct = max(0.0, min(100.0, float(volume)))
+            except (TypeError, ValueError):
+                vol_pct = 100.0
+            if vol_pct <= 0.0:
+                return
+            gain = vol_pct / 100.0
+
         data, fs = sf.read(file_path, dtype="float32")
+        if gain < 0.999:
+            data = np.clip(data * gain, -1.0, 1.0)
         sd.play(data, fs)
         sd.wait()
 

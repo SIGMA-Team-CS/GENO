@@ -27,12 +27,34 @@ INPUT_PH_HEX   = "#7E6D6F"
 CARET_HEX      = "#FF5D58"
 
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
-_TITLE_FONTS = ["Syne-ExtraBold.ttf", "Syne-Bold.ttf", "DMSans-Bold.ttf",
-                "segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"]
-_BOLD_FONTS  = ["DMSans-Bold.ttf", "DMSans-SemiBold.ttf", "segoeuib.ttf",
-                "arialbd.ttf", "DejaVuSans-Bold.ttf"]
-_BODY_FONTS  = ["DMSans-Regular.ttf", "DMSans-Medium.ttf", "segoeui.ttf",
-                "arial.ttf", "DejaVuSans.ttf"]
+_TITLE_FONTS = [
+    "Syne-ExtraBold.ttf",
+    "Syne-Bold.ttf",
+    "DMSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "segoeuib.ttf",
+    "arialbd.ttf",
+    "DejaVuSans-Bold.ttf",
+]
+_BOLD_FONTS = [
+    "DMSans-Bold.ttf",
+    "DMSans-SemiBold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "segoeuib.ttf",
+    "arialbd.ttf",
+    "DejaVuSans-Bold.ttf",
+]
+_BODY_FONTS = [
+    "DMSans-Regular.ttf",
+    "DMSans-Medium.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "segoeui.ttf",
+    "arial.ttf",
+    "DejaVuSans.ttf",
+]
 _font_cache  = {}
 
 
@@ -271,8 +293,8 @@ class LoginRenderer:
         arr = edge + (center - edge) * radial[..., None]
         self.bg = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
 
-        # Low-res grid for smooth real-time glow
-        self.q = 6
+        # Low-res grid for smooth real-time glow (fast even at 1080p/2K/4K native res)
+        self.q = 8
         self.gw, self.gh = max(8, w // self.q), max(8, h // self.q)
         self.gX = (np.arange(self.gw, dtype=np.float32) * self.q)[None, :]
         self.gY = (np.arange(self.gh, dtype=np.float32) * self.q)[:, None]
@@ -560,15 +582,19 @@ class LoginRenderer:
         # 6) Links ("Forgot password?", error text, "No account? Sign up")
         d = ImageDraw.Draw(frame)
 
-        if self.error_text:
-            d.text((self.fx0 + 2 * s, self.error_y), self.error_text, font=_font("body", 11.5 * s), fill=CORAL + (255,), anchor="lm")
-
-        f_col = LINK_RED_HOV if self.hover_target == "forgot" else LINK_RED
         f_font = _font("body", 11.5 * s)
-        d.text((self.fx1, self.forgot_y), "Forgot password?", font=f_font, fill=f_col + (245,), anchor="rm")
-        if self.hover_target == "forgot":
-            fw = d.textlength("Forgot password?", font=f_font)
-            d.line((self.fx1 - fw, self.forgot_y + 7 * s, self.fx1, self.forgot_y + 7 * s), fill=f_col + (220,), width=1)
+        if self.error_text:
+            err_disp = self.error_text
+            max_err_w = self.form_w - 4 * s
+            while len(err_disp) > 8 and d.textlength(err_disp, font=f_font) > max_err_w:
+                err_disp = err_disp[:-4].rstrip() + "..."
+            d.text((self.cx, self.error_y), err_disp, font=f_font, fill=CORAL + (255,), anchor="mm")
+        else:
+            f_col = LINK_RED_HOV if self.hover_target == "forgot" else LINK_RED
+            d.text((self.fx1, self.forgot_y), "Forgot password?", font=f_font, fill=f_col + (245,), anchor="rm")
+            if self.hover_target == "forgot":
+                fw = d.textlength("Forgot password?", font=f_font)
+                d.line((self.fx1 - fw, self.forgot_y + 7 * s, self.fx1, self.forgot_y + 7 * s), fill=f_col + (220,), width=1)
 
         # 7) Log In Button
         l_state = "loading" if self.logging_in else ("hover" if self.hover_target == "login" else "normal")
@@ -611,7 +637,7 @@ class LoginRenderer:
 
     def _draw_brain(self, frame: Image.Image, t: float, lit: float):
         s = self.s
-        SS = 1
+        SS = 2
         T0, DUR = 0.65, 1.55
         prog = np.clip((t - T0 - self.p_delay * 0.9) / DUR, 0.0, 1.0)
         if prog.max() <= 0.0:
@@ -731,7 +757,7 @@ class LoginPage(ctk.CTkFrame):
       - on_forgot_password(email)        : عند الضغط على "Forgot password?"
     """
 
-    MAX_W = 1440
+    MAX_W = 3840
     FPS = 24
 
     def __init__(
@@ -799,6 +825,7 @@ class LoginPage(ctk.CTkFrame):
         if self._r:
             self._r.error_text = message
             self._r.logging_in = False
+            self._r.google_connecting = False
 
     def clear_error(self):
         if self._r:
@@ -807,6 +834,8 @@ class LoginPage(ctk.CTkFrame):
     def set_loading(self, loading: bool):
         if self._r:
             self._r.logging_in = loading
+            if not loading:
+                self._r.google_connecting = False
 
     def replay(self):
         self._t0 = time.perf_counter()
@@ -868,17 +897,17 @@ class LoginPage(ctk.CTkFrame):
         self.clear_error()
         self._r.google_connecting = True
 
-        def finish():
-            if not self._alive:
-                return
-            if self._r:
-                self._r.google_connecting = False
-            if self.on_google_login:
-                self.on_google_login()
-            elif self.on_close:
-                self.on_close()
-
-        self._google_job = self.after(1150, finish)
+        if self.on_google_login:
+            self.on_google_login()
+        else:
+            def finish():
+                if not self._alive:
+                    return
+                if self._r:
+                    self._r.google_connecting = False
+                if self.on_close:
+                    self.on_close()
+            self._google_job = self.after(1150, finish)
 
     # --- Layout & Events ---
     def _on_escape(self, _e=None):

@@ -53,12 +53,34 @@ WHITE = (244, 247, 255)
 DARK_TEXT = (28, 31, 52)
 
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
-_TITLE_FONTS = ["Syne-ExtraBold.ttf", "Syne-Bold.ttf", "DMSans-Bold.ttf",
-                "segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"]
-_BOLD_FONTS = ["DMSans-Bold.ttf", "DMSans-SemiBold.ttf", "segoeuib.ttf",
-               "arialbd.ttf", "DejaVuSans-Bold.ttf"]
-_BODY_FONTS = ["DMSans-Regular.ttf", "DMSans-Medium.ttf", "segoeui.ttf",
-               "arial.ttf", "DejaVuSans.ttf"]
+_TITLE_FONTS = [
+    "Syne-ExtraBold.ttf",
+    "Syne-Bold.ttf",
+    "DMSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "segoeuib.ttf",
+    "arialbd.ttf",
+    "DejaVuSans-Bold.ttf",
+]
+_BOLD_FONTS = [
+    "DMSans-Bold.ttf",
+    "DMSans-SemiBold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "segoeuib.ttf",
+    "arialbd.ttf",
+    "DejaVuSans-Bold.ttf",
+]
+_BODY_FONTS = [
+    "DMSans-Regular.ttf",
+    "DMSans-Medium.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "segoeui.ttf",
+    "arial.ttf",
+    "DejaVuSans.ttf",
+]
 _font_cache = {}
 
 
@@ -572,7 +594,7 @@ def _make_page_class():
     class UpgradePage(ctk.CTkFrame):
         """صفحة Choose your plan. on_close() و on_select(plan_key) اختياريين."""
 
-        MAX_W = 1440
+        MAX_W = 3840
         FPS = 24
 
         def __init__(self, master, on_close=None, on_select=None, **kw):

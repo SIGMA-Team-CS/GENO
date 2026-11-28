@@ -202,11 +202,45 @@ class GenoController:
         )
         self._reset()
 
+    def _emit_ai_error(self, user_prompt: str, error_code: str, error_message: str) -> None:
+        """Report a mode-aware configuration/auth/model error directly (without calling broken LLM)."""
+        log.warning("AI error [%s]: %s", error_code, error_message)
+        try:
+            self.on_result(
+                None,
+                message=error_message,
+                cancelled=True,
+                error_code=error_code,
+            )
+        except TypeError:
+            self.on_result(
+                None,
+                message=error_message,
+                cancelled=True,
+            )
+        self._reset()
+
     def _execute_command(self) -> None:
         if not self.command_text:
             return
 
         user_prompt = self.command_text
+
+        # Pre-flight check: detect missing API key / unconfigured subscription / missing local model
+        # BEFORE calling the LLM so the user immediately hears + sees a tailored message.
+        try:
+            from llm_providers import classify_llm_error, diagnose_llm_preflight
+
+            preflight = diagnose_llm_preflight(
+                self.config.llm,
+                language=self.current_language,
+            )
+            if preflight is not None:
+                err_code, err_msg = preflight
+                self._emit_ai_error(user_prompt, err_code, err_msg)
+                return
+        except Exception:
+            classify_llm_error = None  # type: ignore[assignment]
 
         # Preferred path: LangChain v1 `create_agent` ReAct loop with smart confirmation.
         if self._uses_react_agent():
@@ -215,8 +249,16 @@ class GenoController:
                     user_prompt,
                     confirm_destructive=self.config.agent.confirm_destructive,
                 )
-            except Exception:
+            except Exception as exc:
                 log.exception("ReAct agent execution failed")
+                if classify_llm_error is not None:
+                    err_code, err_msg = classify_llm_error(
+                        exc,
+                        self.config.llm,
+                        language=self.current_language,
+                    )
+                    self._emit_ai_error(user_prompt, err_code, err_msg)
+                    return
                 response = self._llm_response(
                     tool_name="agent",
                     tool_result="ERROR: The assistant encountered a temporary error while processing the request.",
@@ -232,8 +274,16 @@ class GenoController:
         try:
             parsed = self.parser.parse(self.command_text)
 
-        except Exception:
+        except Exception as exc:
             log.exception("intent parsing failed")
+            if classify_llm_error is not None:
+                err_code, err_msg = classify_llm_error(
+                    exc,
+                    self.config.llm,
+                    language=self.current_language,
+                )
+                self._emit_ai_error(user_prompt, err_code, err_msg)
+                return
 
             response = self._llm_response(
                 tool_name="intent_parser",

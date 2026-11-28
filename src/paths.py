@@ -179,6 +179,133 @@ def ensure_desktop_entry(app_python: Optional[str] = None) -> Optional[Path]:
         return None
 
 
+def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> dict[str, object]:
+    """Enable or disable automatic startup of GENO Background Service on Linux boot/login.
+
+    Configures both:
+      1. XDG Autostart (`~/.config/autostart/io.github.sigma_team_cs.Geno.desktop`)
+      2. systemd user service (`~/.config/systemd/user/geno-daemon.service`) + optional linger
+         so the daemon can start automatically on boot even before desktop login.
+    """
+    result: dict[str, object] = {
+        "enabled": bool(enabled),
+        "autostart_ok": False,
+        "systemd_ok": False,
+        "linger_ok": False,
+    }
+    if sys.platform != "linux" or Path("/.flatpak-info").exists():
+        return result
+
+    py_exec = app_python or sys.executable
+    main_script = PROJECT_ROOT / "main.py"
+    if main_script.is_file():
+        exec_cmd = f'"{py_exec}" "{main_script}" --daemon'
+    else:
+        exec_cmd = "geno-daemon"
+
+    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    autostart_dir = xdg_cfg / "autostart"
+    autostart_path = autostart_dir / f"{APP_ID}.desktop"
+    systemd_dir = xdg_cfg / "systemd" / "user"
+    service_path = systemd_dir / "geno-daemon.service"
+
+    # 1. XDG Autostart entry
+    try:
+        if enabled:
+            autostart_dir.mkdir(parents=True, exist_ok=True)
+            icon_val = str(get_app_icon_path())
+            autostart_content = (
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=GENO Background Service\n"
+                "Comment=Start GENO voice & AI background daemon automatically\n"
+                f"Exec={exec_cmd}\n"
+                f"Icon={icon_val}\n"
+                "Terminal=false\n"
+                "X-GNOME-Autostart-enabled=true\n"
+                "NoDisplay=true\n"
+            )
+            autostart_path.write_text(autostart_content, encoding="utf-8")
+        else:
+            if autostart_path.exists():
+                autostart_path.unlink()
+        result["autostart_ok"] = True
+    except OSError:
+        pass
+
+    # 2. systemd --user service (+ linger so it boots with the device)
+    try:
+        if enabled:
+            systemd_dir.mkdir(parents=True, exist_ok=True)
+            service_content = (
+                "[Unit]\n"
+                "Description=GENO Background Voice & AI Agent Service\n"
+                "After=network-online.target sound.target\n\n"
+                "[Service]\n"
+                "Type=simple\n"
+                f"WorkingDirectory={PROJECT_ROOT}\n"
+                f"ExecStart={exec_cmd}\n"
+                "Restart=on-failure\n"
+                "RestartSec=3\n\n"
+                "[Install]\n"
+                "WantedBy=default.target\n"
+            )
+            service_path.write_text(service_content, encoding="utf-8")
+            subprocess.run(
+                ["systemctl", "--user", "daemon-reload"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            r = subprocess.run(
+                ["systemctl", "--user", "enable", "geno-daemon.service"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            result["systemd_ok"] = r.returncode == 0
+            # Enable user linger so systemd --user starts at boot before login
+            user_name = os.environ.get("USER") or ""
+            if user_name:
+                rl = subprocess.run(
+                    ["loginctl", "enable-linger", user_name],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+                result["linger_ok"] = rl.returncode == 0
+        else:
+            subprocess.run(
+                ["systemctl", "--user", "disable", "geno-daemon.service"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            if service_path.exists():
+                service_path.unlink()
+            subprocess.run(
+                ["systemctl", "--user", "daemon-reload"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            result["systemd_ok"] = True
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return result
+
+
 def resolve_model_path(model_ref: str | Path) -> Path:
     """Resolve a local Vosk/ONNX model path across dev, XDG, and Flatpak locations."""
     raw = Path(model_ref)

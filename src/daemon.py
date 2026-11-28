@@ -95,6 +95,7 @@ class GenoBackgroundService:
     ) -> None:
         self.config = config
         self.enable_voice = enable_voice
+        self._cli_disable_tts: bool = enable_tts is False
         self.enable_tts = config.agent.tts if enable_tts is None else enable_tts
         self.enable_tray = enable_tray
         self.socket_path = Path(socket_path) if socket_path is not None else get_ipc_socket_path()
@@ -111,6 +112,16 @@ class GenoBackgroundService:
         self._manual_start_event = threading.Event()
         self._manual_stop_event = threading.Event()
 
+        # Live runtime preferences synced from SQLite `preferences` table
+        self._settings_lock = threading.Lock()
+        self._voice_style: str = "Calm"
+        self._speaking_speed: int = 55
+        self._volume: int = 70
+        self._wake_word_event = threading.Event()
+        self._wake_word_event.set()  # True = require wake word 'GENO', False = direct speech recording
+        self._confirmation_sounds_event = threading.Event()
+        self._confirmation_sounds_event.set()  # True = play start/stop chimes
+
         self._status_lock = threading.Lock()
         self._status: str = "waiting"  # waiting | listening | reasoning | speaking
         self._stage: str = ""  # optional sub-stage e.g. generating_voice | speaking
@@ -119,7 +130,10 @@ class GenoBackgroundService:
         self._recent_logs: deque[Dict[str, Any]] = deque(maxlen=200)
 
         self._command_queue: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
+        self._controller_lock = threading.Lock()
         self._controller: Optional[Any] = None
+        self._active_provider_name: str = "Groq"
+        self._active_llm_config = config.llm
         self._ipc: Optional[GenoIPCServer] = None
         self._worker_thread: Optional[threading.Thread] = None
         self._listener_thread: Optional[threading.Thread] = None
@@ -207,9 +221,74 @@ class GenoBackgroundService:
                 return lang
         return self.default_language
 
-    def _speak(self, text: str) -> None:
-        if not text or not self.enable_tts:
-            return
+    def _get_volume(self) -> int:
+        with self._settings_lock:
+            return self._volume
+
+    def _load_preferences_from_db(self, *, explicit_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Load validated system settings from SQLite `preferences` and apply live."""
+        try:
+            from database.db_manager import DatabaseManager
+            from database.user_preference import UserPreferenceManager
+
+            if not DatabaseManager.is_connected():
+                DatabaseManager.connect()
+            prefs = UserPreferenceManager.get_all_system_settings()
+        except Exception as exc:
+            log.debug("Could not load system preferences from SQLite: %s", exc)
+            return {}
+
+        with self._settings_lock:
+            self._voice_style = str(prefs.get("voice_style", "Calm"))
+            self._speaking_speed = int(prefs.get("speaking_speed", 55))
+            self._volume = int(prefs.get("volume", 70))
+            self._process_offline = bool(prefs.get("process_offline", False))
+
+            if bool(prefs.get("wake_word", True)):
+                self._wake_word_event.set()
+            else:
+                self._wake_word_event.clear()
+
+            if bool(prefs.get("confirmation_sounds", True)):
+                self._confirmation_sounds_event.set()
+            else:
+                self._confirmation_sounds_event.clear()
+
+            # Honor explicit GUI toggle of `speak_responses` immediately; on initial boot
+            # respect CLI `--no-tts` override if it was passed.
+            if explicit_override and "speak_responses" in explicit_override:
+                self._cli_disable_tts = False
+                self.enable_tts = bool(prefs.get("speak_responses", True))
+            elif not self._cli_disable_tts:
+                self.enable_tts = bool(prefs.get("speak_responses", True))
+
+        return prefs
+
+    def _play_error_chime(self) -> None:
+        """Play a short audible alert tone so errors are always heard even if TTS fails/offline."""
+        try:
+            from audio.player import Player
+            from paths import get_asset_path
+
+            sound_path = str(get_asset_path("sounds/stop_listening.mp3"))
+            if os.path.isfile(sound_path):
+                vol = max(45, self._get_volume())
+                Player().play_file(sound_path, volume=vol)
+        except Exception:
+            pass
+
+    def _speak(self, text: str, *, force: bool = False) -> bool:
+        if not text or (not self.enable_tts and not force):
+            return False
+
+        with self._settings_lock:
+            voice_style = self._voice_style
+            speaking_speed = self._speaking_speed
+            volume = self._volume
+
+        if volume <= 0 and not force:
+            return False
+        effective_vol = volume if volume > 0 else 70
 
         from audio.audio_convert import delete_audio, say
         from audio.player import Player
@@ -228,9 +307,16 @@ class GenoBackgroundService:
             clean_text = re.sub(r"[^\w\s]", "", text)
             for _attempt in range(3):
                 if self._stop_event.is_set():
-                    return
+                    return False
                 try:
-                    audio_path = asyncio.run(say(clean_text, language))
+                    audio_path = asyncio.run(
+                        say(
+                            clean_text,
+                            language,
+                            voice_style=voice_style,
+                            speaking_speed=speaking_speed,
+                        )
+                    )
                     if audio_path:
                         break
                 except Exception as exc:
@@ -239,17 +325,19 @@ class GenoBackgroundService:
 
             if not audio_path:
                 log.warning("TTS did not return an audio path.")
-                return
+                return False
 
             # Phase 2: Actual audio playback — switch UI to "Speaking" right as playback begins
             self._set_status("speaking", stage="speaking", detail="Delivering your response.")
             self._emit_log("OK", "Speaking response...")
             player = Player()
-            player.play_file(audio_path)
+            player.play_file(audio_path, volume=effective_vol)
             delete_audio(audio_path)
+            return True
         except Exception as exc:
             log.exception("Audio playback error")
             self._emit_log("ERR", f"Audio playback error: {exc}")
+            return False
         finally:
             if audio_path:
                 try:
@@ -265,6 +353,7 @@ class GenoBackgroundService:
         message=None,
         awaiting_confirmation: bool = False,
         cancelled: bool = False,
+        error_code: Optional[str] = None,
     ) -> None:
         executed_tools: List[Dict[str, Any]] = []
         if isinstance(result, list):
@@ -295,6 +384,31 @@ class GenoBackgroundService:
         if not response:
             return
 
+        if error_code:
+            print(f"\n[Geno Error:{error_code}] {response}", flush=True)
+            self._emit_log("ERR", f"[{error_code}] {response}")
+            self._broadcast(
+                {
+                    "event": "ai_error",
+                    "code": error_code,
+                    "message": response,
+                }
+            )
+            self._broadcast(
+                {
+                    "event": "response",
+                    "text": response,
+                    "awaiting_confirmation": False,
+                    "cancelled": True,
+                    "error_code": error_code,
+                }
+            )
+            # Play audible alert chime AND speak the error message aloud
+            self._play_error_chime()
+            if self._current_job_speak:
+                self._speak(response, force=True)
+            return
+
         print(f"\n[Geno] {response}", flush=True)
         self._emit_log("ANNOUNCED", response)
 
@@ -316,7 +430,7 @@ class GenoBackgroundService:
                     "user_request": self._current_user_text,
                     "ai_response": response,
                     "tools_used": executed_tools,
-                    "model": self.config.llm.model,
+                    "model": self._active_llm_config.model,
                     "status": status_label,
                     "time": time.strftime("%H:%M"),
                 }
@@ -335,13 +449,18 @@ class GenoBackgroundService:
         from agent.controller import GenoController
         from agent.langchain_agent import GenoLangChainAgent
         from agent.registry import build_default_registry
+        from llm_providers import resolve_llm_config_from_preferences
         from nlu.parser import LLMIntentParser
 
+        effective_llm, provider_name = resolve_llm_config_from_preferences(self.config.llm)
+        self._active_llm_config = effective_llm
+        self._active_provider_name = provider_name
+
         agent = GenoLangChainAgent(
-            self.config.llm,
+            effective_llm,
             confirm_destructive=self.config.agent.confirm_destructive,
         )
-        parser = LLMIntentParser(self.config.llm, agent=agent)
+        parser = LLMIntentParser(effective_llm, agent=agent)
         registry = build_default_registry()
         return GenoController(
             self.config,
@@ -352,6 +471,34 @@ class GenoBackgroundService:
             agent=agent,
         )
 
+    def _reload_controller_llm_if_changed(self) -> bool:
+        """Hot-swap the LangChain agent if the active provider/model/key changed in Settings."""
+        try:
+            from llm_providers import resolve_llm_config_from_preferences
+
+            new_llm, provider_name = resolve_llm_config_from_preferences(self.config.llm)
+        except Exception:
+            return False
+
+        cur = self._active_llm_config
+        if (
+            cur.base_url == new_llm.base_url
+            and cur.model == new_llm.model
+            and cur.api_key == new_llm.api_key
+        ):
+            return False
+
+        try:
+            new_ctrl = self._init_controller()
+            with self._controller_lock:
+                self._controller = new_ctrl
+            self._emit_log("OK", f"Switched AI provider -> {provider_name} ({new_llm.model})")
+            return True
+        except Exception as exc:
+            log.exception("Failed to reload LLM provider")
+            self._emit_log("ERR", f"Failed to switch AI provider: {exc}")
+            return False
+
     def _agent_worker_loop(self) -> None:
         log.info("AI Agent & Tools worker thread started.")
         try:
@@ -360,10 +507,11 @@ class GenoBackgroundService:
 
             if not DatabaseManager.is_connected():
                 DatabaseManager.connect()
-            self._emit_log("OK", "SQLite database & memory connected")
+            self._load_preferences_from_db()
+            self._emit_log("OK", "SQLite database & preferences connected")
             start_reminder_watcher()
             self._controller = self._init_controller()
-            self._emit_log("OK", f"AI Agent ready ({self.config.llm.model})")
+            self._emit_log("OK", f"AI Agent ready ({self._active_provider_name} · {self._active_llm_config.model})")
         except Exception as exc:
             log.exception("Failed to initialize AI Agent worker")
             self._emit_log("ERR", f"Agent initialization failed: {exc}")
@@ -394,9 +542,16 @@ class GenoBackgroundService:
                     if not audio_path.is_file():
                         continue
                     self._set_status("reasoning")
-                    self._emit_log("INFO", "Transcribing voice command via Whisper...")
+                    with self._settings_lock:
+                        use_offline_stt = bool(getattr(self, "_process_offline", False))
+                    self._emit_log(
+                        "INFO",
+                        "Transcribing voice command offline (Whisper Turbo)..."
+                        if use_offline_stt
+                        else "Transcribing voice command via Whisper...",
+                    )
                     try:
-                        transcript = sound_to_text(str(audio_path))
+                        transcript = sound_to_text(str(audio_path), process_offline=use_offline_stt)
                     except Exception as exc:
                         log.exception("Whisper STT failed")
                         self._emit_log("ERR", f"Speech-to-text failed: {exc}")
@@ -412,9 +567,11 @@ class GenoBackgroundService:
                         self._current_user_text = clean
                         print(f"\n[You] {clean}", flush=True)
                         self._emit_log("HEARD", clean)
-                        self._emit_log("INFO", f"Thinking ({self.config.llm.model})...")
+                        self._emit_log("INFO", f"Thinking ({self._active_provider_name} · {self._active_llm_config.model})...")
                         self._broadcast({"event": "transcript", "text": clean})
-                        self._controller.handle_text(clean)
+                        with self._controller_lock:
+                            ctrl = self._controller
+                        ctrl.handle_text(clean)
                     else:
                         self._emit_log("INFO", "No speech recognized in audio clip")
 
@@ -425,9 +582,11 @@ class GenoBackgroundService:
                         self._set_status("reasoning")
                         print(f"\n[You] {text}", flush=True)
                         self._emit_log("HEARD", text)
-                        self._emit_log("INFO", f"Thinking ({self.config.llm.model})...")
+                        self._emit_log("INFO", f"Thinking ({self._active_provider_name} · {self._active_llm_config.model})...")
                         self._broadcast({"event": "transcript", "text": text})
-                        self._controller.handle_text(text)
+                        with self._controller_lock:
+                            ctrl = self._controller
+                        ctrl.handle_text(text)
 
             except Exception as exc:
                 log.exception("Error while processing job in agent worker")
@@ -466,9 +625,17 @@ class GenoBackgroundService:
                 busy_event=self._busy_event,
                 manual_start_event=self._manual_start_event,
                 manual_stop_event=self._manual_stop_event,
+                wake_word_event=self._wake_word_event,
+                confirmation_sounds_event=self._confirmation_sounds_event,
+                volume_getter=self._get_volume,
                 on_state_change=self._set_status,
             )
-            self._emit_log("OK", "Microphone ready — waiting for wake word 'Geno'")
+            mode_msg = (
+                "Microphone ready — waiting for wake word 'Geno'"
+                if self._wake_word_event.is_set()
+                else "Microphone ready — direct voice mode (wake word off)"
+            )
+            self._emit_log("OK", mode_msg)
             engine.start_streaming()
         except Exception as exc:
             if not self._stop_event.is_set():
@@ -507,6 +674,17 @@ class GenoBackgroundService:
                 "ok": True,
                 "logs": self._get_recent_logs(),
             }
+
+        if cmd == "emit_log":
+            lvl = str(request.get("level") or "INFO").upper()
+            msg = str(request.get("message") or "").strip()
+            if msg:
+                self._emit_log(lvl, msg)
+                if lvl == "ERR":
+                    log.error("[GUI/Local] %s", msg)
+                else:
+                    log.info("[GUI/Local] %s", msg)
+            return {"ok": True}
 
         if cmd == "send_text":
             text = str(request.get("text", "")).strip()
@@ -559,6 +737,28 @@ class GenoBackgroundService:
             reason = str(request.get("reason") or "ipc")
             self._notify_gui_refresh(scope=scope, reason=reason)
             return {"ok": True}
+
+        if cmd == "reload_settings":
+            changed = request.get("changed")
+            changed_dict = changed if isinstance(changed, dict) else None
+            prefs = self._load_preferences_from_db(explicit_override=changed_dict)
+            if changed_dict:
+                summary = ", ".join(
+                    f"{k}={'***' if 'key' in k else v}" for k, v in changed_dict.items()
+                )
+                self._emit_log("OK", f"Settings updated: {summary}")
+            else:
+                self._emit_log("OK", "Settings reloaded from preferences")
+            if changed_dict and any(
+                k in changed_dict
+                for k in ("llm_reconfigure", "selected_provider", "llm_model", "llm_base_url", "llm_api_key")
+            ):
+                threading.Thread(
+                    target=self._reload_controller_llm_if_changed,
+                    name="geno-llm-reload",
+                    daemon=True,
+                ).start()
+            return {"ok": True, "settings": prefs}
 
         if cmd == "shutdown":
             log.info("Shutdown requested via IPC.")

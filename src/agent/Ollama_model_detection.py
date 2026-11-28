@@ -14,7 +14,7 @@ import requests
 
 OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 DEFAULT_CONTEXT_LENGTH = 4096
-DISK_SAFETY_BUFFER_GB = 2.5
+DISK_SAFETY_BUFFER_GB = 1.5
 
 KNOWN_OLLAMA_PATHS = [
     "/usr/local/bin/ollama",
@@ -314,14 +314,136 @@ class OllamaManager:
 
         return True
 
-    def install_linux(self, confirm_callback=None, interactive_confirm=False, wait_sec=180):
-        """Run official Linux installer directly (or via callback if provided) and verify binary/API."""
-        if not shutil.which("curl"):
-            return False, "'curl' is required to install Ollama on Linux."
+    def _install_linux_userspace(self, progress_callback=None, cancel_event=None):
+        """Download and extract official Ollama Linux bundle into `~/.local` (no root/sudo/pkexec needed!).
 
-        if os.geteuid() != 0 and not shutil.which("sudo"):
-            return False, "Administrator privileges (root or sudo) are required to install Ollama."
+        Works cleanly inside desktop sessions, AppArmor, Flatpak, and `no_new_privs` environments
+        where setuid `pkexec`/`sudo` raises `[Errno 1] Operation not permitted`.
+        """
+        machine = (platform.machine() or "").lower()
+        if machine in ("x86_64", "amd64"):
+            arch = "amd64"
+        elif machine in ("aarch64", "arm64"):
+            arch = "arm64"
+        else:
+            return False, f"Unsupported Linux CPU architecture for Ollama: {machine}"
 
+        tar_bin = shutil.which("tar")
+        if not tar_bin:
+            return False, "'tar' is required to extract Ollama."
+
+        has_zstd = shutil.which("zstd") is not None
+        candidates = []
+        if has_zstd:
+            candidates.append((f"https://ollama.com/download/ollama-linux-{arch}.tar.zst", ".tar.zst", [tar_bin, "--zstd", "-xf"]))
+        candidates.append((f"https://ollama.com/download/ollama-linux-{arch}.tgz", ".tgz", [tar_bin, "-xzf"]))
+
+        cache_dir = os.path.join(
+            os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+            "geno",
+        )
+        os.makedirs(cache_dir, exist_ok=True)
+        install_prefix = os.path.abspath(os.path.expanduser("~/.local"))
+        os.makedirs(os.path.join(install_prefix, "bin"), exist_ok=True)
+
+        last_err = "Failed to download Ollama archive."
+        for url, ext, tar_cmd_prefix in candidates:
+            archive_path = os.path.join(cache_dir, f"ollama-linux-{arch}{ext}")
+            part_path = archive_path + ".part"
+            try:
+                # Resume partial download if server supports HTTP Range
+                existing_bytes = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+                headers = {"Range": f"bytes={existing_bytes}-"} if existing_bytes > 0 else {}
+                with requests.get(url, headers=headers, stream=True, allow_redirects=True, timeout=(15, 60)) as resp:
+                    if resp.status_code == 404:
+                        last_err = f"Archive not found at {url} (HTTP 404)"
+                        continue
+                    if resp.status_code == 416 and existing_bytes > 0:
+                        # Range unsatisfiable -> restart cleanly
+                        os.remove(part_path)
+                        existing_bytes = 0
+                        continue
+                    resp.raise_for_status()
+
+                    if resp.status_code == 206 and existing_bytes > 0:
+                        mode = "ab"
+                        content_len = int(resp.headers.get("Content-Length") or 0)
+                        total_bytes = existing_bytes + content_len if content_len > 0 else 0
+                        downloaded = existing_bytes
+                    else:
+                        mode = "wb"
+                        total_bytes = int(resp.headers.get("Content-Length") or 0)
+                        downloaded = 0
+
+                    last_cb = 0.0
+                    with open(part_path, mode) as out_f:
+                        for chunk in resp.iter_content(chunk_size=1024 * 256):
+                            if cancel_event is not None and cancel_event.is_set():
+                                return False, "Installation cancelled by user."
+                            if not chunk:
+                                continue
+                            out_f.write(chunk)
+                            downloaded += len(chunk)
+                            now = time.monotonic()
+                            if callable(progress_callback) and (now - last_cb >= 0.25):
+                                last_cb = now
+                                pct = (downloaded / total_bytes * 90.0) if total_bytes > 0 else 25.0
+                                try:
+                                    progress_callback(pct, "Downloading Ollama", downloaded, total_bytes)
+                                except Exception:
+                                    pass
+
+                os.replace(part_path, archive_path)
+                if callable(progress_callback):
+                    try:
+                        progress_callback(92.0, "Extracting Ollama into ~/.local...", downloaded, total_bytes)
+                    except Exception:
+                        pass
+
+                proc = subprocess.run(
+                    [*tar_cmd_prefix, archive_path, "-C", install_prefix],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                try:
+                    os.remove(archive_path)
+                except OSError:
+                    pass
+
+                if proc.returncode != 0:
+                    tail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1]
+                    last_err = f"Failed to extract Ollama archive: {tail}"
+                    continue
+
+                bin_path = os.path.join(install_prefix, "bin", "ollama")
+                if os.path.isfile(bin_path):
+                    try:
+                        os.chmod(bin_path, 0o755)
+                    except OSError:
+                        pass
+                    _prepend_to_path(bin_path)
+                    return True, None
+
+                last_err = f"Extracted archive, but {bin_path} was not found."
+            except requests.RequestException as exc:
+                last_err = f"Network error downloading Ollama: {exc}"
+            except subprocess.TimeoutExpired:
+                last_err = "Extracting Ollama archive timed out."
+            except OSError as exc:
+                last_err = f"Filesystem error installing Ollama: {exc}"
+
+        return False, last_err
+
+    def install_linux(
+        self,
+        confirm_callback=None,
+        interactive_confirm=False,
+        wait_sec=180,
+        progress_callback=None,
+        cancel_event=None,
+    ):
+        """Install Ollama on Linux directly into `~/.local` (rootless, works under Flatpak/AppArmor/no_new_privs)."""
         approved = self._request_install_confirmation(
             confirm_callback=confirm_callback,
             interactive_confirm=interactive_confirm
@@ -329,22 +451,19 @@ class OllamaManager:
         if not approved:
             return False, "Installation skipped: confirmation callback returned False."
 
-        install_cmd = "curl -fsSL https://ollama.com/install.sh | sh"
-        cmd = ["sh", "-c", install_cmd] if os.geteuid() == 0 else ["sudo", "sh", "-c", install_cmd]
-
-        print("Installing Ollama on Linux...")
-        try:
-            subprocess.run(cmd, check=True, timeout=300)
-        except subprocess.CalledProcessError as exc:
-            return False, f"Installer failed with exit code {exc.returncode}."
-        except subprocess.TimeoutExpired:
-            return False, "Installer timed out."
-        except OSError as exc:
-            return False, f"Failed to execute installer: {exc}"
+        print("Installing Ollama into ~/.local (no root required)...")
+        ok, err = self._install_linux_userspace(
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
+        if not ok:
+            return False, err
 
         verified_bin = self.detect_binary()
         if not verified_bin:
             return False, "Installer completed, but Ollama binary could not be verified."
+
+        self.ensure_identity_key()
 
         if self.is_api_responding(timeout_sec=5):
             return True, None
@@ -355,23 +474,56 @@ class OllamaManager:
 
         return True, None
 
+    def ensure_identity_key(self, key_path=None):
+        """Ensure Ollama's Ed25519 identity key (`~/.ollama/id_ed25519`) exists.
+
+        Fixes: `pull model manifest: open ~/.ollama/id_ed25519: no such file or directory`
+        which occurs when `~/.ollama` was deleted or never initialized while `ollama serve` is running.
+        """
+        target = os.path.abspath(os.path.expanduser(key_path or "~/.ollama/id_ed25519"))
+        if os.path.isfile(target):
+            return True, None
+        try:
+            parent = os.path.dirname(target)
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            ssh_keygen = shutil.which("ssh-keygen")
+            if not ssh_keygen:
+                return False, "Missing ssh-keygen to initialize Ollama identity key."
+            subprocess.run(
+                [ssh_keygen, "-t", "ed25519", "-N", "", "-f", target, "-q"],
+                check=True,
+                timeout=15,
+            )
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+            return os.path.isfile(target), None
+        except Exception as exc:
+            return False, f"Could not create Ollama identity key at {target}: {exc}"
+
     def ensure_ready(
         self,
         auto_install=True,
         auto_start=True,
         confirm_install_callback=None,
-        interactive_confirm=False
+        interactive_confirm=False,
+        progress_callback=None,
+        cancel_event=None,
     ):
         """
         Evaluate binary_detected, server_process_running, and api_responding separately.
-        Installs and starts Ollama automatically without prompting when auto_install=True.
+        Installs Ollama rootlessly into ~/.local and starts it automatically when auto_install=True.
         """
+        self.ensure_identity_key()
         binary_path = self.detect_binary()
         binary_detected = binary_path is not None
         api_responding = self.is_api_responding(timeout_sec=3)
         process_running = self.is_process_running()
 
-        if api_responding:
+        # Only treat Ollama as ready when BOTH binary exists on disk AND API responds
+        # (prevents an orphaned `ollama serve` process from continuing after user uninstalled Ollama).
+        if binary_detected and api_responding:
             return {
                 "binary_detected": binary_detected,
                 "binary_path": binary_path,
@@ -396,7 +548,9 @@ class OllamaManager:
 
             ok, err = self.install_linux(
                 confirm_callback=confirm_install_callback,
-                interactive_confirm=interactive_confirm
+                interactive_confirm=interactive_confirm,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
             )
             snap = self.get_status_snapshot()
             return {
@@ -762,12 +916,12 @@ class ModelManager:
             "quantization": None,
         }
 
-    def estimate_model_memory_gb(self, model_size_gb, params_b, safety_margin_ratio=1.20):
+    def estimate_model_memory_gb(self, model_size_gb, params_b, safety_margin_ratio=1.12):
         """
         Approximate runtime memory estimate (weights + KV cache + compute overhead + safety margin).
         """
         kv_cache_gb = (params_b * 0.045) * (self.context_length / 4096.0)
-        runtime_overhead_gb = 0.70 + (params_b * 0.02)
+        runtime_overhead_gb = 0.35 + (params_b * 0.02)
         raw_total = model_size_gb + kv_cache_gb + runtime_overhead_gb
         return round(raw_total * safety_margin_ratio, 2)
 
@@ -797,12 +951,16 @@ class ModelManager:
                 _, est_size = parse_model_scale(cleaned)
                 candidate_items.append((cleaned, est_size))
 
+        ram_total = hardware.get("ram_total_gb", hardware["ram_available_gb"])
         ram_free = hardware["ram_available_gb"]
         disk_free = hardware["disk_free_gb"]
         vram_free = hardware.get("effective_vram_free_gb", 0.0)
         usable_gpus = hardware.get("usable_gpu_count", 0)
 
-        safe_ram_budget = max(0.0, (ram_free - 3.0) * 0.75)
+        # Keep proportional OS headroom without over-penalizing busy desktops (e.g., 16 GB RAM with browser/IDE open)
+        os_reserve = min(2.0, max(0.8, ram_total * 0.10))
+        effective_ram_pool = max(ram_free, min(ram_total * 0.55, ram_free + 1.5))
+        safe_ram_budget = max(0.0, (effective_ram_pool - os_reserve) * 0.85)
         safe_vram_budget = max(0.0, vram_free * 0.85) if usable_gpus > 0 else 0.0
 
         enriched = []
@@ -868,18 +1026,25 @@ class ModelManager:
 
         return candidates
 
-    def pull_model(self, model_name, cancel_event=None):
-        """Download model via streaming /api/pull with cancellation support."""
+    def pull_model(self, model_name, cancel_event=None, progress_callback=None):
+        """Download model via streaming /api/pull with cancellation & live progress callback.
+
+        Ollama's `/api/pull` natively resumes partially downloaded blobs after crash/reboot.
+        """
         print(f"Pulling {model_name} from Ollama...")
         try:
             with requests.post(
                 f"{self.base_url}/api/pull",
                 json={"model": model_name, "stream": True},
                 stream=True,
-                timeout=(10, 60)
+                timeout=(10, 120)
             ) as response:
                 response.raise_for_status()
                 last_percent = -1
+                last_cb_ts = 0.0
+                # Track per-digest progress so multi-layer pulls report accurate overall progress
+                layer_totals = {}
+                layer_completed = {}
 
                 for line in response.iter_lines():
                     if cancel_event is not None and cancel_event.is_set():
@@ -892,20 +1057,43 @@ class ModelManager:
                     if "error" in data:
                         return {"completed": False, "cancelled": False, "error": f"Ollama pull error: {data['error']}"}
 
-                    total = data.get("total")
-                    completed = data.get("completed")
+                    digest = data.get("digest") or ""
+                    total = data.get("total") or 0
+                    completed = data.get("completed") or 0
                     status = data.get("status", "")
 
-                    if total and completed:
-                        percent = int((completed / total) * 100)
-                        if percent != last_percent and percent % 10 == 0:
+                    if digest and total > 0:
+                        layer_totals[digest] = int(total)
+                        layer_completed[digest] = min(int(completed), int(total))
+
+                    agg_total = sum(layer_totals.values()) if layer_totals else int(total)
+                    agg_completed = sum(layer_completed.values()) if layer_totals else int(completed)
+
+                    if agg_total > 0:
+                        percent = max(0.0, min(100.0, (agg_completed / agg_total) * 100.0))
+                        int_pct = int(percent)
+                        if int_pct != last_percent and int_pct % 10 == 0:
                             print(
-                                f"  [{percent:3d}%] {status} "
-                                f"({completed / 1024**3:.2f} / {total / 1024**3:.2f} GB)"
+                                f"  [{int_pct:3d}%] {status} "
+                                f"({agg_completed / 1024**3:.2f} / {agg_total / 1024**3:.2f} GB)"
                             )
-                            last_percent = percent
-                    elif status and "downloading" not in status:
-                        print(f"  Status: {status}")
+                            last_percent = int_pct
+                        now = time.monotonic()
+                        if callable(progress_callback) and (now - last_cb_ts >= 0.25 or int_pct >= 100):
+                            last_cb_ts = now
+                            try:
+                                progress_callback(percent, status or f"Downloading {model_name}", agg_completed, agg_total)
+                            except Exception:
+                                pass
+                    elif status:
+                        if "downloading" not in status:
+                            print(f"  Status: {status}")
+                        if callable(progress_callback):
+                            try:
+                                pct = 100.0 if status.lower() == "success" else max(0.0, float(last_percent if last_percent >= 0 else 0))
+                                progress_callback(pct, status, agg_completed, agg_total)
+                            except Exception:
+                                pass
 
             return {"completed": True, "cancelled": False, "error": None}
         except requests.Timeout as exc:
@@ -980,10 +1168,11 @@ class ModelManager:
                     "model": model_name,
                     "messages": [{"role": "user", "content": "Reply with OK only."}],
                     "stream": False,
+                    "think": False,
                     "keep_alive": "2m",
                     "options": {
                         "num_ctx": self.context_length,
-                        "num_predict": 5
+                        "num_predict": 32
                     }
                 },
                 timeout=effective_timeout
@@ -1011,8 +1200,11 @@ class ModelManager:
                     "error": data["error"]
                 }
 
-            content = data.get("message", {}).get("content", "").strip()
-            if not content:
+            msg_obj = data.get("message") or {}
+            content = (msg_obj.get("content") or "").strip()
+            thinking = (msg_obj.get("thinking") or "").strip()
+            effective_out = content or thinking
+            if not effective_out:
                 return {
                     "passed": False,
                     "failure_category": "inference_error",
@@ -1025,7 +1217,7 @@ class ModelManager:
                 "passed": True,
                 "failure_category": None,
                 "actual_execution_mode": offload_indicator,
-                "sample_output": content,
+                "sample_output": effective_out,
                 "error": None
             }
 
@@ -1062,13 +1254,16 @@ def _should_delete_on_validation_fail(cleanup_policy, download_status):
 
 def prepare_model(
     models,
-    cleanup_policy="on_validation_fail_downloaded",
+    cleanup_policy="never",
     auto_install_ollama=True,
     auto_start_ollama=True,
     confirm_install_callback=None,
     interactive_confirm=False,
     combine_multi_gpu_vram=False,
-    cancel_event=None
+    cancel_event=None,
+    progress_callback=None,
+    log_callback=None,
+    stop_on_validation_fail=True,
 ):
     """
     Orchestrate Ollama Manager + Model Manager using ONLY the caller-provided `models` list:
@@ -1082,20 +1277,48 @@ def prepare_model(
             "errors": ["No models provided."]
         }
 
+    def _emit_progress(pct, msg, completed=0, total=0):
+        if callable(progress_callback):
+            try:
+                progress_callback(float(pct), str(msg), int(completed), int(total))
+            except Exception:
+                pass
+
+    def _emit_log(level, msg):
+        if callable(log_callback):
+            try:
+                log_callback(str(level), str(msg))
+            except Exception:
+                pass
+
     errors_log = []
     failed_attempts = []
 
+    _emit_progress(2.0, "Checking Ollama service...")
+    _emit_log("INFO", "Local LLM: checking Ollama installation and service...")
     ollama_mgr = OllamaManager()
+    if ollama_mgr.detect_binary() is None and auto_install_ollama:
+        _emit_progress(3.0, "Downloading Ollama into ~/.local...")
+        _emit_log("INFO", "Local LLM: Ollama not found — downloading official Linux bundle into ~/.local...")
+
+    def _ollama_install_cb(pct, status_txt, comp_b, tot_b):
+        # Map Ollama download/extract into 3% .. 25% of overall progress
+        scaled = 3.0 + (max(0.0, min(100.0, float(pct))) * 0.22)
+        _emit_progress(scaled, status_txt, comp_b, tot_b)
+
     ollama_status = ollama_mgr.ensure_ready(
         auto_install=auto_install_ollama,
         auto_start=auto_start_ollama,
         confirm_install_callback=confirm_install_callback,
-        interactive_confirm=interactive_confirm
+        interactive_confirm=interactive_confirm,
+        progress_callback=_ollama_install_cb,
+        cancel_event=cancel_event,
     )
 
     if not ollama_status["ready"]:
         msg = f"Ollama not ready: {ollama_status['message']}"
         errors_log.append(msg)
+        _emit_log("ERR", f"Local LLM: {msg}")
         return {
             "success": False,
             "error": msg,
@@ -1104,9 +1327,15 @@ def prepare_model(
             "errors": errors_log
         }
 
+    _emit_progress(5.0, "Inspecting hardware (RAM / GPU / Disk)...")
     hardware = get_hardware_info()
     gpu_info = get_gpu_info(combine_multi_gpu_vram=combine_multi_gpu_vram)
     hardware.update(gpu_info)
+    _emit_log(
+        "INFO",
+        f"Local LLM hardware: RAM {hardware['ram_available_gb']:.1f}/{hardware['ram_total_gb']:.1f} GB, "
+        f"Disk free {hardware['disk_free_gb']:.1f} GB, GPU {hardware.get('usable_gpu_backend', 'None')}",
+    )
 
     model_mgr = ModelManager()
     try:
@@ -1127,7 +1356,10 @@ def prepare_model(
     if not candidates:
         return {
             "success": False,
-            "error": "No candidate model from the provided list matched safe memory/disk constraints.",
+            "error": (
+                f"No model fits available resources "
+                f"(Free RAM: {hardware['ram_available_gb']:.1f} GB, Free Disk: {hardware['disk_free_gb']:.1f} GB)."
+            ),
             "ollama_status": ollama_status,
             "hardware_report": hardware,
             "local_models": list(local_models_map.keys()),
@@ -1152,8 +1384,40 @@ def prepare_model(
         download_status = "Already Local"
 
         if not candidate["is_local"]:
-            pull_res = model_mgr.pull_model(model_name, cancel_event=cancel_event)
+            _emit_progress(6.0, f"Downloading {model_name}...", 0, 0)
+            _emit_log("INFO", f"Local LLM: selected {model_name} ({candidate['expected_execution_mode']}); pulling from Ollama...")
+
+            def _pull_cb(pct, status_txt, comp_b, tot_b, m=model_name):
+                # Scale pull progress into 6% .. 92% so validation has clean room at the end
+                scaled = 6.0 + (max(0.0, min(100.0, float(pct))) * 0.86)
+                _emit_progress(scaled, f"Downloading {m}: {status_txt}", comp_b, tot_b)
+
+            pull_res = model_mgr.pull_model(
+                model_name,
+                cancel_event=cancel_event,
+                progress_callback=_pull_cb,
+            )
+            # Self-heal once if Ollama complains about missing `~/.ollama/id_ed25519`
+            if (
+                not pull_res["completed"]
+                and not pull_res["cancelled"]
+                and "id_ed25519" in str(pull_res.get("error") or "")
+            ):
+                match = re.search(r"open\s+([^\s:]+id_ed25519)", str(pull_res.get("error") or ""))
+                missing_key_path = match.group(1) if match else None
+                _emit_log("INFO", "Local LLM: initializing missing Ollama identity key and retrying pull...")
+                key_ok, key_err = ollama_mgr.ensure_identity_key(missing_key_path)
+                if key_ok:
+                    pull_res = model_mgr.pull_model(
+                        model_name,
+                        cancel_event=cancel_event,
+                        progress_callback=_pull_cb,
+                    )
+                elif key_err:
+                    _emit_log("ERR", f"Local LLM: {key_err}")
+
             if pull_res["cancelled"]:
+                _emit_log("INFO", f"Local LLM: download cancelled for {model_name}")
                 failed_attempts.append({
                     "model": model_name,
                     "stage": "download_cancelled",
@@ -1173,23 +1437,52 @@ def prepare_model(
                 }
 
             if not pull_res["completed"]:
-                err_msg = f"Download failed for {model_name}: {pull_res['error']}"
+                raw_err = str(pull_res["error"] or "")
+                err_msg = f"Download failed for {model_name}: {raw_err}"
                 errors_log.append(err_msg)
+                _emit_log("ERR", f"Local LLM: {err_msg}")
                 failed_attempts.append({
                     "model": model_name,
                     "stage": "download_failed",
-                    "reason": pull_res["error"],
+                    "reason": raw_err,
                     "deleted": False,
                     "delete_error": None
                 })
+                low_err = raw_err.lower()
+                is_system_err = any(
+                    tok in low_err
+                    for tok in (
+                        "no such file or directory",
+                        "permission denied",
+                        "no space left on device",
+                        "connection refused",
+                        "id_ed25519",
+                    )
+                )
+                if is_system_err:
+                    return {
+                        "success": False,
+                        "cancelled": False,
+                        "error": err_msg,
+                        "ollama_status": ollama_status,
+                        "hardware_report": hardware,
+                        "local_models": list(local_models_map.keys()),
+                        "failed_attempts": failed_attempts,
+                        "errors": errors_log,
+                    }
                 continue
 
             download_status = "Downloaded"
+            _emit_log("OK", f"Local LLM: finished downloading {model_name}")
             try:
                 local_models_map = model_mgr.get_local_models()
             except requests.RequestException:
                 pass
+        else:
+            _emit_log("INFO", f"Local LLM: using already-downloaded model {model_name}")
 
+        _emit_progress(94.0, f"Validating {model_name} on this device...")
+        _emit_log("INFO", f"Local LLM: running runtime check for {model_name}...")
         validation = model_mgr.validate_runtime(
             model_name,
             size_gb=candidate["size_gb"],
@@ -1197,6 +1490,8 @@ def prepare_model(
         )
 
         if validation["passed"]:
+            _emit_progress(100.0, f"{model_name} is ready")
+            _emit_log("OK", f"Local LLM: {model_name} validated ({validation['actual_execution_mode']})")
             _, disk_target, _ = get_ollama_models_path()
             current_disk_free_gb = round(shutil.disk_usage(disk_target).free / 1024**3, 2)
             return {
@@ -1236,11 +1531,12 @@ def prepare_model(
             }
 
         err_msg = (
-            f"Download completed or model local, but runtime validation failed for {model_name} "
+            f"Model {model_name} is downloaded, but runtime validation failed "
             f"[{validation['failure_category']}]: {validation['error']}"
         )
         print(f"  [!] {err_msg}")
         errors_log.append(err_msg)
+        _emit_log("ERR", f"Local LLM: {err_msg} (kept downloaded model on disk)")
 
         deleted = False
         delete_error = None
@@ -1261,6 +1557,21 @@ def prepare_model(
             "deleted": deleted,
             "delete_error": delete_error
         })
+
+        # Do NOT automatically pull another multi-GB model behind the user's back when validation fails;
+        # keep the downloaded model on disk and surface the exact error in logs.
+        if stop_on_validation_fail:
+            return {
+                "success": False,
+                "cancelled": False,
+                "downloaded_model": model_name,
+                "error": err_msg,
+                "ollama_status": ollama_status,
+                "hardware_report": hardware,
+                "local_models": list(local_models_map.keys()),
+                "failed_attempts": failed_attempts,
+                "errors": errors_log,
+            }
 
     return {
         "success": False,

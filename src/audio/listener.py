@@ -93,10 +93,10 @@ class Listener:
         with self.__q.mutex:
             self.__q.queue.clear()
 
-    def start_recording(self):
+    def start_recording(self, initial_chunks=None):
         self.clear_queue()
 
-        self.__recorded_frames = []
+        self.__recorded_frames = list(initial_chunks) if initial_chunks else []
         self.__is_recording = True
         log("\n[Recording Started... Speak your command]")
 

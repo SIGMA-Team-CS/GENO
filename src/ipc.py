@@ -285,6 +285,12 @@ class GenoIPCClient:
     def get_logs(self, *, timeout: float = 1.0) -> Optional[Dict[str, Any]]:
         return self.request({"cmd": "get_logs"}, timeout=timeout)
 
+    def emit_log(self, level: str, message: str, *, timeout: float = 0.8) -> Optional[Dict[str, Any]]:
+        return self.request(
+            {"cmd": "emit_log", "level": level, "message": message},
+            timeout=timeout,
+        )
+
     def send_text(self, text: str, *, speak: bool = True, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
         return self.request({"cmd": "send_text", "text": text, "speak": speak}, timeout=timeout)
 
@@ -306,6 +312,17 @@ class GenoIPCClient:
     ) -> Optional[Dict[str, Any]]:
         return self.request(
             {"cmd": "refresh_gui", "scope": scope or ["history", "profile"], "reason": reason},
+            timeout=timeout,
+        )
+
+    def reload_settings(
+        self,
+        changed: Optional[Dict[str, Any]] = None,
+        *,
+        timeout: float = 1.0,
+    ) -> Optional[Dict[str, Any]]:
+        return self.request(
+            {"cmd": "reload_settings", "changed": changed or {}},
             timeout=timeout,
         )
 

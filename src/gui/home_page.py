@@ -16,7 +16,7 @@ try:
     from ipc import GenoIPCClient
 except Exception:
     GenoIPCClient = None
-from gui.rtl import fix_arabic
+from gui.rtl import fix_arabic, has_arabic
 from paths import ensure_desktop_entry, get_app_icon_path
 
 DB_AVAILABLE = False
@@ -303,10 +303,14 @@ def open_upgrade_page():
 
 auth_overlay = None
 current_user = None
+_google_auth_cancel_event = None
 
 
 def close_auth_page():
-    global auth_overlay
+    global auth_overlay, _google_auth_cancel_event
+    if _google_auth_cancel_event is not None:
+        _google_auth_cancel_event.set()
+        _google_auth_cancel_event = None
     if auth_overlay and auth_overlay.winfo_exists():
         auth_overlay.destroy()
     auth_overlay = None
@@ -350,6 +354,14 @@ def handle_logout():
     """إعادة الهيدر لحالة الضيف وعرض أزرار Log in و Sign up"""
     global current_user
     current_user = None
+    def _clear_session_bg():
+        try:
+            from backend_client import clear_auth_session
+            clear_auth_session()
+        except Exception:
+            pass
+    threading.Thread(target=_clear_session_bg, name="geno-auth-logout", daemon=True).start()
+
     default_avatar = load_safe_icon("icons/user_icon.png", size=(60, 60))
     user_avatar_label.configure(image=default_avatar, text="" if default_avatar else "🕵")
     user_avatar_label._avatar_ref = default_avatar
@@ -391,28 +403,97 @@ def handle_logout():
 
 
 def _handle_login_submit(email, password):
-    # تقدر تربط التحقق بالداتابيز هنا، ولو غلط تنادي:
-    # if auth_overlay: auth_overlay.show_error("Invalid email or password.")
-    # return
-    saved_first = _cached_user_name or ""
-    name_to_show = saved_first if (saved_first and saved_first != "Visionary") else email.split("@")[0]
-    close_auth_page()
-    set_logged_in_ui(name_to_show, email)
+    """Authenticate email + password against the Google Apps Script backend off the UI thread."""
+    overlay_ref = auth_overlay
+
+    def _worker():
+        from backend_client import signin_user
+
+        ok, user, err = signin_user(email, password)
+
+        def _finish():
+            if ok:
+                close_auth_page()
+                disp = user.get("display_name") or email.split("@")[0]
+                set_logged_in_ui(disp, user.get("email") or email)
+                _show_global_alert_toast(f"Welcome back, {disp}!", accent="#4ADE80", duration_ms=3200)
+            else:
+                if overlay_ref is not None and overlay_ref.winfo_exists():
+                    overlay_ref.show_error(err or "Invalid email or password.")
+
+        app.after(0, _finish)
+
+    threading.Thread(target=_worker, name="geno-auth-signin", daemon=True).start()
 
 
 def _handle_signup_submit(first_name, last_name, email, password):
-    # تقدر تحفظ الحساب الجديد في الداتابيز هنا، ولو الإيميل متسجل قبل كده تنادي:
-    # if auth_overlay: auth_overlay.show_error("This email is already registered.")
-    # return
-    close_auth_page()
-    set_logged_in_ui(first_name, email)
+    """Register a new account against the Google Apps Script backend off the UI thread."""
+    overlay_ref = auth_overlay
+
+    def _worker():
+        from backend_client import signup_user
+
+        ok, user, err = signup_user(first_name, last_name, email, password)
+
+        def _finish():
+            if ok:
+                close_auth_page()
+                disp = user.get("display_name") or first_name
+                set_logged_in_ui(disp, user.get("email") or email)
+                _show_global_alert_toast(f"Account created! Welcome, {disp}.", accent="#4ADE80", duration_ms=3600)
+            else:
+                if overlay_ref is not None and overlay_ref.winfo_exists():
+                    overlay_ref.show_error(err or "Could not create account.")
+
+        app.after(0, _finish)
+
+    threading.Thread(target=_worker, name="geno-auth-signup", daemon=True).start()
 
 
 def _handle_google_auth():
-    close_auth_page()
-    existing = user_input.get().strip()
-    name_to_show = existing if (existing and existing not in ("Visionary", "Enter your name...")) else "Google User"
-    set_logged_in_ui(name_to_show, "google@geno.app")
+    """Run real Desktop Google OAuth 2.0 (Loopback + PKCE) via Apps Script off the UI thread."""
+    global _google_auth_cancel_event
+    if _google_auth_cancel_event is not None:
+        _google_auth_cancel_event.set()
+    cancel_ev = threading.Event()
+    _google_auth_cancel_event = cancel_ev
+    overlay_ref = auth_overlay
+
+    def _worker():
+        from backend_client import authenticate_with_google
+
+        ok, user, err = authenticate_with_google(
+            cancel_event=cancel_ev,
+            timeout_sec=180.0,
+            open_browser=True,
+        )
+
+        def _finish():
+            global _google_auth_cancel_event
+            if _google_auth_cancel_event is cancel_ev:
+                _google_auth_cancel_event = None
+            if ok:
+                close_auth_page()
+                disp = user.get("display_name") or user.get("fname") or "Visionary"
+                set_logged_in_ui(disp, user.get("email") or "")
+                av_path = user.get("avatar_path") or ""
+                if av_path:
+                    new_av = make_circular_avatar(av_path, size=(60, 60))
+                    if new_av is not None:
+                        user_avatar_label.configure(image=new_av, text="")
+                        user_avatar_label._avatar_ref = new_av
+                        _save_pref_async("avatar_path", av_path)
+                if user.get("plan_key"):
+                    apply_selected_plan(user["plan_key"])
+                greeting = f"Account created! Welcome, {disp}." if user.get("is_new_user") else f"Welcome back, {disp}!"
+                _show_global_alert_toast(greeting, accent="#4ADE80", duration_ms=3600)
+            else:
+                if overlay_ref is not None and overlay_ref.winfo_exists():
+                    overlay_ref.show_error(err or "Google sign-in failed.")
+
+        app.after(0, _finish)
+
+    threading.Thread(target=_worker, name="geno-google-oauth", daemon=True).start()
 
 
 def _handle_forgot_password(email):
@@ -1179,12 +1260,16 @@ def _start_async_hydration(*, include_history: bool = True) -> None:
         name_val = ""
         avatar_pil = None
         sessions = None
+        auth_session = None
         db_ok = False
         try:
             from database import DatabaseManager, UserPreferenceManager
+            from backend_client import verify_auth_session
+
             if not DatabaseManager.is_connected():
                 DatabaseManager.connect()
             db_ok = True
+            auth_session = verify_auth_session()
             val = UserPreferenceManager.get_value("name", "")
             if val and val.strip() and val.strip() not in ("Visionary", "Enter your name..."):
                 name_val = val.strip()
@@ -1203,6 +1288,7 @@ def _start_async_hydration(*, include_history: bool = True) -> None:
                 "name": name_val,
                 "avatar_pil": avatar_pil,
                 "sessions": sessions,
+                "auth_session": auth_session,
             }
         )
 
@@ -1261,6 +1347,11 @@ def _apply_daemon_event(event: dict) -> None:
 
     if evt_type == "db_hydrated":
         DB_AVAILABLE = bool(event.get("db_ok"))
+        auth_sess = event.get("auth_session")
+        if isinstance(auth_sess, dict) and auth_sess.get("email") and current_user is None:
+            set_logged_in_ui(auth_sess.get("display_name") or "", auth_sess.get("email") or "")
+            if auth_sess.get("plan_key"):
+                apply_selected_plan(auth_sess["plan_key"])
         name_val = event.get("name") or ""
         if name_val:
             _cached_user_name = name_val
@@ -1360,12 +1451,22 @@ def _apply_daemon_event(event: dict) -> None:
         txt = (event.get("text") or "").strip()
         if txt:
             main_title.configure(text=fix_arabic(f'"{txt[:64]}"', max_line_chars=38))
-            sub_title.configure(text="Processing your request...")
+            sub_title.configure(text="Processing your request...", text_color="#6E6E77")
+    elif evt_type == "ai_error":
+        msg = (event.get("message") or "AI service configuration error.").strip()
+        _last_response_ts = time.monotonic()
+        set_status("waiting", preserve_recent_reply=True)
+        sub_title.configure(text=fix_arabic(msg[:160], max_line_chars=56), text_color="#FF6B6B")
+        _show_global_alert_toast(msg, accent="#FF5252", duration_ms=6500)
     elif evt_type == "response":
         txt = (event.get("text") or "").strip()
         if txt:
             _last_response_ts = time.monotonic()
-            sub_title.configure(text=fix_arabic(txt[:140], max_line_chars=56))
+            is_err = bool(event.get("error_code"))
+            sub_title.configure(
+                text=fix_arabic(txt[:160], max_line_chars=56),
+                text_color="#FF6B6B" if is_err else "#6E6E77",
+            )
     elif evt_type == "turn_completed":
         if "history" in pages and hasattr(pages["history"], "add_live_turn"):
             pages["history"].add_live_turn(
@@ -1400,6 +1501,69 @@ def _poll_daemon_events() -> None:
         processed += 1
     try:
         app.after(40, _poll_daemon_events)
+    except Exception:
+        pass
+
+
+_global_toast_frame = None
+_global_toast_timer = None
+
+
+def _show_global_alert_toast(message: str, accent: str = "#FF5252", duration_ms: int = 6500) -> None:
+    """Display a visible floating alert banner across any active tab in the GENO window."""
+    global _global_toast_frame, _global_toast_timer
+    try:
+        if _global_toast_timer is not None:
+            app.after_cancel(_global_toast_timer)
+            _global_toast_timer = None
+        if _global_toast_frame is not None and _global_toast_frame.winfo_exists():
+            _global_toast_frame.destroy()
+
+        _global_toast_frame = ctk.CTkFrame(
+            app,
+            fg_color="#1D1214",
+            border_width=1,
+            border_color=accent,
+            corner_radius=12,
+        )
+        ctk.CTkLabel(
+            _global_toast_frame,
+            text="⚠",
+            text_color=accent,
+            font=(FONT_UI, 14, "bold"),
+        ).pack(side="left", padx=(14, 8), pady=10)
+        ctk.CTkLabel(
+            _global_toast_frame,
+            text=fix_arabic(message, max_line_chars=66),
+            text_color="#F5F5F7",
+            font=(FONT_UI, 12, "bold"),
+            justify="right" if has_arabic(message) else "left",
+            wraplength=560,
+        ).pack(side="left", padx=(0, 14), pady=10)
+
+        def _dismiss():
+            global _global_toast_frame, _global_toast_timer
+            if _global_toast_frame is not None and _global_toast_frame.winfo_exists():
+                _global_toast_frame.destroy()
+            _global_toast_frame = None
+            _global_toast_timer = None
+
+        ctk.CTkButton(
+            _global_toast_frame,
+            text="✕",
+            width=26,
+            height=26,
+            corner_radius=13,
+            fg_color="transparent",
+            hover_color="#2D1B1E",
+            text_color="#A1A1AA",
+            font=(FONT_UI, 11, "bold"),
+            command=_dismiss,
+        ).pack(side="right", padx=(0, 8), pady=6)
+
+        _global_toast_frame.place(relx=0.5, rely=0.92, anchor="s")
+        _global_toast_frame.lift()
+        _global_toast_timer = app.after(duration_ms, _dismiss)
     except Exception:
         pass
 

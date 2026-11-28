@@ -353,6 +353,109 @@ class HistoryBackend:
 
 
 # ==============================================================================
+#  ULTRA-FAST NATIVE SCROLL CONTAINER & STYLED PILL BUTTON (ZERO CTk CANVAS LAG)
+# ==============================================================================
+class _FastScrollFrame(tk.Frame):
+    """High-FPS native Tk Canvas scroll container (zero CTkScrollableFrame overhead)."""
+
+    def __init__(self, master, bg: str = BG_PANEL, on_scroll_top=None, **kwargs):
+        super().__init__(master, bg=bg, bd=0, highlightthickness=0, **kwargs)
+        self._bg = bg
+        self._on_scroll_top = on_scroll_top
+        self._wheel_bound = False
+
+        self.canvas = tk.Canvas(self, bg=bg, bd=0, highlightthickness=0)
+        self.scrollbar = ctk.CTkScrollbar(
+            self,
+            orientation="vertical",
+            command=self._on_scrollbar,
+            width=12,
+            fg_color="transparent",
+            button_color="#2E2E35",
+            button_hover_color="#484852",
+        )
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+
+        self.scrollbar.pack(side="right", fill="y", padx=(2, 0))
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        self.inner = tk.Frame(self.canvas, bg=bg, bd=0, highlightthickness=0)
+        self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+
+        self.inner.bind("<Configure>", self._sync_scrollregion)
+        self.canvas.bind("<Configure>", self._sync_inner_width)
+        self.bind("<Enter>", self._bind_wheel)
+        self.bind("<Leave>", self._unbind_wheel)
+        self.scrollbar.bind("<ButtonRelease-1>", lambda _e: self._check_top())
+
+    def _on_scrollbar(self, *args):
+        self.canvas.yview(*args)
+        self._check_top()
+
+    def _sync_scrollregion(self, _event=None):
+        try:
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _sync_inner_width(self, event):
+        try:
+            self.canvas.itemconfigure(self._win_id, width=event.width)
+        except Exception:
+            pass
+
+    def _check_top(self):
+        if not callable(self._on_scroll_top):
+            return
+        try:
+            top, bottom = self.canvas.yview()
+            if top <= 0.02 and bottom < 1.0:
+                self._on_scroll_top()
+        except Exception:
+            pass
+
+    def _on_wheel(self, event):
+        try:
+            if getattr(event, "num", None) == 4:
+                self.canvas.yview_scroll(-3, "units")
+                self._check_top()
+            elif getattr(event, "num", None) == 5:
+                self.canvas.yview_scroll(3, "units")
+            else:
+                delta = getattr(event, "delta", 0)
+                if delta:
+                    step = -1 if delta > 0 else 1
+                    self.canvas.yview_scroll(step * 3, "units")
+                    if delta > 0:
+                        self._check_top()
+        except Exception:
+            pass
+
+    def _bind_wheel(self, _event=None):
+        if self._wheel_bound:
+            return
+        self._wheel_bound = True
+        self.canvas.bind_all("<Button-4>", self._on_wheel)
+        self.canvas.bind_all("<Button-5>", self._on_wheel)
+        self.canvas.bind_all("<MouseWheel>", self._on_wheel)
+
+    def _unbind_wheel(self, _event=None):
+        if not self._wheel_bound:
+            return
+        self._wheel_bound = False
+        try:
+            self.canvas.unbind_all("<Button-4>")
+            self.canvas.unbind_all("<Button-5>")
+            self.canvas.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
+
+    def destroy(self):
+        self._unbind_wheel()
+        super().destroy()
+
+
+# ==============================================================================
 #  MAIN HISTORY PAGE (EMBEDDABLE CTkFrame FOR HOME / SETTINGS)
 # ==============================================================================
 class HistoryPage(ctk.CTkFrame):
@@ -400,14 +503,28 @@ class HistoryPage(ctk.CTkFrame):
         self._first_msg_widget = None
         self._rendered_start_idx = 0
         self._dynamic_wrap_labels = []  # list of (label, kind) where kind in ('user', 'geno', 'trace')
+        self._session_cards = {}  # {session_id: (card, inner, title_lbl, sub_lbl, group_key)}
+        self._group_headers = {}  # {group_key: header_label}
+        self._session_views = {}  # {session_id: {"frame", "load_bar", "load_more_btn", "first_msg_widget", "start_idx"}}
+        self._active_view_frame = None
         self._resize_job = None
 
         self._build_layout()
         self._refresh_all()
 
+    def _clear_cached_session_views(self):
+        for entry in self._session_views.values():
+            frm = entry.get("frame")
+            if frm is not None and frm.winfo_exists():
+                frm.destroy()
+        self._session_views = {}
+        self._active_view_frame = None
+        self._dynamic_wrap_labels = []
+
     def set_sessions_data(self, sessions):
         """Apply sessions loaded asynchronously on a background thread (runs on Tk main thread)."""
         self._is_loading = False
+        self._clear_cached_session_views()
         self.backend.sessions = list(sessions or [])
         if self.backend.sessions and (
             self.selected_session_id is None
@@ -494,12 +611,28 @@ class HistoryPage(ctk.CTkFrame):
             sid = sess["id"]
             self._visible_counts[sid] = self._visible_counts.get(sid, self.PAGE_SIZE) + 1
             idx = len(sess["messages"]) - 1
-            card = self._create_message_pair(self._msg_scroll, sid, idx, msg)
+            view = self._session_views.get(sid)
+            target_parent = view["frame"] if (view and view["frame"].winfo_exists()) else self._msg_scroll.inner
+            card = self._create_message_pair(target_parent, sid, idx, msg)
+            if view is not None and view.get("first_msg_widget") is None:
+                view["first_msg_widget"] = card
             if self._first_msg_widget is None:
                 self._first_msg_widget = card
-            self._render_sessions_list()
+            if sid in self._session_cards:
+                _c, _in, _tl, s_lbl, _grp = self._session_cards[sid]
+                if s_lbl.winfo_exists():
+                    cnt = len(sess["messages"])
+                    s_lbl.configure(text=f"{cnt} task{'s' if cnt != 1 else ''} · {sess['time']}")
+                if hasattr(self, "_detail_date_lbl") and self._detail_date_lbl.winfo_exists():
+                    self._detail_date_lbl.configure(text=sess["date_label"])
+            else:
+                self._render_sessions_list()
             self.after(20, self._scroll_messages_to_bottom)
         else:
+            if today_sessions and today_sessions[0]["id"] in self._session_views:
+                old_v = self._session_views.pop(today_sessions[0]["id"], None)
+                if old_v and old_v["frame"].winfo_exists():
+                    old_v["frame"].destroy()
             self._dirty_render = False
             self._refresh_all()
 
@@ -539,33 +672,32 @@ class HistoryPage(ctk.CTkFrame):
     def _build_layout(self):
         # الحاوية الرئيسية
         self.container = ctk.CTkFrame(self, fg_color="transparent")
-        self.container.pack(fill="both", expand=True, padx=28, pady=(18, 20))
+        self.container.pack(fill="both", expand=True, padx=24, pady=(16, 18))
         self.container.grid_rowconfigure(1, weight=1)
-        self.container.grid_columnconfigure(0, weight=0)
-        self.container.grid_columnconfigure(1, weight=1)
+        self.container.grid_columnconfigure(0, weight=28, uniform="hist_split", minsize=200)
+        self.container.grid_columnconfigure(1, weight=72, uniform="hist_split")
 
         # 1) TOP HEADER
         self._build_header()
 
-        # 2) LEFT SIDEBAR PANEL (Search + Sessions List)
+        # 2) LEFT SIDEBAR PANEL (~28-30% width so right chat thread gets ~70-72%)
         self.left_panel = ctk.CTkFrame(
             self.container,
-            width=275,
             fg_color=BG_PANEL,
             border_width=1,
             border_color=BORDER_SUBTLE,
             corner_radius=16,
         )
-        self.left_panel.grid(row=1, column=0, sticky="nsew", padx=(0, 16))
-        self.left_panel.grid_propagate(False)
+        self.left_panel.grid(row=1, column=0, sticky="nsew", padx=(0, 12))
+        self.left_panel.pack_propagate(False)
 
         # Search Input Box
         search_wrap = ctk.CTkFrame(self.left_panel, fg_color="transparent")
-        search_wrap.pack(fill="x", padx=14, pady=(14, 10))
+        search_wrap.pack(fill="x", padx=10, pady=(12, 8))
 
         self.search_entry = ctk.CTkEntry(
             search_wrap,
-            height=40,
+            height=36,
             corner_radius=10,
             fg_color=BG_INPUT,
             border_width=1,
@@ -573,24 +705,18 @@ class HistoryPage(ctk.CTkFrame):
             text_color=TEXT_PRIMARY,
             placeholder_text="Search sessions",
             placeholder_text_color=TEXT_MUTED,
-            font=(FONT_FAMILY, 13),
+            font=(FONT_FAMILY, 12),
         )
         self.search_entry.pack(fill="x")
         self.search_entry.bind("<FocusIn>", lambda _e: self.search_entry.configure(border_color=ACCENT_RED))
         self.search_entry.bind("<FocusOut>", lambda _e: self.search_entry.configure(border_color=BORDER_SUBTLE))
         self.search_entry.bind("<KeyRelease>", lambda _e: self._render_sessions_list())
 
-        # Scrollable Sessions List
-        self.sessions_scroll = ctk.CTkScrollableFrame(
-            self.left_panel,
-            fg_color="transparent",
-            scrollbar_button_color="#2E2E35",
-            scrollbar_button_hover_color="#484852",
-            corner_radius=0,
-        )
-        self.sessions_scroll.pack(fill="both", expand=True, padx=8, pady=(0, 10))
+        # Scrollable Sessions List (Native high-FPS scroll frame)
+        self.sessions_scroll = _FastScrollFrame(self.left_panel, bg=BG_PANEL)
+        self.sessions_scroll.pack(fill="both", expand=True, padx=6, pady=(0, 10))
 
-        # 3) RIGHT PANEL (Active Session Thread)
+        # 3) RIGHT PANEL (Active Session Thread — persistent shell + per-session view cache)
         self.right_panel = ctk.CTkFrame(
             self.container,
             fg_color=BG_PANEL,
@@ -603,16 +729,78 @@ class HistoryPage(ctk.CTkFrame):
         self.right_panel.grid_columnconfigure(0, weight=1)
         self.right_panel.bind("<Configure>", self._on_right_panel_resize, add="+")
 
+        self._detail_top_bar = tk.Frame(self.right_panel, bg=BG_PANEL, bd=0, highlightthickness=0)
+        self._detail_top_bar.grid(row=0, column=0, sticky="ew", padx=22, pady=(18, 12))
+
+        title_box = tk.Frame(self._detail_top_bar, bg=BG_PANEL, bd=0, highlightthickness=0)
+        title_box.pack(side="left")
+
+        self._detail_title_lbl = ctk.CTkLabel(
+            title_box,
+            text="",
+            font=(FONT_FAMILY, 17, "bold"),
+            text_color=TEXT_PRIMARY,
+        )
+        self._detail_title_lbl.pack(anchor="w")
+
+        self._detail_date_lbl = ctk.CTkLabel(
+            title_box,
+            text="",
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+        )
+        self._detail_date_lbl.pack(anchor="w", pady=(2, 0))
+
+        self._detail_delete_btn = ctk.CTkButton(
+            self._detail_top_bar,
+            text="Delete session",
+            width=112,
+            height=34,
+            corner_radius=17,
+            fg_color=BG_BTN,
+            hover_color="#2E1517",
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            font=(FONT_FAMILY, 12, "bold"),
+            command=lambda: self._handle_delete_session(self.selected_session_id)
+            if self.selected_session_id
+            else None,
+        )
+        self._detail_delete_btn.pack(side="right")
+
+        self._detail_divider = tk.Frame(self.right_panel, height=1, bg="#1E1E24", bd=0, highlightthickness=0)
+        self._detail_divider.grid(row=0, column=0, sticky="sew", padx=20)
+
+        self._msg_scroll = _FastScrollFrame(
+            self.right_panel,
+            bg=BG_PANEL,
+            on_scroll_top=lambda: self._maybe_autoload_older_on_scroll_up(self._rendered_session_id)
+            if self._rendered_session_id
+            else None,
+        )
+        self._msg_scroll.grid(row=1, column=0, sticky="nsew", padx=14, pady=(10, 14))
+
+        self._empty_detail_lbl = tk.Label(
+            self.right_panel,
+            text="Select a session to read it.",
+            font=(FONT_FAMILY, 12),
+            fg=TEXT_SECONDARY,
+            bg=BG_PANEL,
+            bd=0,
+            highlightthickness=0,
+        )
+
     def _compute_wrap_widths(self):
         try:
             w = self.right_panel.winfo_width()
         except Exception:
             w = 0
         if w < 300:
-            w = 680
-        user_w = max(320, min(780, int(w * 0.62)))
-        geno_w = max(360, min(860, int(w * 0.72)))
-        trace_w = max(340, min(820, geno_w - 28))
+            w = 740
+        user_w = max(340, min(860, int(w * 0.68)))
+        geno_w = max(380, min(960, int(w * 0.78)))
+        trace_w = max(360, min(920, geno_w - 28))
         return user_w, geno_w, trace_w
 
     def _on_right_panel_resize(self, _event=None):
@@ -703,16 +891,22 @@ class HistoryPage(ctk.CTkFrame):
         return filtered
 
     def _render_sessions_list(self):
-        for w in self.sessions_scroll.winfo_children():
+        parent = self.sessions_scroll.inner
+        for w in parent.winfo_children():
             w.destroy()
+        self._session_cards = {}
+        self._group_headers = {}
 
         sessions = self._get_filtered_sessions()
         if not sessions:
-            ctk.CTkLabel(
-                self.sessions_scroll,
+            tk.Label(
+                parent,
                 text="Loading history..." if self._is_loading else "No sessions found.",
-                font=(FONT_FAMILY, 13),
-                text_color=TEXT_SECONDARY,
+                font=(FONT_FAMILY, 11),
+                fg=TEXT_SECONDARY,
+                bg=BG_PANEL,
+                bd=0,
+                highlightthickness=0,
             ).pack(pady=42)
             return
 
@@ -723,39 +917,59 @@ class HistoryPage(ctk.CTkFrame):
             grouped.setdefault(grp, []).append(s)
 
         for grp_name, items in grouped.items():
-            ctk.CTkLabel(
-                self.sessions_scroll,
+            hdr_lbl = tk.Label(
+                parent,
                 text="  ".join(list(grp_name)),
-                font=(FONT_FAMILY, 9, "bold"),
-                text_color=TEXT_MUTED,
-            ).pack(anchor="w", padx=10, pady=(10, 6))
+                font=(FONT_FAMILY, 8, "bold"),
+                fg=TEXT_MUTED,
+                bg=BG_PANEL,
+                bd=0,
+                highlightthickness=0,
+            )
+            hdr_lbl.pack(anchor="w", padx=10, pady=(10, 6))
+            self._group_headers[grp_name] = hdr_lbl
 
             for sess in items:
-                self._create_session_item_card(sess)
+                self._create_session_item_card(sess, grp_name)
 
-    def _create_session_item_card(self, sess):
+    def _update_session_selection_visuals(self, old_sid, new_sid):
+        """Recolor only the 2 affected rounded session cards in-place (zero rebuild!)."""
+        for sid, is_sel in ((old_sid, False), (new_sid, True)):
+            if sid and sid in self._session_cards:
+                card, _inner, _t_lbl, _s_lbl, _grp = self._session_cards[sid]
+                if not card.winfo_exists():
+                    continue
+                card.configure(
+                    fg_color=BG_CARD_ACTIVE if is_sel else BG_CARD,
+                    border_color=BORDER_ACTIVE if is_sel else BORDER_SUBTLE,
+                )
+
+    def _create_session_item_card(self, sess, grp_name="EARLIER"):
+        parent = self.sessions_scroll.inner
         is_selected = sess["id"] == self.selected_session_id
+
         card = ctk.CTkFrame(
-            self.sessions_scroll,
+            parent,
             fg_color=BG_CARD_ACTIVE if is_selected else BG_CARD,
             border_width=1,
             border_color=BORDER_ACTIVE if is_selected else BORDER_SUBTLE,
             corner_radius=12,
             cursor="hand2",
         )
-        card.pack(fill="x", padx=6, pady=4)
+        card.pack(fill="x", padx=4, pady=4)
 
         inner = ctk.CTkFrame(card, fg_color="transparent")
-        inner.pack(fill="x", padx=14, pady=12)
+        inner.pack(fill="x", padx=11, pady=10)
 
+        is_ar = has_arabic(sess["title"])
         t_lbl = ctk.CTkLabel(
             inner,
-            text=fix_arabic(sess["title"], max_line_chars=28),
-            font=(FONT_FAMILY, 13, "bold"),
+            text=fix_arabic(sess["title"], max_line_chars=21),
+            font=(FONT_FAMILY, 12, "bold"),
             text_color=TEXT_PRIMARY,
-            anchor="e" if has_arabic(sess["title"]) else "w",
+            anchor="e" if is_ar else "w",
         )
-        t_lbl.pack(anchor="w")
+        t_lbl.pack(anchor="e" if is_ar else "w", fill="x")
 
         count = len(sess["messages"])
         sub_txt = f"{count} task{'s' if count != 1 else ''} · {sess['time']}"
@@ -768,16 +982,22 @@ class HistoryPage(ctk.CTkFrame):
         )
         s_lbl.pack(anchor="w", pady=(3, 0))
 
-        def on_select(_e, sid=sess["id"]):
-            self.selected_session_id = sid
-            self._refresh_all()
+        self._session_cards[sess["id"]] = (card, inner, t_lbl, s_lbl, grp_name)
 
-        def on_enter(_e):
-            if sess["id"] != self.selected_session_id:
+        def on_select(_e, sid=sess["id"]):
+            if sid == self.selected_session_id:
+                return
+            old_sid = self.selected_session_id
+            self.selected_session_id = sid
+            self._update_session_selection_visuals(old_sid, sid)
+            self._render_detail_panel(scroll_to_bottom=True)
+
+        def on_enter(_e, sid=sess["id"]):
+            if sid != self.selected_session_id:
                 card.configure(border_color="#482426")
 
-        def on_leave(_e):
-            if sess["id"] != self.selected_session_id:
+        def on_leave(_e, sid=sess["id"]):
+            if sid != self.selected_session_id:
                 card.configure(border_color=BORDER_SUBTLE)
 
         for w in (card, inner, t_lbl, s_lbl):
@@ -786,14 +1006,14 @@ class HistoryPage(ctk.CTkFrame):
             w.bind("<Leave>", on_leave)
 
     # ==========================================================================
-    #  RENDER RIGHT SESSION DETAIL VIEW (BOTTOM-ANCHORED + LAZY 10-MSG PAGINATION)
+    #  RENDER RIGHT SESSION DETAIL VIEW (CACHED PER SESSION + 10-MSG PAGINATION)
     # ==========================================================================
     def _scroll_messages_to_bottom(self):
         if self._msg_scroll is None or not self._msg_scroll.winfo_exists():
             return
         try:
             self._msg_scroll.update_idletasks()
-            self._msg_scroll._parent_canvas.yview_moveto(1.0)
+            self._msg_scroll.canvas.yview_moveto(1.0)
         except Exception:
             pass
 
@@ -802,7 +1022,7 @@ class HistoryPage(ctk.CTkFrame):
             return
         try:
             self._msg_scroll.update_idletasks()
-            self._msg_scroll._parent_canvas.yview_moveto(max(0.0, min(1.0, fraction)))
+            self._msg_scroll.canvas.yview_moveto(max(0.0, min(1.0, fraction)))
         except Exception:
             pass
 
@@ -832,16 +1052,18 @@ class HistoryPage(ctk.CTkFrame):
         self._loading_older = True
         try:
             new_start = max(0, old_start - self.PAGE_SIZE)
-            canvas = self._msg_scroll._parent_canvas
+            canvas = self._msg_scroll.canvas
             self._msg_scroll.update_idletasks()
             old_bbox = canvas.bbox("all")
             old_h = (old_bbox[3] - old_bbox[1]) if old_bbox else 1
 
             anchor = self._first_msg_widget
+            view = self._session_views.get(session_id)
+            target_parent = view["frame"] if (view and view["frame"].winfo_exists()) else self._msg_scroll.inner
             first_added = None
             for idx in range(new_start, old_start):
                 card = self._create_message_pair(
-                    self._msg_scroll,
+                    target_parent,
                     session_id,
                     idx,
                     all_messages[idx],
@@ -867,6 +1089,12 @@ class HistoryPage(ctk.CTkFrame):
                     text=f"↑ Load {next_batch} older message{'s' if next_batch != 1 else ''} ({new_start} remaining)"
                 )
 
+            if view is not None:
+                view["first_msg_widget"] = self._first_msg_widget
+                view["start_idx"] = self._rendered_start_idx
+                view["load_bar"] = self._load_bar
+                view["load_more_btn"] = self._load_more_btn
+
             # Keep user anchored at their current reading position
             def _keep_pos():
                 try:
@@ -879,9 +1107,9 @@ class HistoryPage(ctk.CTkFrame):
                 except Exception:
                     pass
 
-            self.after(15, _keep_pos)
+            self.after(10, _keep_pos)
         finally:
-            self.after(120, lambda: setattr(self, "_loading_older", False))
+            self.after(100, lambda: setattr(self, "_loading_older", False))
 
     def _maybe_autoload_older_on_scroll_up(self, session_id: str):
         if self._loading_older or self._rendered_start_idx <= 0:
@@ -889,104 +1117,84 @@ class HistoryPage(ctk.CTkFrame):
         if self._msg_scroll is None or not self._msg_scroll.winfo_exists():
             return
         try:
-            top_frac, _bottom_frac = self._msg_scroll._parent_canvas.yview()
+            top_frac, _bottom_frac = self._msg_scroll.canvas.yview()
             if top_frac <= 0.02:
                 self._load_older_messages(session_id)
         except Exception:
             pass
 
     def _render_detail_panel(self, *, scroll_to_bottom: bool = True, preserve_scroll_fraction=None):
-        for w in self.right_panel.winfo_children():
-            w.destroy()
-
-        self._dynamic_wrap_labels = []
-        self._load_bar = None
-        self._load_more_btn = None
-        self._first_msg_widget = None
-        self._rendered_start_idx = 0
-
         active_sess = next(
             (s for s in self.backend.sessions if s["id"] == self.selected_session_id),
             None,
         )
 
+        # Hide currently displayed session frame without destroying it (instant back/forth!)
+        if self._active_view_frame is not None and self._active_view_frame.winfo_exists():
+            self._active_view_frame.pack_forget()
+        self._active_view_frame = None
+
         if not active_sess:
-            self._msg_scroll = None
             self._rendered_session_id = None
-            empty_wrap = ctk.CTkFrame(self.right_panel, fg_color="transparent")
-            empty_wrap.place(relx=0.5, rely=0.5, anchor="center")
-            ctk.CTkLabel(
-                empty_wrap,
-                text="Loading sessions..." if self._is_loading else "Select a session to read it.",
-                font=(FONT_FAMILY, 14),
-                text_color=TEXT_SECONDARY,
-            ).pack()
+            self._load_bar = None
+            self._load_more_btn = None
+            self._first_msg_widget = None
+            self._rendered_start_idx = 0
+            self._detail_top_bar.grid_remove()
+            self._detail_divider.grid_remove()
+            self._msg_scroll.grid_remove()
+            self._empty_detail_lbl.configure(
+                text="Loading sessions..." if self._is_loading else "Select a session to read it."
+            )
+            self._empty_detail_lbl.place(relx=0.5, rely=0.5, anchor="center")
             return
 
-        # --- Top Bar inside Right Panel ---
-        top_bar = ctk.CTkFrame(self.right_panel, fg_color="transparent")
-        top_bar.grid(row=0, column=0, sticky="ew", padx=22, pady=(18, 12))
+        self._empty_detail_lbl.place_forget()
+        self._detail_top_bar.grid()
+        self._detail_divider.grid()
+        self._msg_scroll.grid()
 
-        title_box = ctk.CTkFrame(top_bar, fg_color="transparent")
-        title_box.pack(side="left")
+        sid = active_sess["id"]
+        self._detail_title_lbl.configure(text=fix_arabic(active_sess["title"], max_line_chars=44))
+        self._detail_date_lbl.configure(text=active_sess["date_label"])
+        self._rendered_session_id = sid
 
-        ctk.CTkLabel(
-            title_box,
-            text=fix_arabic(active_sess["title"], max_line_chars=44),
-            font=(FONT_FAMILY, 17, "bold"),
-            text_color=TEXT_PRIMARY,
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            title_box,
-            text=active_sess["date_label"],
-            font=(FONT_FAMILY, 11),
-            text_color=TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(2, 0))
+        # Reuse cached session frame immediately if already built (< 0.2ms, zero re-render!)
+        cached = self._session_views.get(sid)
+        if cached is not None and cached["frame"].winfo_exists():
+            cached["frame"].pack(fill="x", expand=True)
+            self._active_view_frame = cached["frame"]
+            self._load_bar = cached["load_bar"]
+            self._load_more_btn = cached["load_more_btn"]
+            self._first_msg_widget = cached["first_msg_widget"]
+            self._rendered_start_idx = cached["start_idx"]
+            if preserve_scroll_fraction is not None:
+                self.after(10, lambda f=preserve_scroll_fraction: self._scroll_messages_to_fraction(f))
+            elif scroll_to_bottom:
+                self.after(10, self._scroll_messages_to_bottom)
+            return
 
-        ctk.CTkButton(
-            top_bar,
-            text="Delete session",
-            width=112,
-            height=34,
-            corner_radius=17,
-            fg_color=BG_BTN,
-            hover_color="#2E1517",
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            text_color=TEXT_PRIMARY,
-            font=(FONT_FAMILY, 12, "bold"),
-            command=lambda sid=active_sess["id"]: self._handle_delete_session(sid),
-        ).pack(side="right")
+        # Build this session's frame ONCE and cache it
+        sess_frame = tk.Frame(self._msg_scroll.inner, bg=BG_PANEL, bd=0, highlightthickness=0)
+        sess_frame.pack(fill="x", expand=True)
+        self._active_view_frame = sess_frame
 
-        # Subtle Divider
-        tk.Frame(self.right_panel, height=1, bg="#1E1E24", bd=0, highlightthickness=0).grid(
-            row=0, column=0, sticky="sew", padx=20
-        )
-
-        # --- Scrollable Messages Area ---
-        msg_scroll = ctk.CTkScrollableFrame(
-            self.right_panel,
-            fg_color=BG_PANEL,
-            scrollbar_button_color="#2E2E35",
-            scrollbar_button_hover_color="#484852",
-            corner_radius=0,
-        )
-        msg_scroll.grid(row=1, column=0, sticky="nsew", padx=14, pady=(10, 14))
-        self._msg_scroll = msg_scroll
-        self._rendered_session_id = active_sess["id"]
+        self._load_bar = None
+        self._load_more_btn = None
+        self._first_msg_widget = None
 
         all_messages = active_sess["messages"]
         total = len(all_messages)
-        visible_count = self._visible_counts.get(active_sess["id"], self.PAGE_SIZE)
+        visible_count = self._visible_counts.get(sid, self.PAGE_SIZE)
         visible_count = min(max(visible_count, self.PAGE_SIZE), total) if total > 0 else 0
-        self._visible_counts[active_sess["id"]] = visible_count
+        self._visible_counts[sid] = visible_count
         start_idx = max(0, total - visible_count)
         self._rendered_start_idx = start_idx
 
         if start_idx > 0:
             remaining = start_idx
             next_batch = min(self.PAGE_SIZE, remaining)
-            load_bar = tk.Frame(msg_scroll, bg=BG_PANEL, bd=0, highlightthickness=0)
+            load_bar = tk.Frame(sess_frame, bg=BG_PANEL, bd=0, highlightthickness=0)
             load_bar.pack(fill="x", pady=(4, 10))
             load_btn = ctk.CTkButton(
                 load_bar,
@@ -999,58 +1207,41 @@ class HistoryPage(ctk.CTkFrame):
                 border_color=BORDER_SUBTLE,
                 text_color=TEXT_SECONDARY,
                 font=(FONT_FAMILY, 11, "bold"),
-                command=lambda sid=active_sess["id"]: self._load_older_messages(sid),
+                command=lambda s=sid: self._load_older_messages(s),
             )
             load_btn.pack(anchor="center")
             self._load_bar = load_bar
             self._load_more_btn = load_btn
 
-            # Auto-load older messages smoothly when the user scrolls up to the top
-            try:
-                canvas = msg_scroll._parent_canvas
-                sid = active_sess["id"]
-                canvas.bind(
-                    "<Button-4>",
-                    lambda _e, s=sid: self.after(60, lambda: self._maybe_autoload_older_on_scroll_up(s)),
-                    add="+",
-                )
-                canvas.bind(
-                    "<MouseWheel>",
-                    lambda e, s=sid: self.after(60, lambda: self._maybe_autoload_older_on_scroll_up(s))
-                    if getattr(e, "delta", 0) > 0
-                    else None,
-                    add="+",
-                )
-                if hasattr(msg_scroll, "_scrollbar"):
-                    msg_scroll._scrollbar.bind(
-                        "<ButtonRelease-1>",
-                        lambda _e, s=sid: self.after(60, lambda: self._maybe_autoload_older_on_scroll_up(s)),
-                        add="+",
-                    )
-            except Exception:
-                pass
-
         for offset, msg in enumerate(all_messages[start_idx:]):
-            card = self._create_message_pair(msg_scroll, active_sess["id"], start_idx + offset, msg)
+            card = self._create_message_pair(sess_frame, sid, start_idx + offset, msg)
             if self._first_msg_widget is None:
                 self._first_msg_widget = card
 
+        self._session_views[sid] = {
+            "frame": sess_frame,
+            "load_bar": self._load_bar,
+            "load_more_btn": self._load_more_btn,
+            "first_msg_widget": self._first_msg_widget,
+            "start_idx": self._rendered_start_idx,
+        }
+
         if preserve_scroll_fraction is not None:
-            self.after(20, lambda f=preserve_scroll_fraction: self._scroll_messages_to_fraction(f))
+            self.after(15, lambda f=preserve_scroll_fraction: self._scroll_messages_to_fraction(f))
         elif scroll_to_bottom:
-            self.after(20, self._scroll_messages_to_bottom)
+            self.after(15, self._scroll_messages_to_bottom)
 
     def _create_message_pair(self, parent, sess_id, idx, msg, before=None):
-        user_wrap, geno_wrap, trace_wrap = self._compute_wrap_widths()
+        """Original rounded GENO message bubble pair with in-place steps toggle & responsive wrap."""
+        user_wrap, geno_wrap, _trace_wrap = self._compute_wrap_widths()
 
-        # Lightweight native tk.Frame wrappers (~5x faster than nested CTkFrame canvases)
         pair_wrap = tk.Frame(parent, bg=BG_PANEL, bd=0, highlightthickness=0)
         if before is not None and before.winfo_exists():
             pair_wrap.pack(fill="x", padx=8, pady=(6, 14), before=before)
         else:
             pair_wrap.pack(fill="x", padx=8, pady=(6, 14))
 
-        # 1) USER BUBBLE (RIGHT-ALIGNED)
+        # 1) USER BUBBLE (RIGHT-ALIGNED, ROUNDED)
         user_row = tk.Frame(pair_wrap, bg=BG_PANEL, bd=0, highlightthickness=0)
         user_row.pack(fill="x", pady=(0, 10))
 
@@ -1063,36 +1254,34 @@ class HistoryPage(ctk.CTkFrame):
         )
         user_card.pack(side="right", anchor="e")
 
-        u_inner = tk.Frame(user_card, bg=BG_CARD, bd=0, highlightthickness=0)
+        u_inner = ctk.CTkFrame(user_card, fg_color="transparent")
         u_inner.pack(padx=16, pady=12)
 
-        tk.Label(
+        ctk.CTkLabel(
             u_inner,
             text=f"Y O U   S A I D  ·  {msg['time']}",
-            font=(FONT_FAMILY, 8, "bold"),
-            fg=ACCENT_RED,
-            bg=BG_CARD,
-            bd=0,
-            highlightthickness=0,
+            font=(FONT_FAMILY, 9, "bold"),
+            text_color=ACCENT_RED,
         ).pack(anchor="w")
 
         is_user_ar = has_arabic(msg["you_said"])
-        user_lbl = tk.Label(
+        user_txt = msg.get("_shaped_you")
+        if user_txt is None:
+            user_txt = fix_arabic(f'"{msg["you_said"]}"', max_line_chars=max(46, user_wrap // 9))
+            msg["_shaped_you"] = user_txt
+        user_lbl = ctk.CTkLabel(
             u_inner,
-            text=fix_arabic(f'"{msg["you_said"]}"', max_line_chars=max(46, user_wrap // 9)),
-            font=(FONT_FAMILY, 11, "bold"),
-            fg=TEXT_PRIMARY,
-            bg=BG_CARD,
+            text=user_txt,
+            font=(FONT_FAMILY, 13, "bold"),
+            text_color=TEXT_PRIMARY,
             wraplength=user_wrap if not is_user_ar else 0,
             justify="right" if is_user_ar else "left",
-            bd=0,
-            highlightthickness=0,
         )
         user_lbl.pack(anchor="e" if is_user_ar else "w", pady=(4, 0))
         if not is_user_ar:
             self._dynamic_wrap_labels.append((user_lbl, "user"))
 
-        # 2) GENO RESPONSE BUBBLE (LEFT-ALIGNED)
+        # 2) GENO RESPONSE BUBBLE (LEFT-ALIGNED, ROUNDED)
         geno_row = tk.Frame(pair_wrap, bg=BG_PANEL, bd=0, highlightthickness=0)
         geno_row.pack(fill="x")
 
@@ -1112,37 +1301,35 @@ class HistoryPage(ctk.CTkFrame):
         )
         geno_card.pack(side="left", anchor="w")
 
-        g_inner = tk.Frame(geno_card, bg=card_bg, bd=0, highlightthickness=0)
+        g_inner = ctk.CTkFrame(geno_card, fg_color="transparent")
         g_inner.pack(padx=18, pady=14)
 
-        tk.Label(
+        ctk.CTkLabel(
             g_inner,
             text=f"G E N O  ·  {status_word}  ·  {model_spaced}",
-            font=(FONT_FAMILY, 8, "bold"),
-            fg=badge_color,
-            bg=card_bg,
-            bd=0,
-            highlightthickness=0,
+            font=(FONT_FAMILY, 9, "bold"),
+            text_color=badge_color,
         ).pack(anchor="w")
 
         is_reply_ar = has_arabic(msg["reply"])
-        reply_lbl = tk.Label(
+        reply_txt = msg.get("_shaped_reply")
+        if reply_txt is None:
+            reply_txt = fix_arabic(msg["reply"], max_line_chars=max(52, geno_wrap // 9))
+            msg["_shaped_reply"] = reply_txt
+        reply_lbl = ctk.CTkLabel(
             g_inner,
-            text=fix_arabic(msg["reply"], max_line_chars=max(52, geno_wrap // 9)),
-            font=(FONT_FAMILY, 11),
-            fg=TEXT_PRIMARY,
-            bg=card_bg,
+            text=reply_txt,
+            font=(FONT_FAMILY, 13),
+            text_color=TEXT_PRIMARY,
             wraplength=geno_wrap if not is_reply_ar else 0,
             justify="right" if is_reply_ar else "left",
-            bd=0,
-            highlightthickness=0,
         )
         reply_lbl.pack(anchor="e" if is_reply_ar else "w", pady=(6, 12))
         if not is_reply_ar:
             self._dynamic_wrap_labels.append((reply_lbl, "geno"))
 
-        # Action Buttons Row ("How it was done" & "Run again")
-        actions = tk.Frame(g_inner, bg=card_bg, bd=0, highlightthickness=0)
+        # Action Buttons Row ("How it was done" & "Run again" — original rounded pills)
+        actions = ctk.CTkFrame(g_inner, fg_color="transparent")
         actions.pack(anchor="w")
 
         step_key = (sess_id, idx)
@@ -1150,25 +1337,21 @@ class HistoryPage(ctk.CTkFrame):
 
         def _build_trace_box():
             t_wrap = self._compute_wrap_widths()[2]
-            box = tk.Frame(
+            box = ctk.CTkFrame(
                 g_inner,
-                bg="#0C0D0F",
-                highlightbackground="#272930",
-                highlightthickness=1,
-                bd=0,
+                fg_color="#0C0D0F",
+                border_width=1,
+                border_color="#272930",
+                corner_radius=10,
             )
             box.pack(fill="x", pady=(10, 0))
-            t_lbl = tk.Label(
+            t_lbl = ctk.CTkLabel(
                 box,
                 text=msg.get("how_it_was_done", "Executed via GENO voice pipeline."),
-                font=(FONT_MONO, 10),
-                fg="#B8BCC8",
-                bg="#0C0D0F",
+                font=(FONT_MONO, 11),
+                text_color="#B8BCC8",
                 wraplength=t_wrap,
                 justify="left",
-                anchor="w",
-                bd=0,
-                highlightthickness=0,
             )
             t_lbl.pack(anchor="w", padx=12, pady=10)
             self._dynamic_wrap_labels.append((t_lbl, "trace"))
@@ -1232,7 +1415,7 @@ class HistoryPage(ctk.CTkFrame):
         cur_frac = None
         if self._msg_scroll is not None and self._msg_scroll.winfo_exists():
             try:
-                cur_frac = self._msg_scroll._parent_canvas.yview()[0]
+                cur_frac = self._msg_scroll.canvas.yview()[0]
             except Exception:
                 cur_frac = None
         if step_key in self.expanded_steps:
@@ -1247,17 +1430,74 @@ class HistoryPage(ctk.CTkFrame):
         self.show_toast(f'Re-running command: "{command_text}"', accent=TEXT_DONE)
 
     def _handle_delete_session(self, session_id: str):
-        self.backend.delete_session(session_id)
-        if self.selected_session_id == session_id:
-            self.selected_session_id = (
-                self.backend.sessions[0]["id"] if self.backend.sessions else None
-            )
-        self._refresh_all()
+        """Surgically remove ONLY the deleted session card & cached view without full re-render."""
+        import threading
+
+        target = next((s for s in self.backend.sessions if s["id"] == session_id), None)
+        msg_ids = [
+            int(m["id"]) for m in (target.get("messages", []) if target else [])
+            if m.get("id") is not None
+        ]
+        # Update in-memory list immediately
+        self.backend.sessions = [s for s in self.backend.sessions if s["id"] != session_id]
+
+        # Persist SQLite deletion off the Tk main thread
+        def _db_del():
+            try:
+                from database.db_manager import DatabaseManager
+                from database.history import HistoryManager
+
+                if DatabaseManager.is_connected():
+                    for mid in msg_ids:
+                        HistoryManager.delete_message(mid)
+            except Exception:
+                pass
+            self.backend.save()
+
+        threading.Thread(target=_db_del, name="geno-del-session", daemon=True).start()
+
+        # Remove ONLY that single card from left sidebar
+        removed_group = None
+        if session_id in self._session_cards:
+            card, _in, _tl, _sl, removed_group = self._session_cards.pop(session_id)
+            if card.winfo_exists():
+                card.destroy()
+        if removed_group and not any(g == removed_group for (*_, g) in self._session_cards.values()):
+            hdr = self._group_headers.pop(removed_group, None)
+            if hdr is not None and hdr.winfo_exists():
+                hdr.destroy()
+
+        # Destroy ONLY that deleted session's cached view
+        old_view = self._session_views.pop(session_id, None)
+        if old_view is not None:
+            if old_view["frame"] is self._active_view_frame:
+                self._active_view_frame = None
+            if old_view["frame"].winfo_exists():
+                old_view["frame"].destroy()
+        self._visible_counts.pop(session_id, None)
+
+        has_any = len(self.backend.sessions) > 0
+        self.clear_all_btn.configure(
+            state="normal" if has_any else "disabled",
+            text_color=TEXT_PRIMARY if has_any else TEXT_MUTED,
+        )
+
+        if not has_any:
+            self.selected_session_id = None
+            self._render_sessions_list()
+            self._render_detail_panel()
+        elif self.selected_session_id == session_id:
+            new_sid = self.backend.sessions[0]["id"]
+            self.selected_session_id = new_sid
+            self._update_session_selection_visuals(None, new_sid)
+            self._render_detail_panel(scroll_to_bottom=True)
+
         self.show_toast("Session deleted", accent=ACCENT_RED)
 
     def _handle_clear_all(self):
         if not self.backend.sessions:
             return
+        self._clear_cached_session_views()
         self.backend.clear_all()
         self.selected_session_id = None
         self.expanded_steps.clear()

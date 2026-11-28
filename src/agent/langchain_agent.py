@@ -126,18 +126,23 @@ def _build_shell_confirmation_middleware(confirm_destructive: bool):
 
 
 def build_chat_model(config: LLMConfig) -> ChatOpenAI:
-    """Create the configured chat model."""
+    """Create the configured OpenAI-compatible chat model."""
+    from llm_providers import (
+        model_supports_temperature,
+        provider_supports_reasoning_effort,
+    )
 
     kwargs: Dict[str, Any] = {
         "model": config.model,
         "api_key": config.api_key or "not-configured",
         "base_url": config.base_url.rstrip("/"),
-        "temperature": config.temperature,
         "timeout": config.timeout,
         "max_tokens": config.max_tokens,
         "max_retries": 1,
     }
-    if config.reasoning_effort:
+    if model_supports_temperature(config.base_url, config.model):
+        kwargs["temperature"] = config.temperature
+    if config.reasoning_effort and provider_supports_reasoning_effort(config.base_url, config.model):
         kwargs["reasoning_effort"] = config.reasoning_effort
 
     return ChatOpenAI(**kwargs)
