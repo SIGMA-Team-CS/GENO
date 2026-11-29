@@ -23,6 +23,7 @@ from agent.tools import (
     web_app_controller,
     web_search,
     window_and_display,
+    get_tool_help,
 )
 
 log = logging.getLogger(__name__)
@@ -65,5 +66,6 @@ def build_default_registry() -> "ActionRegistry":
     registry.register("browser.web_app", web_app_controller)
     registry.register("web.search", web_search)
     registry.register("display.control", window_and_display)
+    registry.register("agent.tool_help", get_tool_help)
 #----------------------------------------------------------------
     return registry

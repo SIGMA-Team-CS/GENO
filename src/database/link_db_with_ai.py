@@ -389,9 +389,8 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
                     if user_req:
                         self.chat_history.append(HumanMessage(content=user_req))
                     if ai_resp:
-                        tool_note = self._format_tool_context(tools_used)
                         self.chat_history.append(
-                            AIMessage(content=f"{ai_resp}{tool_note}")
+                            AIMessage(content=ai_resp)
                         )
             except Exception:
                 log.exception("Failed to load conversation history from SQLite.")
@@ -549,10 +548,14 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
         if self.extractor_llm is not None:
             try:
                 return self.extractor_llm.invoke(list(messages))
-            except Exception:
+            except Exception as exc:
+                low = str(exc or "").lower()
+                if "429" in low or "rate limit" in low or "413" in low or "quota" in low:
+                    log.info("Skipping background memory extraction due to provider rate limit.")
+                    raise
                 log.warning(
-                    "Extractor model failed; falling back to primary model.",
-                    exc_info=True,
+                    "Extractor model failed; falling back to primary model: %s",
+                    str(exc)[:180],
                 )
         with self._llm_call_lock:
             return self.model.invoke(list(messages))

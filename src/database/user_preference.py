@@ -260,6 +260,12 @@ SYSTEM_PREFERENCE_SPECS: dict[str, SystemPreferenceSpec] = {
         default="",
         description="Google Apps Script Web App /exec URL for GENO auth and cloud services.",
     ),
+    "wayland_rd_restore_token": SystemPreferenceSpec(
+        key="wayland_rd_restore_token",
+        kind="str",
+        default="",
+        description="Persistent XDG Desktop Portal RemoteDesktop restore token for Wayland mouse/keyboard control.",
+    ),
     "auth_logged_in": SystemPreferenceSpec(
         key="auth_logged_in",
         kind="bool",

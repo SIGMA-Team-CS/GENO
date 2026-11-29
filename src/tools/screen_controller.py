@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -270,6 +271,8 @@ def detect_display_capabilities() -> Dict[str, Any]:
         ocr_backends.append("easyocr")
 
     input_backends: List[str] = []
+    if stype == "wayland":
+        input_backends.append("xdg_remote_desktop")
     if _ydotool_ready():
         input_backends.append("ydotool")
     if stype == "x11" and shutil.which("xdotool"):
@@ -663,6 +666,8 @@ def _parse_tesseract_tsv(tsv_text: str, min_conf: float = 25.0) -> Tuple[List[OC
 
 def _get_logical_screen_size() -> Optional[Tuple[int, int]]:
     """Return logical desktop `(width, height)` on GNOME Wayland/X11 for HiDPI coordinate mapping."""
+    if _WAYLAND_RD.stream_size:
+        return _WAYLAND_RD.stream_size
     try:
         if "/usr/lib/python3/dist-packages" not in sys.path:
             sys.path.append("/usr/lib/python3/dist-packages")
@@ -928,6 +933,409 @@ def _write_clipboard(text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Native Wayland Input via XDG Desktop Portal (`org.freedesktop.portal.RemoteDesktop`)
+# ---------------------------------------------------------------------------
+
+def _load_rd_restore_token() -> str:
+    try:
+        from database.db_manager import DatabaseManager
+        from database.user_preference import UserPreferenceManager
+
+        if not DatabaseManager.is_connected():
+            DatabaseManager.connect()
+        return (UserPreferenceManager.get_value("wayland_rd_restore_token", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _save_rd_restore_token(token: str) -> None:
+    try:
+        from database.db_manager import DatabaseManager
+        from database.user_preference import UserPreferenceManager
+
+        if not DatabaseManager.is_connected():
+            DatabaseManager.connect()
+        UserPreferenceManager.update_preference("wayland_rd_restore_token", (token or "").strip())
+    except Exception:
+        pass
+
+
+class _WaylandRemoteDesktopSession:
+    """Persistent native GNOME/Wayland RemoteDesktop portal session for pixel-exact mouse & keys.
+
+    Uses `org.freedesktop.portal.RemoteDesktop` + `org.freedesktop.portal.ScreenCast`
+    (with `persist_mode=2` and saved `restore_token`) so after one-time user approval on
+    Ubuntu 24.04/26.04 GNOME Wayland, clicks (left/right/middle), drags, wheel scrolling,
+    and keyboard shortcuts execute natively without root or `ydotoold`.
+    """
+
+    _BTN_MAP = {"left": 272, "right": 273, "middle": 274}  # BTN_LEFT / BTN_RIGHT / BTN_MIDDLE
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._bus: Any = None
+        self._session_handle: str = ""
+        self._stream_id: Optional[int] = None
+        self._stream_size: Optional[Tuple[int, int]] = None
+        self._active: bool = False
+
+    def _portal_call(
+        self,
+        bus: Any,
+        ctx: Any,
+        GLib: Any,
+        Gio: Any,
+        iface: str,
+        method: str,
+        variant_sig: str,
+        args_tuple: Tuple[Any, ...],
+        handle_token: str,
+        timeout_sec: float = 15.0,
+    ) -> Tuple[int, Dict[str, Any]]:
+        unique = (bus.get_unique_name() or "").lstrip(":").replace(".", "_")
+        expected_path = f"/org/freedesktop/portal/desktop/request/{unique}/{handle_token}"
+        actual_path = {"path": expected_path}
+        outcome: Dict[str, Any] = {"done": False, "code": -1, "results": {}, "err": ""}
+        loop = GLib.MainLoop(ctx)
+
+        def _on_resp(_conn, _sender, obj_path, _if, _sig, params):
+            if obj_path not in (expected_path, actual_path["path"]):
+                return
+            try:
+                code, results = params.unpack()
+                outcome["done"] = True
+                outcome["code"] = int(code)
+                outcome["results"] = results if isinstance(results, dict) else {}
+            except Exception as exc:
+                outcome["err"] = str(exc)
+            finally:
+                loop.quit()
+
+        sub_id = bus.signal_subscribe(
+            "org.freedesktop.portal.Desktop",
+            "org.freedesktop.portal.Request",
+            "Response",
+            None,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            _on_resp,
+        )
+        try:
+            ret = bus.call_sync(
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                iface,
+                method,
+                GLib.Variant(variant_sig, args_tuple),
+                GLib.VariantType("(o)"),
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            )
+            req_path = ret.unpack()[0]
+            if req_path:
+                actual_path["path"] = str(req_path)
+
+            t_src = GLib.timeout_source_new(int(max(2.0, timeout_sec) * 1000))
+
+            def _on_timeout(_data=None):
+                outcome["err"] = f"timed out waiting for {iface}.{method}"
+                loop.quit()
+                return False
+
+            t_src.set_callback(_on_timeout)
+            t_src.attach(ctx)
+            try:
+                loop.run()
+            finally:
+                t_src.destroy()
+        finally:
+            try:
+                bus.signal_unsubscribe(sub_id)
+            except Exception:
+                pass
+
+        if not outcome["done"]:
+            raise RuntimeError(outcome["err"] or f"{iface}.{method} did not complete")
+        return outcome["code"], outcome["results"]
+
+    def _invalidate(self) -> None:
+        self._active = False
+        self._session_handle = ""
+        self._stream_id = None
+
+    def ensure_started(self) -> bool:
+        with self._lock:
+            if self._active and self._bus is not None and self._session_handle:
+                return True
+
+            if "/usr/lib/python3/dist-packages" not in sys.path:
+                sys.path.append("/usr/lib/python3/dist-packages")
+            try:
+                import gi  # type: ignore[import-untyped]
+
+                gi.require_version("Gio", "2.0")
+                gi.require_version("GLib", "2.0")
+                from gi.repository import Gio, GLib  # type: ignore[import-untyped]
+            except Exception:
+                return False
+
+            clean_env = _clean_desktop_env()
+            for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY"):
+                if k in clean_env and not os.environ.get(k):
+                    os.environ[k] = clean_env[k]
+
+            saved_token = _load_rd_restore_token()
+            for attempt in range(2):
+                ctx = GLib.MainContext.new()
+                ctx.push_thread_default()
+                try:
+                    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+                    # 1. CreateSession
+                    t1 = f"geno_rd_cs_{secrets.token_hex(5)}"
+                    s_tok = f"geno_sess_{secrets.token_hex(5)}"
+                    code, res = self._portal_call(
+                        bus, ctx, GLib, Gio,
+                        "org.freedesktop.portal.RemoteDesktop",
+                        "CreateSession",
+                        "(a{sv})",
+                        ({"handle_token": GLib.Variant("s", t1), "session_handle_token": GLib.Variant("s", s_tok)},),
+                        t1,
+                        timeout_sec=8.0,
+                    )
+                    if code != 0 or not res.get("session_handle"):
+                        return False
+                    sess_handle = str(res["session_handle"])
+
+                    # 2. SelectDevices (KEYBOARD=1 | POINTER=2 -> 3)
+                    t2 = f"geno_rd_sd_{secrets.token_hex(5)}"
+                    dev_opts: Dict[str, Any] = {
+                        "handle_token": GLib.Variant("s", t2),
+                        "types": GLib.Variant("u", 3),
+                        "persist_mode": GLib.Variant("u", 2),
+                    }
+                    if saved_token:
+                        dev_opts["restore_token"] = GLib.Variant("s", saved_token)
+                    code, _ = self._portal_call(
+                        bus, ctx, GLib, Gio,
+                        "org.freedesktop.portal.RemoteDesktop",
+                        "SelectDevices",
+                        "(oa{sv})",
+                        (sess_handle, dev_opts),
+                        t2,
+                        timeout_sec=8.0,
+                    )
+                    if code != 0:
+                        return False
+
+                    # 3. SelectSources on ScreenCast (MONITOR=1) so Start returns a stream_id
+                    #    required for pixel-exact NotifyPointerMotionAbsolute!
+                    #    IMPORTANT: On a combined RemoteDesktop session, xdg-desktop-portal
+                    #    rejects `persist_mode` and `restore_token` on SelectSources (they
+                    #    belong ONLY on RemoteDesktop.SelectDevices above!).
+                    t3 = f"geno_rd_sc_{secrets.token_hex(5)}"
+                    sc_opts: Dict[str, Any] = {
+                        "handle_token": GLib.Variant("s", t3),
+                        "types": GLib.Variant("u", 1),
+                        "multiple": GLib.Variant("b", False),
+                    }
+                    try:
+                        sc_code, _ = self._portal_call(
+                            bus, ctx, GLib, Gio,
+                            "org.freedesktop.portal.ScreenCast",
+                            "SelectSources",
+                            "(oa{sv})",
+                            (sess_handle, sc_opts),
+                            t3,
+                            timeout_sec=8.0,
+                        )
+                        if sc_code != 0:
+                            log.warning("ScreenCast.SelectSources returned code=%s", sc_code)
+                    except Exception as exc:
+                        log.warning("ScreenCast.SelectSources failed: %s", exc)
+
+                    # 4. Start (may prompt once on first run; give user 45s to click Share)
+                    t4 = f"geno_rd_st_{secrets.token_hex(5)}"
+                    code, start_res = self._portal_call(
+                        bus, ctx, GLib, Gio,
+                        "org.freedesktop.portal.RemoteDesktop",
+                        "Start",
+                        "(osa{sv})",
+                        (sess_handle, "", {"handle_token": GLib.Variant("s", t4)}),
+                        t4,
+                        timeout_sec=12.0 if saved_token else 45.0,
+                    )
+                    if code != 0:
+                        if saved_token and attempt == 0:
+                            # Stale restore token — clear and retry fresh prompt once
+                            saved_token = ""
+                            _save_rd_restore_token("")
+                            continue
+                        return False
+
+                    stream_id = None
+                    stream_size = None
+                    streams = start_res.get("streams") or []
+                    if streams and isinstance(streams, (list, tuple)):
+                        first = streams[0]
+                        if isinstance(first, (list, tuple)) and len(first) >= 1:
+                            stream_id = int(first[0])
+                            props = first[1] if len(first) >= 2 and isinstance(first[1], dict) else {}
+                            sz = props.get("size")
+                            if isinstance(sz, (list, tuple)) and len(sz) == 2:
+                                stream_size = (int(sz[0]), int(sz[1]))
+
+                    # If a previously saved restore_token was created without ScreenCast stream,
+                    # clear it and re-run once so we obtain a full stream-enabled token!
+                    if stream_id is None and saved_token and attempt == 0:
+                        log.info("Old RemoteDesktop restore_token had no ScreenCast stream; refreshing once...")
+                        saved_token = ""
+                        _save_rd_restore_token("")
+                        continue
+
+                    new_token = str(start_res.get("restore_token") or "").strip()
+                    if new_token:
+                        _save_rd_restore_token(new_token)
+
+                    self._bus = bus
+                    self._session_handle = sess_handle
+                    self._stream_id = stream_id
+                    self._stream_size = stream_size
+                    self._active = True
+                    log.info(
+                        "Wayland RemoteDesktop portal session ready (stream_id=%s, size=%s).",
+                        stream_id,
+                        stream_size,
+                    )
+                    return True
+                except Exception as exc:
+                    log.debug("Wayland RemoteDesktop session start failed: %s", exc)
+                    if saved_token and attempt == 0:
+                        saved_token = ""
+                        _save_rd_restore_token("")
+                        continue
+                    return False
+                finally:
+                    ctx.pop_thread_default()
+            return False
+
+    def _call_notify(self, method: str, sig: str, args_tuple: Tuple[Any, ...]) -> None:
+        from gi.repository import Gio, GLib  # type: ignore[import-untyped]
+
+        try:
+            self._bus.call_sync(
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.RemoteDesktop",
+                method,
+                GLib.Variant(sig, args_tuple),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+        except Exception:
+            self._invalidate()
+            raise
+
+    @property
+    def stream_size(self) -> Optional[Tuple[int, int]]:
+        return self._stream_size
+
+    def move_absolute(self, x: int, y: int) -> None:
+        with self._lock:
+            if not self.ensure_started():
+                raise RuntimeError("Wayland RemoteDesktop portal session is not active.")
+            if self._stream_id is not None:
+                self._call_notify(
+                    "NotifyPointerMotionAbsolute",
+                    "(oa{sv}udd)",
+                    (self._session_handle, {}, int(self._stream_id), float(x), float(y)),
+                )
+                return
+            # Relative fallback if compositor granted pointer without a ScreenCast monitor stream:
+            # slam pointer to top-left (0, 0) then move by (x, y).
+            for _ in range(4):
+                self._call_notify("NotifyPointerMotion", "(oa{sv}dd)", (self._session_handle, {}, -2500.0, -2500.0))
+                time.sleep(0.01)
+            self._call_notify("NotifyPointerMotion", "(oa{sv}dd)", (self._session_handle, {}, float(x), float(y)))
+
+    def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None:
+        with self._lock:
+            self.move_absolute(x, y)
+            time.sleep(0.05)
+            btn_code = self._BTN_MAP.get((button or "left").strip().lower(), 272)
+            for _ in range(max(1, min(int(clicks), 3))):
+                self._call_notify("NotifyPointerButton", "(oa{sv}iu)", (self._session_handle, {}, btn_code, 1))
+                time.sleep(0.04)
+                self._call_notify("NotifyPointerButton", "(oa{sv}iu)", (self._session_handle, {}, btn_code, 0))
+                if clicks > 1:
+                    time.sleep(0.06)
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int) -> None:
+        with self._lock:
+            self.move_absolute(x1, y1)
+            time.sleep(0.05)
+            self._call_notify("NotifyPointerButton", "(oa{sv}iu)", (self._session_handle, {}, 272, 1))
+            steps = 8
+            for i in range(1, steps + 1):
+                ix = int(round(x1 + (x2 - x1) * (i / steps)))
+                iy = int(round(y1 + (y2 - y1) * (i / steps)))
+                self.move_absolute(ix, iy)
+                time.sleep(0.025)
+            self._call_notify("NotifyPointerButton", "(oa{sv}iu)", (self._session_handle, {}, 272, 0))
+
+    def scroll(self, x: Optional[int], y: Optional[int], amount: int, *, horizontal: bool = False) -> None:
+        with self._lock:
+            if not self.ensure_started():
+                raise RuntimeError("Wayland RemoteDesktop portal session is not active.")
+            if x is not None and y is not None and self._stream_id is not None:
+                self.move_absolute(x, y)
+                time.sleep(0.04)
+            axis = 1 if horizontal else 0
+            # Wayland vertical discrete axis: negative = up, positive = down
+            steps = int(amount) if horizontal else int(-amount)
+            self._call_notify("NotifyPointerAxisDiscrete", "(oa{sv}ui)", (self._session_handle, {}, axis, steps))
+
+    def hotkey(self, tokens: Sequence[str]) -> None:
+        with self._lock:
+            if not self.ensure_started():
+                raise RuntimeError("Wayland RemoteDesktop portal session is not active.")
+            codes: List[int] = []
+            for tok in tokens:
+                code = _EVDEV_KEYCODES.get(tok)
+                if code is None:
+                    raise ValueError(f"Unsupported key '{tok}' for Wayland RemoteDesktop.")
+                codes.append(code)
+            for c in codes:
+                self._call_notify("NotifyKeyboardKeycode", "(oa{sv}iu)", (self._session_handle, {}, int(c), 1))
+                time.sleep(0.02)
+            for c in reversed(codes):
+                self._call_notify("NotifyKeyboardKeycode", "(oa{sv}iu)", (self._session_handle, {}, int(c), 0))
+                time.sleep(0.02)
+
+    def type_ascii(self, text: str) -> None:
+        with self._lock:
+            if not self.ensure_started():
+                raise RuntimeError("Wayland RemoteDesktop portal session is not active.")
+            for ch in text:
+                if ch == "\n":
+                    ks = 0xFF0D
+                elif ch == "\t":
+                    ks = 0xFF09
+                else:
+                    ks = ord(ch)
+                self._call_notify("NotifyKeyboardKeysym", "(oa{sv}iu)", (self._session_handle, {}, int(ks), 1))
+                time.sleep(0.015)
+                self._call_notify("NotifyKeyboardKeysym", "(oa{sv}iu)", (self._session_handle, {}, int(ks), 0))
+                time.sleep(0.015)
+
+
+_WAYLAND_RD = _WaylandRemoteDesktopSession()
+
+
+# ---------------------------------------------------------------------------
 # Mouse & Keyboard Input Backends (Wayland + X11)
 # ---------------------------------------------------------------------------
 
@@ -939,6 +1347,61 @@ def _parse_hotkey_tokens(keys: str | Sequence[str]) -> List[str]:
     return raw
 
 
+def _input_move(x: int, y: int) -> str:
+    """Move the mouse cursor to absolute logical coordinates `(x, y)` without clicking."""
+    if _session_type() == "wayland":
+        try:
+            _WAYLAND_RD.move_absolute(int(x), int(y))
+            return "xdg_remote_desktop"
+        except Exception as exc:
+            log.debug("xdg_remote_desktop move failed, falling back: %s", exc)
+
+        ri = _dogtail_rawinput_module()
+        if ri is not None and hasattr(ri, "absolute_motion"):
+            try:
+                ri.absolute_motion(int(x), int(y))
+                return "dogtail_rawinput"
+            except Exception as exc:
+                log.debug("dogtail_rawinput move failed on Wayland, falling back: %s", exc)
+
+    if _ydotool_ready():
+        subprocess.run(
+            ["ydotool", "mousemove", "--absolute", "-x", str(int(x)), "-y", str(int(y))],
+            env=_ydotool_env(),
+            check=True,
+            capture_output=True,
+            timeout=5,
+        )
+        return "ydotool"
+
+    if _session_type() == "x11" and shutil.which("xdotool"):
+        subprocess.run(
+            ["xdotool", "mousemove", "--sync", str(int(x)), str(int(y))],
+            check=True,
+            capture_output=True,
+            timeout=5,
+        )
+        return "xdotool"
+
+    if _session_type() == "x11":
+        ri = _dogtail_rawinput_module()
+        if ri is not None and hasattr(ri, "absolute_motion"):
+            ri.absolute_motion(int(x), int(y))
+            return "dogtail_rawinput"
+
+    if _session_type() == "x11" and _has_python_module("pyautogui"):
+        import pyautogui  # type: ignore[import-untyped]
+
+        pyautogui.moveTo(int(x), int(y))
+        return "pyautogui"
+
+    raise RuntimeError(
+        "No Linux mouse movement backend is available for this session. "
+        "On Ubuntu Wayland approve the RemoteDesktop portal prompt (or run `ydotoold`); "
+        "on X11 install `xdotool`."
+    )
+
+
 def _input_click(x: int, y: int, *, button: str = "left", clicks: int = 1) -> str:
     btn_low = (button or "left").strip().lower()
     btn_num = {"left": 1, "middle": 2, "right": 3}.get(btn_low, 1)
@@ -946,9 +1409,15 @@ def _input_click(x: int, y: int, *, button: str = "left", clicks: int = 1) -> st
     ydo_code = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}.get(btn_low, "0xC0")
     clicks = max(1, min(int(clicks), 3))
 
-    # 1. On GNOME Wayland, prefer Dogtail/PonytailHelper first because Mutter RemoteDesktop
-    # uses exact logical coordinates (zero mouse-acceleration drift unlike ydotool uinput).
+    # 1. On GNOME/Wayland, prefer native XDG RemoteDesktop Portal (pixel-exact, zero root,
+    #    supports left/right/middle click, double click, drag, scroll, and keyboard).
     if _session_type() == "wayland":
+        try:
+            _WAYLAND_RD.click(int(x), int(y), button=btn_low, clicks=clicks)
+            return "xdg_remote_desktop"
+        except Exception as exc:
+            log.debug("xdg_remote_desktop click failed, falling back: %s", exc)
+
         ri = _dogtail_rawinput_module()
         if ri is not None:
             try:
@@ -997,16 +1466,17 @@ def _input_click(x: int, y: int, *, button: str = "left", clicks: int = 1) -> st
         return "xdotool"
 
     # 4. Dogtail rawinput fallback on X11
-    ri = _dogtail_rawinput_module()
-    if ri is not None:
-        if clicks == 2 and btn_num == 1 and hasattr(ri, "double_click"):
-            ri.double_click(int(x), int(y))
-        else:
-            for _ in range(clicks):
-                ri.click(int(x), int(y), button=btn_num)
-                if clicks > 1:
-                    time.sleep(0.06)
-        return "dogtail_rawinput"
+    if _session_type() == "x11":
+        ri = _dogtail_rawinput_module()
+        if ri is not None:
+            if clicks == 2 and btn_num == 1 and hasattr(ri, "double_click"):
+                ri.double_click(int(x), int(y))
+            else:
+                for _ in range(clicks):
+                    ri.click(int(x), int(y), button=btn_num)
+                    if clicks > 1:
+                        time.sleep(0.06)
+            return "dogtail_rawinput"
 
     # 5. pyautogui (X11)
     if _session_type() == "x11" and _has_python_module("pyautogui"):
@@ -1026,6 +1496,14 @@ def _input_hotkey(keys: str | Sequence[str]) -> str:
     tokens = _parse_hotkey_tokens(keys)
     if not tokens:
         raise ValueError("No keys specified for hotkey.")
+
+    # 0. Native Wayland XDG RemoteDesktop portal
+    if _session_type() == "wayland":
+        try:
+            _WAYLAND_RD.hotkey(tokens)
+            return "xdg_remote_desktop"
+        except Exception as exc:
+            log.debug("xdg_remote_desktop hotkey failed, falling back: %s", exc)
 
     # 1. ydotool (fall back cleanly if socket permissions fail)
     if _ydotool_ready():
@@ -1106,7 +1584,15 @@ def _input_type_text(text: str) -> str:
                     pass
             return f"clipboard+{backend}"
 
-    # ASCII direct typing (ydotool 1.0.x uses `-d` / `--key-delay`, NOT `--delay`)
+    # ASCII direct typing
+    if _session_type() == "wayland":
+        try:
+            _WAYLAND_RD.type_ascii(text)
+            return "xdg_remote_desktop"
+        except Exception as exc:
+            log.debug("xdg_remote_desktop type_ascii failed, falling back: %s", exc)
+
+    # ydotool 1.0.x uses `-d` / `--key-delay`, NOT `--delay`
     if _ydotool_ready():
         try:
             subprocess.run(
@@ -1154,6 +1640,13 @@ def _input_scroll(x: Optional[int], y: Optional[int], amount: int, *, horizontal
     steps = int(amount)
     if steps == 0:
         return "noop"
+
+    if _session_type() == "wayland":
+        try:
+            _WAYLAND_RD.scroll(x, y, amount=steps, horizontal=horizontal)
+            return "xdg_remote_desktop"
+        except Exception as exc:
+            log.debug("xdg_remote_desktop scroll failed, falling back: %s", exc)
 
     if _ydotool_ready():
         env = _ydotool_env()
@@ -1219,6 +1712,12 @@ def _input_scroll(x: Optional[int], y: Optional[int], amount: int, *, horizontal
 
 def _input_drag(x1: int, y1: int, x2: int, y2: int) -> str:
     if _session_type() == "wayland":
+        try:
+            _WAYLAND_RD.drag(int(x1), int(y1), int(x2), int(y2))
+            return "xdg_remote_desktop"
+        except Exception as exc:
+            log.debug("xdg_remote_desktop drag failed, falling back: %s", exc)
+
         ri = _dogtail_rawinput_module()
         if ri is not None and hasattr(ri, "drag"):
             try:
@@ -1246,10 +1745,11 @@ def _input_drag(x1: int, y1: int, x2: int, y2: int) -> str:
         )
         return "xdotool"
 
-    ri = _dogtail_rawinput_module()
-    if ri is not None and hasattr(ri, "drag"):
-        ri.drag((int(x1), int(y1)), (int(x2), int(y2)))
-        return "dogtail_rawinput"
+    if _session_type() == "x11":
+        ri = _dogtail_rawinput_module()
+        if ri is not None and hasattr(ri, "drag"):
+            ri.drag((int(x1), int(y1)), (int(x2), int(y2)))
+            return "dogtail_rawinput"
 
     if _session_type() == "x11" and _has_python_module("pyautogui"):
         import pyautogui  # type: ignore[import-untyped]
@@ -1362,6 +1862,15 @@ def _resolve_target_coords(
     return cx + int(offset_x), cy + int(offset_y), f"'{chosen.text}' at ({cx}, {cy})"
 
 
+def _is_meaningful_ocr_text(text: str) -> bool:
+    """Filter out single-symbol/icon OCR noise so returned slots hold real readable UI labels."""
+    clean = (text or "").strip()
+    if len(clean) < 2:
+        return False
+    alnum_count = sum(1 for ch in clean if ch.isalnum())
+    return alnum_count >= 2
+
+
 def _run_single_screen_action(
     *,
     action: str,
@@ -1402,8 +1911,12 @@ def _run_single_screen_action(
                     f"Open desktop windows detected via AT-SPI2:\n{fallback}",
                 )
             raise
-        items = find_ocr_matches(target_text, line_boxes, word_boxes) if target_text.strip() else line_boxes
-        shown = items[: max(1, int(max_elements))]
+        items = find_ocr_matches(target_text, line_boxes, word_boxes) if target_text.strip() else [
+            b for b in line_boxes if _is_meaningful_ocr_text(b.text)
+        ]
+        # Never let a small model blind itself with tiny max_elements (e.g. 10) that only show the top OS bar
+        effective_max = max(40, min(int(max_elements or 60), 80)) if not target_text.strip() else max(1, int(max_elements or 60))
+        shown = items[:effective_max]
         header = f"Screen {dims[0]}x{dims[1]} via {backend} ({len(items)} matches, showing {len(shown)}):"
         if not shown:
             return True, header + "\n(No readable text detected on screen.)"
@@ -1412,6 +1925,18 @@ def _run_single_screen_action(
             cx, cy = box.center
             lines_out.append(f"{i}. ({cx}, {cy}) {box.text}")
         return True, "\n".join(lines_out)
+
+    if act in ("move", "move_to"):
+        tx, ty, label = _resolve_target_coords(
+            target_text=target_text,
+            x=x,
+            y=y,
+            occurrence=occurrence,
+            offset_x=offset_x,
+            offset_y=offset_y,
+        )
+        backend = _input_move(tx, ty)
+        return True, f"Moved mouse to {label} via {backend}."
 
     if act in ("click", "click_text"):
         tx, ty, label = _resolve_target_coords(
@@ -1596,3 +2121,51 @@ def screen_controller(
     except Exception as exc:
         log.exception("screen_controller error")
         return f"Failed to execute screen_controller('{act}'): {exc}"
+
+
+if __name__ == "__main__":
+    # Live diagnostic test for Screenshot+OCR, Mouse movement, Right-click, and Keyboard typing!
+    # Run from project root:
+    #   ./venv/bin/python src/tools/screen_controller.py
+    #   ./venv/bin/python src/tools/screen_controller.py --type   (also types English+Arabic after 3s)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(message)s")
+
+    # Ensure `src/` is on sys.path so SQLite `wayland_rd_restore_token` persistence works directly
+    _src_dir = str(Path(__file__).resolve().parent.parent)
+    if _src_dir not in sys.path:
+        sys.path.insert(0, _src_dir)
+
+    print("=== 1) Capabilities ===")
+    print(screen_controller("capabilities"))
+
+    print("\n=== 2) Screenshot + OCR Inspect (first 15 items) ===")
+    print(screen_controller("inspect", max_elements=15))
+
+    print("\n=== 3) Mouse Move Test (Watch your cursor move in a square!) ===")
+    print("(If this is your first run on GNOME Wayland, click 'Share' on the Ubuntu Remote Desktop popup.)")
+    waypoints = [(500, 350), (900, 350), (900, 600), (500, 600), (700, 475)]
+    for wx, wy in waypoints:
+        res = screen_controller("move", x=wx, y=wy)
+        print(" ", res)
+        if res.startswith("Error:"):
+            break
+        time.sleep(0.35)
+
+    print("\n=== 4) Right-Click + Escape Test ===")
+    rc_res = screen_controller("right_click", x=700, y=475)
+    print(" ", rc_res)
+    if not rc_res.startswith("Error:"):
+        time.sleep(0.7)
+        print(" ", screen_controller("hotkey", text_data="escape"))
+
+    print("\n=== 5) Keyboard Typing Test (English + Arabic) ===")
+    if "--type" in sys.argv:
+        print("Click inside any text box/editor within 3 seconds...")
+        time.sleep(3.0)
+        print(" ", screen_controller("type_text", text_data="GENO mouse & keyboard OK - "))
+        time.sleep(0.3)
+        print(" ", screen_controller("type_text", text_data="أهلاً يا أسامة الزيرو", press_enter=True))
+    else:
+        print("Skipped typing into active window. Re-run with `--type` to test live English + Arabic typing:")
+        print("  ./venv/bin/python src/tools/screen_controller.py --type")
+

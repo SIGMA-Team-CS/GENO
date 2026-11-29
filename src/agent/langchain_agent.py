@@ -59,28 +59,30 @@ CONVERSATION & HONESTY:
 
 MULTIPLE ACTIONS & UI WORKFLOW:
 - Execute ONLY what the user actually requested; do NOT invent extra follow-up steps.
-- For UI tasks on pages/settings where labels may be in another language (e.g., Danish/Arabic Chrome settings) or inside a newly opened dialog: NEVER guess labels blindly in one sequence. First navigate/click, then call `explore` to read the EXACT visible element labels, then continue step by step using those exact labels.
+- If you are unsure about a tool's exact parameters or actions, call `tool_help(tool_name)` first.
+- For UI tasks on pages/settings where labels may be in another language, inside a dialog, or icon-only buttons (like a trash/delete icon in a table row): call `explore` ONCE, read the `[gN]` element IDs (and `(row: "...")` context), and click directly using `element_name="gN"` (NEVER call `explore` repeatedly without clicking/scrolling in between!).
 - If a UI action fails because an element was not found, DO NOT give up immediately: call `explore` to see the real elements on screen and retry with the exact visible label.
 - STRICT 3-TIER UI CONTROL HIERARCHY:
-  1. TIER 1 (ALWAYS FIRST): For native Linux desktop apps (Settings, Files, Calculator, Text Editor, GTK/Qt apps) ALWAYS try `linux_app_controller` (AT-SPI2) FIRST. For browsers, websites (including YouTube), and Electron apps ALWAYS try `web_app_controller` (Playwright) or `firefox_controller` (Selenium) FIRST.
-  2. TIER 2 (FALLBACK ONLY): Call `screen_controller` (OCR + mouse/keyboard) ONLY AFTER Tier 1 fails, cannot find/click an element, or hits a limit — OR when the user explicitly asks what is visible on their screen right now. NEVER jump straight to `screen_controller` before trying AT-SPI2 / Playwright first. When using `screen_controller`, call `action="inspect"` first to get exact `(x, y)` coordinates, then interact via `click_text` / `click` / `type_text` / `hotkey` / `scroll` / `sequence`.
-  3. TIER 3 (LAST RESORT): `run_shell_script` ONLY for terminal/file/git/system tasks that no dedicated tool covers.
+  1. TIER 1 (DEFAULT FIRST): Native Linux apps (Settings, Files, Calculator, GTK/Qt) -> try `desktop_app` (AT-SPI2) FIRST. Browsers, websites (including YouTube), and Electron apps -> try `chrome_browser` (Playwright) or `firefox_browser` (Selenium) FIRST.
+  2. TIER 2 (FALLBACK OR EXPLICIT USER REQUEST): Call `screen_gui` (OCR + mouse/keyboard) immediately whenever: (a) the user explicitly asks to use screen control / OCR / mouse / `screen_controller` / `screen_gui`, OR (b) Tier 1 failed / timed out / could not find or click an element, OR (c) the user asks what is currently visible on screen. Start with `screen_gui(action="inspect")` to get `(x, y)` coords, then click/type with `click_text`, `click`, `right_click`, `double_click`, `type_text`, `hotkey`, `scroll`, `drag`, or `sequence`.
+  3. TIER 3 (LAST RESORT): `run_shell` ONLY for terminal/file/git/system tasks that no dedicated tool covers.
+- NEVER CLAIM FALSE SUCCESS: If any required tool call fails or times out and you did not complete the action via fallback, NEVER say it succeeded — either retry with `screen_gui` right away or honestly tell the user it failed.
 - If the user requests multiple desktop actions, call tools step by step until all requested actions are completed.
 
 TOOL SELECTION PRIORITY (STRICT):
 - ALWAYS pick the most specific dedicated tool first.
-- `run_shell_script` (terminal/Bash) is STRICTLY A LAST RESORT — use ONLY when no dedicated tool applies (custom shell/git/dev commands, listing files, disk/process checks).
-- NEVER use `run_shell_script` for:
-  * Opening or operating native Linux desktop apps (Calculator, Files, Settings, etc.) -> ALWAYS use `linux_app_controller` (AT-SPI2) FIRST; only fall back to `screen_controller` if AT-SPI2 fails or misses elements.
-  * Browsers or Electron apps -> ALWAYS use `web_app_controller` (Playwright) or `firefox_controller` / `close_firefox` FIRST; only fall back to `screen_controller` if Playwright/Selenium fails or cannot interact with the element.
-  * Web search or fetching URLs -> ALWAYS use `web_search`.
-  * Volume/mute/shutdown -> ALWAYS use `Basic_Actions`.
-  * System status/media/Wi-Fi/Bluetooth/clipboard -> ALWAYS use `get_system_status`, `media_control`, `connectivity_control`, or `clipboard_manager`.
-  * Brightness/theme/DND/Night Light/notifications/lock/suspend -> ALWAYS use `window_and_display`.
-  * Reminders -> ALWAYS use `reminder_tool`.
-  * Simple math or general questions -> answer directly without `run_shell_script`.
-- If a background shell process is truly needed via `run_shell_script`, detach with `nohup <cmd> >/dev/null 2>&1 &`.
-- When using `run_shell_script` for paths in the user's home directory (e.g. Arabic "الهوم" / "الهم" or "home"), ALWAYS use `"$HOME"` (e.g. `mkdir -p "$HOME/اسم_المجلد"`) — NEVER guess `/home/user`. Combine related shell operations into ONE single script call so the user only confirms once.
+- `run_shell` (terminal/Bash) is STRICTLY A LAST RESORT — use ONLY when no dedicated tool applies (custom shell/git/dev commands, listing files, disk/process checks).
+- NEVER use `run_shell` for:
+  * Native Linux desktop apps -> `desktop_app` FIRST, then `screen_gui` fallback.
+  * Browsers or Electron apps -> `chrome_browser` or `firefox_browser` FIRST, then `screen_gui` fallback.
+  * Web search or fetching URLs -> `web_search`.
+  * Volume/mute/shutdown -> `volume_power`.
+  * System status/media/Wi-Fi/Bluetooth/clipboard -> `system_status`, `media_player`, `network_bluetooth`, `clipboard`.
+  * Brightness/theme/DND/Night Light/notifications/lock/suspend -> `display_control`.
+  * Reminders -> `reminders`.
+  * Simple math or general questions -> answer directly without `run_shell`.
+- If a background shell process is truly needed via `run_shell`, detach with `nohup <cmd> >/dev/null 2>&1 &`.
+- When using `run_shell` for paths in the user's home directory (e.g. Arabic "الهوم" / "الهم" or "home"), ALWAYS use `"$HOME"` (e.g. `mkdir -p "$HOME/اسم_المجلد"`) — NEVER guess `/home/user`. Combine related shell operations into ONE single script call so the user only confirms once.
 """
 
 
@@ -118,7 +120,8 @@ def _build_shell_confirmation_middleware(
     @wrap_tool_call
     def guard_shell_tool(request: Any, handler: Any) -> Any:
         tc = request.tool_call
-        if tc.get("name") == "run_shell_script":
+        tc_name = tc.get("name")
+        if tc_name in ("run_shell", "run_shell_script"):
             args = tc.get("args") or {}
             script = str(args.get("script") or "")
             needs_confirm, reason = script_needs_confirmation(script)
@@ -152,7 +155,7 @@ def _build_shell_confirmation_middleware(
                 log.info("Requesting user confirmation for shell script: %s (%s)", script, reason)
                 approved = interrupt(
                     {
-                        "tool": "run_shell_script",
+                        "tool": tc_name,
                         "script": script,
                         "reason": reason,
                     }
@@ -167,7 +170,7 @@ def _build_shell_confirmation_middleware(
                             ensure_ascii=False,
                         ),
                         tool_call_id=tc.get("id") or "call_rejected",
-                        name="run_shell_script",
+                        name=tc_name,
                     )
                 if approved_threads is not None and tid:
                     approved_threads.add(tid)
@@ -280,9 +283,13 @@ _URL_CLEAN_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _PUNCT_CLEAN_RE = re.compile(r"[^\w\s\u064B-\u065F\u0670]|_")
 
 
+_CONTEXT_ACTIONS_RE = re.compile(r"\[?\s*Context actions\s*:?.*$", re.IGNORECASE | re.DOTALL)
+
+
 def _clean_spoken_reply(text: str) -> str:
     """Guarantee user-facing replies contain pure spoken words: no links, no markdown, no punctuation."""
     cleaned = _strip_think_blocks(text or "")
+    cleaned = _CONTEXT_ACTIONS_RE.sub("", cleaned)
     cleaned = _MD_LINK_CLEAN_RE.sub(r"\1", cleaned)
     cleaned = _URL_CLEAN_RE.sub(" ", cleaned)
     cleaned = _PUNCT_CLEAN_RE.sub(" ", cleaned)
@@ -419,6 +426,42 @@ def _is_payload_too_large_error(exc: Exception) -> bool:
         or "request too large" in low
         or ("tpm" in low and "requested" in low and "limit" in low)
     )
+
+
+def _build_repeat_explore_guard_middleware():
+    """Prevent small models from calling the exact same `explore`/`inspect` tool repeatedly in a loop."""
+    last_explore_by_thread: Dict[str, Tuple[str, str]] = {}
+
+    @wrap_tool_call
+    def guard_repeat_explore(request: Any, handler: Any) -> Any:
+        tc = request.tool_call or {}
+        tname = str(tc.get("name") or "")
+        args = dict(tc.get("args") or {})
+        act = str(args.get("action") or "").strip().lower()
+        tid = _ACTIVE_REACT_THREAD_ID.get() or "default"
+
+        is_readonly_explore = (
+            (tname in ("chrome_browser", "firefox_browser", "desktop_app") and act == "explore")
+            or (tname == "screen_gui" and act in ("inspect", "ocr_screen", "screenshot"))
+        )
+        if is_readonly_explore:
+            sig = (tname, json.dumps(args, sort_keys=True, ensure_ascii=False))
+            if last_explore_by_thread.get(tid) == sig:
+                return ToolMessage(
+                    content=(
+                        "Already executed this exact explore/inspect call with no UI change in between. "
+                        "Do NOT call explore again yet: click an element using its [gN] ID or label, scroll, or switch to screen_gui."
+                    ),
+                    tool_call_id=tc.get("id") or "call_repeat_blocked",
+                    name=tname,
+                )
+            last_explore_by_thread[tid] = sig
+        else:
+            last_explore_by_thread.pop(tid, None)
+
+        return handler(request)
+
+    return guard_repeat_explore
 
 
 def _build_context_compaction_middleware():
@@ -642,13 +685,11 @@ class GenoLangChainAgent:
         if not clean_user or not clean_assistant:
             return
 
-        memory_assistant_text = (
-            f"{clean_assistant}{self._format_tool_context(executed_records)}"
-        )
-
+        # Keep clean natural text in session chat_history (never append `[Context actions: ...]`
+        # tags because smaller models echo them straight into spoken replies).
         self.chat_history.extend([
             HumanMessage(content=clean_user),
-            AIMessage(content=memory_assistant_text),
+            AIMessage(content=clean_assistant),
         ])
 
         if (
@@ -764,6 +805,7 @@ class GenoLangChainAgent:
             middleware.append(
                 _build_inline_tool_call_recovery_middleware(set(self._tool_map.keys()))
             )
+            middleware.append(_build_repeat_explore_guard_middleware())
             middleware.append(
                 _build_shell_confirmation_middleware(
                     self._confirm_destructive,

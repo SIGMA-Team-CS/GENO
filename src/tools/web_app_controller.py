@@ -68,6 +68,7 @@ Returns:
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import shutil
@@ -328,6 +329,12 @@ def _locate_element(page: Page, element_name: str, *, for_input: bool = False):
     """Resolve `element_name` whether it's a CSS selector or human-readable label/text."""
     target = element_name.strip()
 
+    # Fast exact match for Set-of-Marks DOM IDs stamped by `explore` (e.g. "g14" or "[g14]")
+    id_match = re.fullmatch(r"\[?(g\d+)\]?", target, flags=re.IGNORECASE)
+    if id_match:
+        gid = id_match.group(1).lower()
+        return page.locator(f'[data-geno-id="{gid}"]').first
+
     if target.startswith("css="):
         return page.locator(target[4:]).first
 
@@ -435,7 +442,29 @@ def _explore_page(page: Page, max_elements: int) -> str:
             '[contenteditable="true"]'
         ].join(',');
         const out = [];
-        const seen = new Set();
+        let seq = 0;
+
+        const iconHint = (el) => {
+            const svgTitle = el.querySelector('svg title');
+            if (svgTitle && svgTitle.textContent) return svgTitle.textContent.trim();
+            const testid = el.getAttribute('data-testid') || el.getAttribute('data-icon') || el.getAttribute('id') || '';
+            if (testid) return testid.replace(/[-_]+/g, ' ').trim();
+            const svg = el.querySelector('svg');
+            if (svg) {
+                const cls = String(svg.getAttribute('class') || '') + ' ' + String(el.getAttribute('class') || '');
+                const m = cls.match(/\\b(trash|delete|remove|edit|pencil|copy|close|check|plus|add|more|menu|dots|ellipsis|eye|play|pause|settings|gear|search|refresh|download|upload)\\w*/i);
+                if (m) return 'icon:' + m[0].toLowerCase();
+                return 'icon-button';
+            }
+            return '';
+        };
+
+        const rowContext = (el) => {
+            const row = el.closest('tr, [role="row"]');
+            if (!row) return '';
+            const txt = (row.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 48);
+            return txt ? ` (row: "${txt}")` : '';
+        };
 
         const collect = (root) => {
             if (!root || out.length >= limit) return;
@@ -446,7 +475,7 @@ def _explore_page(page: Page, max_elements: int) -> str:
                 const style = window.getComputedStyle(el);
                 if (style.visibility === 'hidden' || style.display === 'none') continue;
                 const role = el.getAttribute('role') || el.tagName.toLowerCase();
-                const label = (
+                let label = (
                     el.getAttribute('aria-label') ||
                     el.getAttribute('placeholder') ||
                     el.getAttribute('title') ||
@@ -455,12 +484,18 @@ def _explore_page(page: Page, max_elements: int) -> str:
                     el.value ||
                     el.getAttribute('name') ||
                     ''
-                ).replace(/\\s+/g, ' ').trim().slice(0, 80);
+                ).replace(/\\s+/g, ' ').trim().slice(0, 64);
+
+                if (!label) {
+                    label = iconHint(el);
+                }
                 if (!label) continue;
-                const key = `[${role}] ${label}`;
-                if (seen.has(key)) continue;
-                seen.add(key);
-                out.push(key);
+
+                seq += 1;
+                const gid = 'g' + seq;
+                try { el.setAttribute('data-geno-id', gid); } catch (_) {}
+                const ctx = rowContext(el);
+                out.push(`[${gid}] [${role}] ${label}${ctx}`);
             }
             for (const el of root.querySelectorAll('*')) {
                 if (out.length >= limit) break;
@@ -475,7 +510,11 @@ def _explore_page(page: Page, max_elements: int) -> str:
     header = f"Page: {page.title()} ({page.url})"
     if not elements:
         return f"{header}\nNo visible interactive elements found."
-    return header + "\nAvailable DOM Elements:\n" + "\n".join(elements)
+    return (
+        header
+        + "\nAvailable DOM Elements (click any item using its ID like element_name='g14' or its label):\n"
+        + "\n".join(elements)
+    )
 
 
 def _execute_action(
@@ -561,22 +600,55 @@ def _execute_action(
     if action == "click":
         if not element_name.strip():
             return False, "Error: 'element_name' is required for 'click'.", page
+        page.bring_to_front()
         loc = _locate_element(page, element_name, for_input=False)
-        loc.click(timeout=10000)
-        return True, f"Clicked '{element_name}'.", page
+        try:
+            try:
+                loc.scroll_into_view_if_needed(timeout=2500)
+            except Exception:
+                pass
+            loc.click(timeout=4500)
+            return True, f"Clicked '{element_name}'.", page
+        except Exception as first_exc:
+            try:
+                loc.click(force=True, timeout=3000)
+                return True, f"Clicked '{element_name}' (force).", page
+            except Exception:
+                hint_buttons = ""
+                try:
+                    labels = page.evaluate(
+                        """() => Array.from(document.querySelectorAll('button, [role="button"], a[href]'))
+                            .map(el => (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' '))
+                            .filter(t => t.length >= 2 && t.length <= 60)
+                            .slice(0, 14)"""
+                    ) or []
+                    uniq = list(dict.fromkeys(labels))[:12]
+                    if uniq:
+                        hint_buttons = " Visible buttons on page: [" + ", ".join(uniq) + "]."
+                except Exception:
+                    pass
+                return (
+                    False,
+                    f"Error: Could not click '{element_name}' via Playwright ({str(first_exc)[:120]}).{hint_buttons} "
+                    "Retry with an exact visible label above, or fall back to screen_gui(action='click_text', target_text=...).",
+                    page,
+                )
 
     if action in {"type", "fill"}:
         if text_data == "":
             return False, "Error: 'text_data' is required for 'type'.", page
+        page.bring_to_front()
         if not element_name.strip():
-            page.bring_to_front()
             page.keyboard.type(text_data)
             return True, f"Typed '{text_data}' into the currently focused element.", page
         loc = _locate_element(page, element_name, for_input=True)
-        loc.wait_for(state="visible", timeout=10000)
-        loc.click(timeout=5000)
+        loc.wait_for(state="visible", timeout=5000)
         try:
-            loc.fill(text_data, timeout=5000)
+            loc.click(timeout=3500)
+        except Exception:
+            loc.click(force=True, timeout=2500)
+        try:
+            loc.fill(text_data, timeout=4000)
         except Exception:
             page.keyboard.press("Control+a")
             page.keyboard.type(text_data)
@@ -665,6 +737,8 @@ def web_app_controller(
     max_elements: int = 80,
 ) -> str:
     action = action.strip().lower()
+    if action in {"open", "launch"} and steps:
+        action = "sequence"
     if not app_name.strip():
         app_name = "chrome"
 
@@ -682,14 +756,25 @@ def web_app_controller(
                     if isinstance(steps, str):
                         try:
                             steps = json.loads(steps)
-                        except json.JSONDecodeError as exc:
-                            return f"Error: Invalid JSON for 'steps': {exc}"
+                        except json.JSONDecodeError:
+                            try:
+                                steps = ast.literal_eval(steps)
+                            except Exception as exc:
+                                return f"Error: Invalid JSON for 'steps': {exc}"
                     if not isinstance(steps, list) or not steps:
                         return "Error: 'steps' must be a non-empty list of step dicts for 'sequence'."
 
                     results: list[str] = []
                     total = len(steps)
                     for idx, step in enumerate(steps, start=1):
+                        if isinstance(step, dict) and not step.get("action") and len(step) == 1:
+                            only_k, only_v = next(iter(step.items()))
+                            if str(only_k).lower() in {"navigate", "goto", "click", "type", "fill", "press_key", "scroll", "explore", "open"}:
+                                step = (
+                                    {"action": only_k, "element_name": str(only_v)}
+                                    if str(only_k).lower() == "click"
+                                    else {"action": only_k, "text_data": str(only_v)}
+                                )
                         if not isinstance(step, dict) or not step.get("action"):
                             results.append(f"Step {idx}/{total} failed: step must be a dict with 'action'.")
                             if stop_on_error:

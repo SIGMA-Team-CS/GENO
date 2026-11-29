@@ -197,6 +197,14 @@ class GenoController:
                 else "The request was processed.",
             )
 
+        for idx, rec in enumerate(executed_records, start=1):
+            tname = rec.get("tool", "?")
+            tstatus = rec.get("status", "?")
+            targs = rec.get("arguments") or {}
+            brief_args = ", ".join(f"{k}={str(v)[:32]!r}" for k, v in list(targs.items())[:3])
+            brief_res = str(rec.get("result") or "").replace("\n", " ")[:120]
+            log.info("Tool %d/%d: %s(%s) [%s] -> %s", idx, len(executed_records), tname, brief_args, tstatus, brief_res)
+
         log.info(
             "ReAct turn completed (%d tool call(s))",
             len(executed_records),
