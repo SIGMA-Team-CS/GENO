@@ -59,7 +59,17 @@ geno-daemon = "daemon:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
-py-modules = ["app", "config", "daemon", "ipc", "paths"]
+py-modules = [
+    "app",
+    "backend_client",
+    "config",
+    "daemon",
+    "ipc",
+    "llm_providers",
+    "local_models",
+    "paths",
+    "secrets_store",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

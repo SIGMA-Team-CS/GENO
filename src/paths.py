@@ -115,6 +115,9 @@ def ensure_desktop_entry(app_python: Optional[str] = None) -> Optional[Path]:
     """
     if sys.platform != "linux" or Path("/.flatpak-info").exists():
         return None
+    # If installed system-wide via .deb, the system .desktop entry & hicolor icon already exist.
+    if Path(f"/usr/share/applications/{APP_ID}.desktop").is_file() and str(PROJECT_ROOT).startswith("/opt/"):
+        return Path(f"/usr/share/applications/{APP_ID}.desktop")
 
     try:
         xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))

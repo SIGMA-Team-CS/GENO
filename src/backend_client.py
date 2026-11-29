@@ -37,7 +37,7 @@ _DEFAULT_TIMEOUT = 25.0
 # Default Google Apps Script Web App `/exec` URL used to seed SQLite `backend_url`
 # when the database is created for the first time (or when `backend_url` is empty).
 # Paste your initial deployed `/exec` URL here (e.g. copied from `.env`).
-DEFAULT_BACKEND_URL: str = ""
+DEFAULT_BACKEND_URL: str = "https://script.google.com/macros/s/AKfycbw6VvmQ948pcmU8HwpdUJf0unaZs0AIFG1IeDA_2gTo7gVADQ9h6-2g4PJGLel7TzjuaQ/exec"
 
 
 def _is_valid_backend_url(url: str) -> bool:
