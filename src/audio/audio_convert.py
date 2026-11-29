@@ -24,11 +24,11 @@ _openai_clients: dict[str, object] = {}
 
 
 def _get_groq_api_key() -> str:
-    """Resolve Groq API key from OS Keyring (`AI Providers -> Groq`) first, then `.env`."""
+    """Resolve Groq API key from OS Keyring (STT key first, then LLM key) or `.env`."""
     try:
-        from secrets_store import get_provider_api_key
+        from secrets_store import get_stt_api_key
 
-        kr_key = (get_provider_api_key("Groq") or "").strip()
+        kr_key = (get_stt_api_key("Groq", fallback_to_llm=True) or "").strip()
         if kr_key:
             return kr_key
     except Exception:
@@ -45,11 +45,11 @@ def _get_groq_api_key() -> str:
 
 
 def _get_openai_api_key() -> str:
-    """Resolve OpenAI API key from OS Keyring (`AI Providers -> OpenAI`) or env."""
+    """Resolve OpenAI API key from OS Keyring (STT key first, then LLM key) or env."""
     try:
-        from secrets_store import get_provider_api_key
+        from secrets_store import get_stt_api_key
 
-        kr_key = (get_provider_api_key("OpenAI") or "").strip()
+        kr_key = (get_stt_api_key("OpenAI", fallback_to_llm=True) or "").strip()
         if kr_key:
             return kr_key
     except Exception:
@@ -62,6 +62,36 @@ def _get_openai_api_key() -> str:
     if llm_key and "api.openai.com" in llm_url:
         return llm_key
     return ""
+
+
+def _get_deepgram_api_key() -> str:
+    """Resolve Deepgram API key from OS Keyring (`Speech to text -> Deepgram`) or env."""
+    try:
+        from secrets_store import get_stt_api_key
+
+        kr_key = (get_stt_api_key("Deepgram", fallback_to_llm=False) or "").strip()
+        if kr_key:
+            return kr_key
+    except Exception:
+        pass
+    return (os.getenv("DEEPGRAM_API_KEY") or "").strip()
+
+
+def _get_active_stt_config() -> tuple[str, str]:
+    """Read configured Cloud STT `(provider_name, model_name)` from SQLite preferences."""
+    try:
+        from database.db_manager import DatabaseManager
+        from database.user_preference import UserPreferenceManager
+        from llm_providers import get_stt_provider
+
+        if not DatabaseManager.is_connected():
+            DatabaseManager.connect()
+        prov = (UserPreferenceManager.get_value("stt_provider", "Groq") or "Groq").strip()
+        spec = get_stt_provider(prov)
+        model = (UserPreferenceManager.get_value("stt_model", spec.default_model) or spec.default_model).strip()
+        return spec.name, model
+    except Exception:
+        return "Groq", "whisper-large-v3-turbo"
 
 
 def _get_groq_client(api_key: str) -> Groq:
@@ -103,7 +133,7 @@ def has_any_stt_backend(*, process_offline: bool = False) -> bool:
             return True
     except Exception:
         pass
-    if _get_groq_api_key() or _get_openai_api_key():
+    if _get_groq_api_key() or _get_openai_api_key() or _get_deepgram_api_key():
         return True
     if _get_active_ai_mode() == "subscription":
         try:
@@ -189,27 +219,7 @@ def _resolve_stt_language(explicit_language: str | None = None) -> str | None:
     return raw
 
 # Common Whisper hallucinations produced on silent or low-energy Arabic/English clips
-_HALLUCINATION_PATTERNS = (
-    "اشتركوا في القناة",
-    "اشترك في القناة",
-    "شكرا للمشاهدة",
-    "شكراً للمشاهدة",
-    "شكرا على المشاهدة",
-    "شكراً على المشاهدة",
-    "ترجمة نانسي",
-    "نانسي قنقر",
-    "الترجمة:",
-    "لا تنسوا الاشتراك",
-    "لا تنسى الاشتراك",
-    "ادعمونا بالاشتراك",
-    "أوامر صوتية باللهجة المصرية",
-    "thank you for watching",
-    "thanks for watching",
-    "please subscribe",
-    "subtitles by",
-    "amara.org",
-    "mbc",
-)
+_HALLUCINATION_PATTERNS = ()
 
 
 def _wav_has_speech(path_file: str, *, min_rms: float = 20.0, min_peak: int = 80) -> bool:
@@ -439,6 +449,50 @@ def _transcribe_with_api_client(client, model_name: str, path_file: str, stt_pro
     return final_text
 
 
+def _transcribe_deepgram(
+    api_key: str,
+    model_name: str,
+    path_file: str,
+    stt_language: str | None = None,
+) -> str:
+    """Transcribe audio via Deepgram `/v1/listen` REST API (zero extra dependencies)."""
+    import httpx
+
+    params: dict[str, str] = {
+        "model": (model_name or "nova-3").strip(),
+        "smart_format": "true",
+    }
+    if stt_language in ("ar", "en"):
+        params["language"] = stt_language
+    else:
+        params["detect_language"] = "true"
+
+    mime = "audio/wav" if str(path_file).lower().endswith(".wav") else "audio/mpeg"
+    with open(path_file, "rb") as f:
+        audio_bytes = f.read()
+
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.post(
+            "https://api.deepgram.com/v1/listen",
+            params=params,
+            content=audio_bytes,
+            headers={
+                "Authorization": f"Token {api_key}",
+                "Content-Type": mime,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+    channels = ((data or {}).get("results") or {}).get("channels") or []
+    if not channels:
+        return ""
+    alts = (channels[0] or {}).get("alternatives") or []
+    if not alts:
+        return ""
+    return str((alts[0] or {}).get("transcript") or "").strip()
+
+
 def sound_to_text(path_file, *, process_offline: bool = False, language: str | None = None):
     if not _wav_has_speech(path_file):
         return ""
@@ -475,18 +529,44 @@ def sound_to_text(path_file, *, process_offline: bool = False, language: str | N
     if ai_mode == "local" and whisper_local_ok:
         return _transcribe_offline(path_file, stt_prompt, stt_language=stt_language)
 
-    # 4. Groq Whisper (`whisper-large-v3`) using saved Keyring `Groq` key (even when LLM is DeepSeek!) or `.env`
+    # 4. User's explicitly selected Cloud STT provider + model (Settings -> AI Providers -> Speech to text)
+    stt_provider, stt_model = _get_active_stt_config()
+    if stt_provider == "Deepgram":
+        dg_key = _get_deepgram_api_key()
+        if dg_key:
+            return _transcribe_deepgram(dg_key, stt_model, path_file, stt_language)
+    elif stt_provider == "OpenAI":
+        openai_key = _get_openai_api_key()
+        if openai_key:
+            return _transcribe_with_api_client(
+                _get_openai_client(openai_key),
+                stt_model or "whisper-1",
+                path_file,
+                stt_prompt,
+                stt_language,
+            )
+    elif stt_provider == "Groq":
+        groq_key = _get_groq_api_key()
+        if groq_key:
+            return _transcribe_with_api_client(
+                _get_groq_client(groq_key),
+                stt_model or "whisper-large-v3-turbo",
+                path_file,
+                stt_prompt,
+                stt_language,
+            )
+
+    # 5. Fallback across any other configured Cloud STT key (Groq -> OpenAI -> Deepgram)
     groq_key = _get_groq_api_key()
     if groq_key:
         return _transcribe_with_api_client(
             _get_groq_client(groq_key),
-            "whisper-large-v3",
+            "whisper-large-v3-turbo",
             path_file,
             stt_prompt,
             stt_language,
         )
 
-    # 5. OpenAI Whisper (`whisper-1`) using saved Keyring `OpenAI` key or env
     openai_key = _get_openai_api_key()
     if openai_key:
         return _transcribe_with_api_client(
@@ -497,12 +577,16 @@ def sound_to_text(path_file, *, process_offline: bool = False, language: str | N
             stt_language,
         )
 
+    dg_key = _get_deepgram_api_key()
+    if dg_key:
+        return _transcribe_deepgram(dg_key, "nova-3", path_file, stt_language)
+
     # 6. Automatic fallback to Offline Whisper Turbo if downloaded on disk
     if whisper_local_ok:
         return _transcribe_offline(path_file, stt_prompt, stt_language=stt_language)
 
     raise STTNotConfiguredError(
-        "لا توجد خدمة لتحويل الصوت لنص حالياً أضف مفتاح Groq في Settings AI Providers "
+        "لا توجد خدمة لتحويل الصوت لنص حالياً أضف مفتاح Speech to text في Settings AI Providers "
         "أو نزّل Offline Whisper من كارت System"
     )
 
@@ -511,7 +595,7 @@ def sound_to_text(path_file, *, process_offline: bool = False, language: str | N
 # edge-tts supports `rate` (+/-%) and `pitch` (+/-Hz) natively (SSML express-as
 # emotional styles are not supported by Microsoft's free Edge TTS endpoint).
 _VOICE_STYLE_PRESETS = {
-    "calm": {"pitch": -10, "rate_offset": 0},
+    "calm": {"pitch": -20, "rate_offset": -6},
     "clear": {"pitch": 6, "rate_offset": 0},
     "warm": {"pitch": -6, "rate_offset": 0},
 }
@@ -541,7 +625,7 @@ def build_tts_params(
     language: str,
     *,
     voice_style: str = "Calm",
-    speaking_speed: int = 55,
+    speaking_speed: int = 45,
     text: str = "",
 ) -> dict:
     """Compute edge-tts `(voice, rate, pitch)` from GENO system preferences."""
@@ -552,7 +636,7 @@ def build_tts_params(
     try:
         speed_clamped = max(0, min(100, int(round(float(speaking_speed)))))
     except (TypeError, ValueError):
-        speed_clamped = 55
+        speed_clamped = 45
 
     # Map 0..100 -> -45%..+45%, then apply subtle style offset and clamp safely
     base_rate = int(round((speed_clamped - 50) * 0.9))
@@ -590,7 +674,7 @@ async def say(
     language: str,
     *,
     voice_style: str = "Calm",
-    speaking_speed: int = 55,
+    speaking_speed: int = 45,
 ) -> str:
     import asyncio
 

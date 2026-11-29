@@ -417,7 +417,7 @@ def _execute_action(
     element_name: str = "",
     text_data: str = "",
     tab_index: Optional[int] = None,
-    max_elements: int = 150,
+    max_elements: int = 80,
 ) -> tuple[bool, str]:
     _, ActionChains, _, Keys, _, _, _, _ = _import_selenium()
     action = action.strip().lower()
@@ -612,7 +612,7 @@ def firefox_controller(
     profile_dir: Optional[str | Path] = None,
     delay: float = 0.2,
     stop_on_error: bool = True,
-    max_elements: int = 150,
+    max_elements: int = 80,
 ) -> str:
     """Control Ubuntu's installed Firefox browser via Selenium 4 + WebDriver BiDi."""
     act = action.strip().lower()

@@ -53,14 +53,18 @@ from llm_providers import (
     PROVIDERS,
     PROVIDER_BY_NAME,
     PROVIDER_NAMES,
+    STT_PROVIDERS,
+    STT_PROVIDER_BY_NAME,
+    STT_PROVIDER_NAMES,
     get_provider,
+    get_stt_provider,
 )
 
 AI_PROVIDER_DEFAULTS = {p.name: p.default_model for p in PROVIDERS}
 
 # Voice tone presets: clicking Calm / Clear / Warm updates tone + recommended speed & volume
 VOICE_STYLE_PRESETS = {
-    "Calm": {"speaking_speed": 45, "volume": 65},
+    "Calm": {"speaking_speed": 45, "volume": 70},
     "Clear": {"speaking_speed": 60, "volume": 85},
     "Warm": {"speaking_speed": 50, "volume": 75},
 }
@@ -99,6 +103,10 @@ class GenoBackend:
         "llm_base_url",
         "llm_api_key",
         "provider_configs",
+        "stt_provider",
+        "stt_model",
+        "stt_api_key",
+        "stt_provider_configs",
         "local_models_installed",
         "local_llm_model",
         "mcp_base_url",
@@ -115,6 +123,7 @@ class GenoBackend:
             KEYRING_SENTINEL,
             get_mcp_api_key,
             get_provider_api_key,
+            get_stt_api_key,
             migrate_plaintext_keys_to_keyring,
         )
 
@@ -122,9 +131,10 @@ class GenoBackend:
         migrate_plaintext_keys_to_keyring(self.CONFIG_FILE)
 
         default_provider = PROVIDERS[0]
+        default_stt_provider = STT_PROVIDERS[0]
         default_state = {
             "voice_style": "Calm",          # Calm | Clear | Warm
-            "speaking_speed": 55,           # 0 - 100
+            "speaking_speed": 45,           # 0 - 100
             "volume": 70,                   # 0 - 100
             "wake_word": True,              # True: require "GENO", False: record directly on speech
             "speak_responses": True,        # Enable/disable TTS playback
@@ -143,6 +153,13 @@ class GenoBackend:
             "provider_configs": {
                 p.name: {"model_name": p.default_model, "api_key": "", "base_url": p.base_url}
                 for p in PROVIDERS
+            },
+            "stt_provider": default_stt_provider.name,
+            "stt_model": default_stt_provider.default_model,
+            "stt_api_key": "",
+            "stt_provider_configs": {
+                p.name: {"model_name": p.default_model, "api_key": "", "base_url": p.base_url}
+                for p in STT_PROVIDERS
             },
             "local_models_installed": False,
             "local_llm_model": "",
@@ -168,8 +185,13 @@ class GenoBackend:
                                 if pname in PROVIDER_BY_NAME and isinstance(pcfg, dict):
                                     clean_pcfg = {k: v for k, v in pcfg.items() if k != "api_key"}
                                     default_state["provider_configs"][pname].update(clean_pcfg)
+                        if isinstance(saved.get("stt_provider_configs"), dict):
+                            for pname, pcfg in saved["stt_provider_configs"].items():
+                                if pname in STT_PROVIDER_BY_NAME and isinstance(pcfg, dict):
+                                    clean_pcfg = {k: v for k, v in pcfg.items() if k != "api_key"}
+                                    default_state["stt_provider_configs"][pname].update(clean_pcfg)
                         for k, v in saved.items():
-                            if k not in ("provider_configs", "llm_api_key", "mcp_api_key"):
+                            if k not in ("provider_configs", "stt_provider_configs", "llm_api_key", "stt_api_key", "mcp_api_key"):
                                 default_state[k] = v
             except Exception:
                 pass
@@ -195,7 +217,17 @@ class GenoBackend:
                                     default_state["provider_configs"][pname].update(clean_pcfg)
                     except Exception:
                         pass
-                elif k in ("llm_api_key", "mcp_api_key"):
+                elif k == "stt_provider_configs":
+                    try:
+                        parsed_map = json.loads(str(db_settings[k] or "{}"))
+                        if isinstance(parsed_map, dict):
+                            for pname, pcfg in parsed_map.items():
+                                if pname in STT_PROVIDER_BY_NAME and isinstance(pcfg, dict):
+                                    clean_pcfg = {pk: pv for pk, pv in pcfg.items() if pk != "api_key"}
+                                    default_state["stt_provider_configs"][pname].update(clean_pcfg)
+                    except Exception:
+                        pass
+                elif k in ("llm_api_key", "stt_api_key", "mcp_api_key"):
                     # Never trust plaintext from SQLite when Keyring sentinel is stored
                     val = str(db_settings[k] or "")
                     if val and val != KEYRING_SENTINEL:
@@ -207,6 +239,8 @@ class GenoBackend:
 
         if default_state.get("selected_provider") not in PROVIDER_BY_NAME:
             default_state["selected_provider"] = default_provider.name
+        if default_state.get("stt_provider") not in STT_PROVIDER_BY_NAME:
+            default_state["stt_provider"] = default_stt_provider.name
         if default_state.get("ai_mode") not in ("provider", "subscription", "local"):
             default_state["ai_mode"] = "provider"
 
@@ -217,6 +251,14 @@ class GenoBackend:
                 default_state["provider_configs"][p.name]["api_key"] = kr_key
         active_prov = default_state["selected_provider"]
         default_state["llm_api_key"] = default_state["provider_configs"][active_prov].get("api_key", "")
+
+        for sp in STT_PROVIDERS:
+            stt_kr = get_stt_api_key(sp.name, fallback_to_llm=True)
+            if stt_kr:
+                default_state["stt_provider_configs"][sp.name]["api_key"] = stt_kr
+        active_stt = default_state["stt_provider"]
+        default_state["stt_api_key"] = default_state["stt_provider_configs"][active_stt].get("api_key", "")
+
         mcp_kr = get_mcp_api_key()
         if mcp_kr:
             default_state["mcp_api_key"] = mcp_kr
@@ -231,10 +273,13 @@ class GenoBackend:
             os.makedirs(os.path.dirname(self.CONFIG_FILE), exist_ok=True)
             safe_state = {
                 k: v for k, v in self.state.items()
-                if k not in ("llm_api_key", "mcp_api_key", "provider_configs")
+                if k not in ("llm_api_key", "stt_api_key", "mcp_api_key", "provider_configs", "stt_provider_configs")
             }
             safe_state["provider_configs"] = scrub_provider_configs_dict(
                 self.state.get("provider_configs", {})
+            )
+            safe_state["stt_provider_configs"] = scrub_provider_configs_dict(
+                self.state.get("stt_provider_configs", {})
             )
             with open(self.CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(safe_state, f, indent=2)
@@ -388,6 +433,69 @@ class GenoBackend:
             self._persist_json()
 
         threading.Thread(target=_worker, name="geno-save-provider", daemon=True).start()
+        return True, ""
+
+    def save_stt_api_key(self, provider: str, model_name: str, api_key: str) -> tuple[bool, str]:
+        """Store Cloud STT API key strictly in OS Keyring; store metadata in SQLite."""
+        from secrets_store import (
+            KEYRING_SENTINEL,
+            scrub_provider_configs_dict,
+            set_stt_api_key,
+        )
+
+        spec = get_stt_provider(provider)
+        clean_model = (model_name or spec.default_model).strip()
+        clean_key = (api_key or "").strip()
+
+        try:
+            set_stt_api_key(spec.name, clean_key)
+        except Exception as exc:
+            return False, str(exc)
+
+        if "stt_provider_configs" not in self.state or not isinstance(self.state["stt_provider_configs"], dict):
+            self.state["stt_provider_configs"] = {}
+        self.state["stt_provider"] = spec.name
+        self.state["stt_model"] = clean_model
+        self.state["stt_api_key"] = clean_key
+        self.state["stt_provider_configs"][spec.name] = {
+            "model_name": clean_model,
+            "api_key": clean_key,
+            "base_url": spec.base_url,
+        }
+
+        safe_cfg_json = json.dumps(
+            scrub_provider_configs_dict(self.state["stt_provider_configs"]),
+            ensure_ascii=False,
+        )
+        key_marker = KEYRING_SENTINEL if clean_key else ""
+
+        def _worker():
+            try:
+                from database.db_manager import DatabaseManager
+                from database.user_preference import UserPreferenceManager
+
+                if not DatabaseManager.is_connected():
+                    DatabaseManager.connect()
+                UserPreferenceManager.update_preference("stt_provider", spec.name)
+                UserPreferenceManager.update_preference("stt_model", clean_model)
+                UserPreferenceManager.update_preference("stt_api_key", key_marker)
+                UserPreferenceManager.update_preference("stt_provider_configs", safe_cfg_json)
+            except Exception:
+                pass
+            try:
+                from ipc import GenoIPCClient
+
+                GenoIPCClient().reload_settings(
+                    {
+                        "stt_provider": spec.name,
+                        "stt_model": clean_model,
+                    }
+                )
+            except Exception:
+                pass
+            self._persist_json()
+
+        threading.Thread(target=_worker, name="geno-save-stt-provider", daemon=True).start()
         return True, ""
 
     def set_plan(self, plan_id: str, ends_at: Optional[str] = None):
@@ -631,7 +739,7 @@ class VoiceSegmentedControl(ctk.CTkFrame):
 class ModernDropdown(ctk.CTkFrame):
     """Scrollable dark dropdown whose popup tracks its trigger button live during scroll/resize."""
 
-    def __init__(self, master, root_window, options, initial, on_change=None, max_height=240, **kwargs):
+    def __init__(self, master, root_window, options, initial, on_change=None, max_height=240, height=40, font_size=12, **kwargs):
         super().__init__(master, fg_color="transparent", **kwargs)
         self.root_window = root_window
         self.options = list(options)
@@ -649,14 +757,14 @@ class ModernDropdown(ctk.CTkFrame):
             text=f"  {self.selected}",
             anchor="w",
             width=10,
-            height=40,
+            height=height,
             corner_radius=10,
             fg_color=BG_INPUT,
             hover_color="#18181D",
             border_width=1,
             border_color=BORDER_INPUT,
             text_color=TEXT_PRIMARY,
-            font=(FONT_FAMILY, 12, "bold"),
+            font=(FONT_FAMILY, font_size, "bold"),
             command=self.toggle_menu,
         )
         self.trigger.pack(fill="x")
@@ -872,7 +980,7 @@ class GenoOrbCanvas(tk.Canvas):
     def __init__(self, master, plan_text="free_plan", on_click=None, logo_path="icons/logo.png"):
         super().__init__(
             master,
-            width=250,
+            width=218,
             height=300,
             bg=BG_MAIN,
             highlightthickness=0,
@@ -890,14 +998,14 @@ class GenoOrbCanvas(tk.Canvas):
         self._alive = True
         self._anim_job = None
 
-        self.cx, self.cy = 104, 150
-        self.r_outer = 82
-        self.r_inner = 72
-        self.node_x = 236
+        self.cx, self.cy = 90, 150
+        self.r_outer = 74
+        self.r_inner = 65
+        self.node_x = 206
         self.node_ys = [52, 150, 248]
 
         self.logo_frames = load_geno_logo_frames(
-            logo_path, base_size=90, steps=20, min_scale=0.92, max_scale=1.07, master=self
+            logo_path, base_size=82, steps=20, min_scale=0.92, max_scale=1.07, master=self
         )
 
         self.bind("<Motion>", self._on_motion)
@@ -1087,7 +1195,7 @@ class BezierConnectorCanvas(tk.Canvas):
     def __init__(self, master):
         super().__init__(
             master,
-            width=52,
+            width=36,
             height=300,
             bg=BG_MAIN,
             highlightthickness=0,
@@ -1128,9 +1236,9 @@ class BezierConnectorCanvas(tk.Canvas):
         y0 = self.source_ys[self.active_idx]
         y1 = self.target_y
         p0 = (0, y0)
-        p1 = (24, y0)
-        p2 = (28, y1)
-        p3 = (52, y1)
+        p1 = (16, y0)
+        p2 = (20, y1)
+        p3 = (36, y1)
 
         steps = max(2, int(28 * self.progress))
         coords = []
@@ -1645,7 +1753,7 @@ class GenoSettingsPage(ctk.CTkFrame):
                 button_color="#FFFFFF",
                 button_hover_color="#F0F0F5",
                 variable=var,
-                command=lambda v=var: self.backend.update_setting("process_offline", v.get()),
+                command=lambda v=var: self._on_process_offline_toggled(v.get()),
             )
             self.toggle_switches["process_offline"] = sw
             if is_on:
@@ -1780,7 +1888,7 @@ class GenoSettingsPage(ctk.CTkFrame):
         self.orb_canvas.grid(row=0, column=0, sticky="nw")
 
         # Col 1: 3 Staggered Hub Cards
-        self.cards_col = ctk.CTkFrame(self.hub_wrap, fg_color="transparent", width=278, height=300)
+        self.cards_col = ctk.CTkFrame(self.hub_wrap, fg_color="transparent", width=236, height=300)
         self.cards_col.grid(row=0, column=1, sticky="nw", padx=(2, 0))
         self.cards_col.grid_propagate(False)
 
@@ -1805,7 +1913,7 @@ class GenoSettingsPage(ctk.CTkFrame):
     def _create_hub_card(self, parent, idx, icon_char, title, desc):
         card = ctk.CTkFrame(
             parent,
-            width=272,
+            width=230,
             height=90,
             fg_color=BG_CARD,
             border_width=1,
@@ -1816,19 +1924,19 @@ class GenoSettingsPage(ctk.CTkFrame):
         card.pack_propagate(False)
 
         inner = ctk.CTkFrame(card, fg_color="transparent")
-        inner.pack(fill="both", expand=True, padx=13, pady=12)
+        inner.pack(fill="both", expand=True, padx=11, pady=12)
 
-        icon_box = ctk.CTkFrame(inner, width=42, height=42, fg_color=ACCENT_RED_BG, corner_radius=11)
-        icon_box.pack(side="left", padx=(0, 12))
+        icon_box = ctk.CTkFrame(inner, width=38, height=38, fg_color=ACCENT_RED_BG, corner_radius=10)
+        icon_box.pack(side="left", padx=(0, 10))
         icon_box.pack_propagate(False)
-        icon_lbl = ctk.CTkLabel(icon_box, text=icon_char, font=(FONT_FAMILY, 18), text_color=ACCENT_RED)
+        icon_lbl = ctk.CTkLabel(icon_box, text=icon_char, font=(FONT_FAMILY, 16), text_color=ACCENT_RED)
         icon_lbl.place(relx=0.5, rely=0.5, anchor="center")
 
         txt = ctk.CTkFrame(inner, fg_color="transparent")
         txt.pack(side="left", fill="both", expand=True)
-        t_lbl = ctk.CTkLabel(txt, text=title, font=(FONT_FAMILY, 13, "bold"), text_color=TEXT_PRIMARY, anchor="w")
+        t_lbl = ctk.CTkLabel(txt, text=title, font=(FONT_FAMILY, 12.5, "bold"), text_color=TEXT_PRIMARY, anchor="w")
         t_lbl.pack(anchor="w")
-        d_lbl = ctk.CTkLabel(txt, text=desc, font=(FONT_FAMILY, 11), text_color=TEXT_SECONDARY, justify="left", anchor="w")
+        d_lbl = ctk.CTkLabel(txt, text=desc, font=(FONT_FAMILY, 10), text_color=TEXT_SECONDARY, justify="left", anchor="w")
         d_lbl.pack(anchor="w", pady=(2, 0))
 
         def on_click(_e):
@@ -2060,7 +2168,13 @@ class GenoSettingsPage(ctk.CTkFrame):
         plan_title = "GENO Echo" if new_plan_id == "echo_plan" else "GENO Free"
         self.show_toast(f"Active plan updated to {plan_title}", accent=TEXT_GREEN)
 
-    # --- DETAIL PANEL 1: AI PROVIDERS ---
+    # --- DETAIL PANEL 1: AI PROVIDERS (SPLIT: SPEECH TO TEXT | LANGUAGE MODEL) ---
+    def _on_process_offline_toggled(self, enabled: bool):
+        self.backend.update_setting("process_offline", bool(enabled))
+        if self.active_hub_idx == 1 and hasattr(self, "detail_container") and self.detail_container.winfo_exists():
+            self._clear_detail_panel()
+            self._render_ai_providers_panel()
+
     def _render_ai_providers_panel(self):
         panel = ctk.CTkFrame(
             self.detail_container,
@@ -2072,8 +2186,164 @@ class GenoSettingsPage(ctk.CTkFrame):
         panel.pack(fill="x", pady=(6, 0))
 
         inner = ctk.CTkFrame(panel, fg_color="transparent")
-        inner.pack(fill="both", expand=True, padx=20, pady=18)
+        inner.pack(fill="both", expand=True, padx=14, pady=15)
 
+        use_local_stt = bool(
+            self.backend.state.get("process_offline", False)
+            and self.backend.state.get("whisper_offline_installed", False)
+        )
+
+        # When Cloud STT is active (offline Whisper OFF), split into 2 columns:
+        # Left = Speech to text (Cloud STT), Right = Language model (LLM).
+        # When Offline Whisper is ON, show a clean single Language model panel with an offline STT badge.
+        if not use_local_stt:
+            inner.grid_columnconfigure(0, weight=1, uniform="ai_split")
+            inner.grid_columnconfigure(1, weight=0)
+            inner.grid_columnconfigure(2, weight=1, uniform="ai_split")
+
+            stt_col = ctk.CTkFrame(inner, fg_color="transparent")
+            stt_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+
+            divider = tk.Frame(inner, width=1, bg="#26262C", bd=0, highlightthickness=0)
+            divider.grid(row=0, column=1, sticky="ns", pady=4)
+
+            llm_col = ctk.CTkFrame(inner, fg_color="transparent")
+            llm_col.grid(row=0, column=2, sticky="nsew", padx=(10, 0))
+
+            self._build_stt_column(stt_col)
+            self._build_llm_column(llm_col, show_offline_stt_badge=False)
+        else:
+            llm_col = ctk.CTkFrame(inner, fg_color="transparent")
+            llm_col.pack(fill="both", expand=True)
+            self._build_llm_column(llm_col, show_offline_stt_badge=True)
+
+    def _build_stt_column(self, parent):
+        cur_stt = self.backend.state.get("stt_provider", STT_PROVIDER_NAMES[0])
+        if cur_stt not in STT_PROVIDER_BY_NAME:
+            cur_stt = STT_PROVIDER_NAMES[0]
+        stt_spec = get_stt_provider(cur_stt)
+        stt_cfg = self.backend.state.get("stt_provider_configs", {}).get(
+            cur_stt, {"model_name": stt_spec.default_model, "api_key": ""}
+        )
+
+        ctk.CTkLabel(
+            parent,
+            text="Speech to text",
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            parent,
+            text="Voice to text online",
+            font=(FONT_FAMILY, 10),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        ).pack(anchor="w", pady=(1, 12))
+
+        ctk.CTkLabel(
+            parent,
+            text="SELECT PROVIDER",
+            font=(FONT_FAMILY, 8.5, "bold"),
+            text_color=TEXT_SECONDARY,
+        ).pack(anchor="w", pady=(0, 5))
+        self.stt_provider_dd = ModernDropdown(
+            parent,
+            root_window=self.winfo_toplevel(),
+            options=list(STT_PROVIDER_NAMES),
+            initial=cur_stt,
+            on_change=self._on_stt_provider_changed,
+            height=36,
+            font_size=11,
+        )
+        self.stt_provider_dd.pack(fill="x", pady=(0, 12))
+
+        ctk.CTkLabel(
+            parent,
+            text="MODEL NAME",
+            font=(FONT_FAMILY, 8.5, "bold"),
+            text_color=TEXT_SECONDARY,
+        ).pack(anchor="w", pady=(0, 5))
+        saved_stt_model = (stt_cfg.get("model_name") or stt_spec.default_model).strip()
+        self.stt_model_entry = ctk.CTkEntry(
+            parent,
+            height=36,
+            corner_radius=10,
+            fg_color=BG_INPUT,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            placeholder_text=stt_spec.default_model,
+            placeholder_text_color="#6E6E74",
+            font=(FONT_MONO, 10.5),
+        )
+        self.stt_model_entry.insert(0, saved_stt_model)
+        self.stt_model_entry.pack(fill="x", pady=(0, 12))
+        self.stt_model_entry.bind("<FocusIn>", lambda _e: self.stt_model_entry.configure(border_color=ACCENT_RED))
+        self.stt_model_entry.bind("<FocusOut>", lambda _e: self.stt_model_entry.configure(border_color=BORDER_INPUT))
+
+        ctk.CTkLabel(
+            parent,
+            text="API KEY",
+            font=(FONT_FAMILY, 8.5, "bold"),
+            text_color=TEXT_SECONDARY,
+        ).pack(anchor="w", pady=(0, 5))
+
+        key_row = ctk.CTkFrame(parent, fg_color="transparent")
+        key_row.pack(fill="x")
+        key_row.grid_columnconfigure(0, weight=1)
+        key_row.grid_columnconfigure(1, weight=0)
+
+        self.stt_api_key_entry = ctk.CTkEntry(
+            key_row,
+            height=36,
+            corner_radius=10,
+            fg_color=BG_INPUT,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            placeholder_text="Paste API key",
+            placeholder_text_color="#6E6E74",
+            show="•",
+            font=(FONT_FAMILY, 11),
+        )
+        if stt_cfg.get("api_key"):
+            self.stt_api_key_entry.insert(0, stt_cfg["api_key"])
+            self.stt_api_key_entry._entry.configure(show="•")
+        self.stt_api_key_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        def _on_stt_key_focus_in(_e):
+            self.stt_api_key_entry.configure(border_color=ACCENT_RED)
+            self.stt_api_key_entry._entry.configure(show="•")
+
+        def _on_stt_key_focus_out(_e):
+            self.stt_api_key_entry.configure(border_color=BORDER_INPUT)
+            if self.stt_api_key_entry.get():
+                self.stt_api_key_entry._entry.configure(show="•")
+
+        def _on_stt_key_input(_e):
+            self.stt_api_key_entry._entry.configure(show="•")
+            self._sync_save_stt_key_button()
+
+        self.stt_api_key_entry.bind("<FocusIn>", _on_stt_key_focus_in, add="+")
+        self.stt_api_key_entry.bind("<FocusOut>", _on_stt_key_focus_out, add="+")
+        self.stt_api_key_entry.bind("<KeyPress>", lambda _e: self.stt_api_key_entry._entry.configure(show="•"), add="+")
+        self.stt_api_key_entry.bind("<KeyRelease>", _on_stt_key_input, add="+")
+
+        self.save_stt_key_btn = ctk.CTkButton(
+            key_row,
+            text="Save",
+            width=54,
+            height=36,
+            corner_radius=12,
+            font=(FONT_FAMILY, 11, "bold"),
+            text_color=TEXT_DARK,
+            command=self._save_stt_provider_key,
+        )
+        self.save_stt_key_btn.grid(row=0, column=1, sticky="e")
+        self._sync_save_stt_key_button()
+
+    def _build_llm_column(self, parent, *, show_offline_stt_badge: bool = False):
         cur_prov = self.backend.state.get("selected_provider", PROVIDER_NAMES[0])
         if cur_prov not in PROVIDER_BY_NAME:
             cur_prov = PROVIDER_NAMES[0]
@@ -2082,23 +2352,70 @@ class GenoSettingsPage(ctk.CTkFrame):
             cur_prov, {"model_name": spec.default_model, "api_key": ""}
         )
 
-        # 1) PROVIDER
-        ctk.CTkLabel(inner, text="PROVIDER", font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 6))
+        hdr = ctk.CTkFrame(parent, fg_color="transparent")
+        hdr.pack(fill="x", pady=(0, 12))
+        hdr_left = ctk.CTkFrame(hdr, fg_color="transparent")
+        hdr_left.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(
+            hdr_left,
+            text="Language model",
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            hdr_left,
+            text="Understands the task",
+            font=(FONT_FAMILY, 10),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        ).pack(anchor="w", pady=(1, 0))
+
+        if show_offline_stt_badge:
+            badge = ctk.CTkFrame(
+                hdr,
+                fg_color="#102117",
+                border_width=1,
+                border_color="#2A5B3E",
+                corner_radius=12,
+            )
+            badge.pack(side="right", anchor="n")
+            ctk.CTkLabel(
+                badge,
+                text="Voice: Offline Whisper",
+                font=(FONT_FAMILY, 10, "bold"),
+                text_color=TEXT_GREEN,
+            ).pack(padx=10, pady=4)
+
+        # 1) SELECT PROVIDER
+        ctk.CTkLabel(
+            parent,
+            text="SELECT PROVIDER",
+            font=(FONT_FAMILY, 8.5, "bold"),
+            text_color=TEXT_SECONDARY,
+        ).pack(anchor="w", pady=(0, 5))
         self.provider_dd = ModernDropdown(
-            inner,
+            parent,
             root_window=self.winfo_toplevel(),
             options=list(PROVIDER_NAMES),
             initial=cur_prov,
             on_change=self._on_provider_changed,
+            height=36,
+            font_size=11,
         )
-        self.provider_dd.pack(fill="x", pady=(0, 14))
+        self.provider_dd.pack(fill="x", pady=(0, 12))
 
-        # 2) MODEL NAME (editable input, pre-filled with provider default model)
-        ctk.CTkLabel(inner, text="MODEL NAME", font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 6))
+        # 2) MODEL NAME
+        ctk.CTkLabel(
+            parent,
+            text="MODEL NAME",
+            font=(FONT_FAMILY, 8.5, "bold"),
+            text_color=TEXT_SECONDARY,
+        ).pack(anchor="w", pady=(0, 5))
         saved_model_id = (prov_cfg.get("model_name") or spec.default_model).strip()
         self.model_entry = ctk.CTkEntry(
-            inner,
-            height=42,
+            parent,
+            height=36,
             corner_radius=10,
             fg_color=BG_INPUT,
             border_width=1,
@@ -2106,32 +2423,43 @@ class GenoSettingsPage(ctk.CTkFrame):
             text_color=TEXT_PRIMARY,
             placeholder_text=spec.default_model,
             placeholder_text_color="#6E6E74",
-            font=(FONT_MONO, 12),
+            font=(FONT_MONO, 10.5),
         )
         self.model_entry.insert(0, saved_model_id)
-        self.model_entry.pack(fill="x", pady=(0, 14))
+        self.model_entry.pack(fill="x", pady=(0, 12))
         self.model_entry.bind("<FocusIn>", lambda _e: self.model_entry.configure(border_color=ACCENT_RED))
         self.model_entry.bind("<FocusOut>", lambda _e: self.model_entry.configure(border_color=BORDER_INPUT))
 
-        # 3) API KEY (Always masked with dots • even while typing)
-        ctk.CTkLabel(inner, text="API KEY", font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 6))
+        # 3) API KEY + Inline Save button
+        ctk.CTkLabel(
+            parent,
+            text="API KEY",
+            font=(FONT_FAMILY, 8.5, "bold"),
+            text_color=TEXT_SECONDARY,
+        ).pack(anchor="w", pady=(0, 5))
+
+        key_row = ctk.CTkFrame(parent, fg_color="transparent")
+        key_row.pack(fill="x")
+        key_row.grid_columnconfigure(0, weight=1)
+        key_row.grid_columnconfigure(1, weight=0)
+
         self.api_key_entry = ctk.CTkEntry(
-            inner,
-            height=42,
+            key_row,
+            height=36,
             corner_radius=10,
             fg_color=BG_INPUT,
             border_width=1,
             border_color=BORDER_INPUT,
             text_color=TEXT_PRIMARY,
-            placeholder_text="Paste your API key",
+            placeholder_text="Paste API key",
             placeholder_text_color="#6E6E74",
             show="•",
-            font=(FONT_FAMILY, 13),
+            font=(FONT_FAMILY, 11),
         )
         if prov_cfg.get("api_key"):
             self.api_key_entry.insert(0, prov_cfg["api_key"])
             self.api_key_entry._entry.configure(show="•")
-        self.api_key_entry.pack(fill="x", pady=(0, 16))
+        self.api_key_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
         def _on_key_focus_in(_e):
             self.api_key_entry.configure(border_color=ACCENT_RED)
@@ -2152,17 +2480,55 @@ class GenoSettingsPage(ctk.CTkFrame):
         self.api_key_entry.bind("<KeyRelease>", _on_key_input, add="+")
 
         self.save_key_btn = ctk.CTkButton(
-            inner,
-            text="Save key",
-            width=106,
-            height=38,
-            corner_radius=19,
-            font=(FONT_FAMILY, 12, "bold"),
+            key_row,
+            text="Save",
+            width=54,
+            height=36,
+            corner_radius=12,
+            font=(FONT_FAMILY, 11, "bold"),
             text_color=TEXT_DARK,
             command=self._save_provider_key,
         )
-        self.save_key_btn.pack(anchor="e")
+        self.save_key_btn.grid(row=0, column=1, sticky="e")
         self._sync_save_key_button()
+
+    def _on_stt_provider_changed(self, provider: str):
+        spec = get_stt_provider(provider)
+        cfg = self.backend.state.get("stt_provider_configs", {}).get(
+            spec.name, {"model_name": spec.default_model, "api_key": ""}
+        )
+        saved_model_id = (cfg.get("model_name") or spec.default_model).strip()
+        self.stt_model_entry.delete(0, "end")
+        self.stt_model_entry.configure(placeholder_text=spec.default_model)
+        self.stt_model_entry.insert(0, saved_model_id)
+
+        self.stt_api_key_entry.delete(0, "end")
+        if cfg.get("api_key"):
+            self.stt_api_key_entry.insert(0, cfg["api_key"])
+            self.stt_api_key_entry._entry.configure(show="•")
+        self._sync_save_stt_key_button()
+
+    def _sync_save_stt_key_button(self):
+        if not hasattr(self, "save_stt_key_btn") or not self.save_stt_key_btn.winfo_exists():
+            return
+        has_key = len(self.stt_api_key_entry.get().strip()) > 0
+        if has_key:
+            self.save_stt_key_btn.configure(fg_color=ACCENT_RED, hover_color=ACCENT_RED_HOV, state="normal")
+        else:
+            self.save_stt_key_btn.configure(fg_color=ACCENT_RED_DIM, hover_color=ACCENT_RED_DIM, state="disabled")
+
+    def _save_stt_provider_key(self):
+        provider = self.stt_provider_dd.selected
+        spec = get_stt_provider(provider)
+        model_name = (self.stt_model_entry.get() or "").strip() or spec.default_model
+        api_key = self.stt_api_key_entry.get().strip()
+        if not api_key:
+            return
+        ok, _err_msg = self.backend.save_stt_api_key(spec.name, model_name, api_key)
+        if not ok:
+            self.show_toast("Could not save Speech-to-Text API key securely on this system.", accent=ACCENT_RED, duration_ms=5000)
+            return
+        self.show_toast(f"Speech-to-Text saved: {spec.name} ({model_name})", accent=TEXT_GREEN)
 
     def _on_provider_changed(self, provider: str):
         spec = get_provider(provider)
@@ -2288,6 +2654,9 @@ class GenoSettingsPage(ctk.CTkFrame):
             if force_redraw or w_sig != self._last_whisper_ui_sig:
                 self._last_whisper_ui_sig = w_sig
                 self._render_offline_voice_row()
+                if self.active_hub_idx == 1 and hasattr(self, "detail_container") and self.detail_container.winfo_exists():
+                    self._clear_detail_panel()
+                    self._render_ai_providers_panel()
 
         if (
             self.active_hub_idx == 2

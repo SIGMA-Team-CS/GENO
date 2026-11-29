@@ -61,14 +61,18 @@ MULTIPLE ACTIONS & UI WORKFLOW:
 - Execute ONLY what the user actually requested; do NOT invent extra follow-up steps.
 - For UI tasks on pages/settings where labels may be in another language (e.g., Danish/Arabic Chrome settings) or inside a newly opened dialog: NEVER guess labels blindly in one sequence. First navigate/click, then call `explore` to read the EXACT visible element labels, then continue step by step using those exact labels.
 - If a UI action fails because an element was not found, DO NOT give up immediately: call `explore` to see the real elements on screen and retry with the exact visible label.
+- STRICT 3-TIER UI CONTROL HIERARCHY:
+  1. TIER 1 (ALWAYS FIRST): For native Linux desktop apps (Settings, Files, Calculator, Text Editor, GTK/Qt apps) ALWAYS try `linux_app_controller` (AT-SPI2) FIRST. For browsers, websites (including YouTube), and Electron apps ALWAYS try `web_app_controller` (Playwright) or `firefox_controller` (Selenium) FIRST.
+  2. TIER 2 (FALLBACK ONLY): Call `screen_controller` (OCR + mouse/keyboard) ONLY AFTER Tier 1 fails, cannot find/click an element, or hits a limit — OR when the user explicitly asks what is visible on their screen right now. NEVER jump straight to `screen_controller` before trying AT-SPI2 / Playwright first. When using `screen_controller`, call `action="inspect"` first to get exact `(x, y)` coordinates, then interact via `click_text` / `click` / `type_text` / `hotkey` / `scroll` / `sequence`.
+  3. TIER 3 (LAST RESORT): `run_shell_script` ONLY for terminal/file/git/system tasks that no dedicated tool covers.
 - If the user requests multiple desktop actions, call tools step by step until all requested actions are completed.
 
 TOOL SELECTION PRIORITY (STRICT):
 - ALWAYS pick the most specific dedicated tool first.
 - `run_shell_script` (terminal/Bash) is STRICTLY A LAST RESORT — use ONLY when no dedicated tool applies (custom shell/git/dev commands, listing files, disk/process checks).
 - NEVER use `run_shell_script` for:
-  * Opening or operating native Linux desktop apps (Calculator, Files, Settings, etc.) -> ALWAYS use `linux_app_controller` (`action="open"` to launch; `action="sequence"` for multi-step UI tasks, e.g. Calculator `5+5` -> `app_name="calculator"`, `action="sequence"` clicking `"5"`, `"+"`, `"5"`, `"="`).
-  * Browsers or Electron apps -> ALWAYS use `firefox_controller` / `close_firefox` or `web_app_controller`.
+  * Opening or operating native Linux desktop apps (Calculator, Files, Settings, etc.) -> ALWAYS use `linux_app_controller` (AT-SPI2) FIRST; only fall back to `screen_controller` if AT-SPI2 fails or misses elements.
+  * Browsers or Electron apps -> ALWAYS use `web_app_controller` (Playwright) or `firefox_controller` / `close_firefox` FIRST; only fall back to `screen_controller` if Playwright/Selenium fails or cannot interact with the element.
   * Web search or fetching URLs -> ALWAYS use `web_search`.
   * Volume/mute/shutdown -> ALWAYS use `Basic_Actions`.
   * System status/media/Wi-Fi/Bluetooth/clipboard -> ALWAYS use `get_system_status`, `media_control`, `connectivity_control`, or `clipboard_manager`.
@@ -302,6 +306,149 @@ def _build_language_directive(language: Optional[str]) -> Optional[SystemMessage
             )
         )
     return None
+
+
+def _msg_text_len(msg: Any) -> int:
+    content = getattr(msg, "content", "")
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        return sum(len(str(it)) for it in content)
+    return len(str(content or ""))
+
+
+def _truncate_tool_message(msg: ToolMessage, max_chars: int, suffix: str) -> ToolMessage:
+    content = msg.content
+    text = content if isinstance(content, str) else str(content or "")
+    if len(text) <= max_chars:
+        return msg
+    trimmed = text[:max_chars].rstrip() + suffix
+    return msg.model_copy(update={"content": trimmed})
+
+
+def _compact_request_messages(
+    messages: List[Any],
+    *,
+    latest_tool_chars: int = 2800,
+    older_tool_chars: int = 280,
+    max_pre_turn_history: int = 6,
+    max_total_chars: int = 13500,
+) -> List[Any]:
+    """Compact stale tool outputs and older history so multi-step ReAct turns stay under TPM limits.
+
+    Always preserves `AIMessage(tool_calls)` -> `ToolMessage(tool_call_id)` pairing for the
+    active turn so OpenAI/Groq API validation never rejects the payload.
+    """
+    if not messages:
+        return messages
+
+    msgs = list(messages)
+
+    # Locate the current turn's HumanMessage so we never drop active-turn messages
+    last_human_idx = -1
+    for i in range(len(msgs) - 1, -1, -1):
+        if isinstance(msgs[i], HumanMessage):
+            last_human_idx = i
+            break
+
+    # 1. Trim older chat history BEFORE the current turn (keeping SystemMessages intact)
+    if last_human_idx > 0:
+        prefix = msgs[:last_human_idx]
+        active = msgs[last_human_idx:]
+        sys_prefix = [m for m in prefix if isinstance(m, SystemMessage)]
+        chat_prefix = [m for m in prefix if not isinstance(m, SystemMessage)]
+        if max_pre_turn_history <= 0:
+            chat_prefix = []
+        elif len(chat_prefix) > max_pre_turn_history:
+            chat_prefix = chat_prefix[-max_pre_turn_history:]
+        # Never start chat_prefix with an orphaned ToolMessage
+        while chat_prefix and isinstance(chat_prefix[0], ToolMessage):
+            chat_prefix.pop(0)
+        msgs = sys_prefix + chat_prefix + active
+
+    # 2. Compact ToolMessages: keep the latest ToolMessage rich, shrink stale earlier ones
+    tool_indices = [i for i, m in enumerate(msgs) if isinstance(m, ToolMessage)]
+    if tool_indices:
+        last_tool_i = tool_indices[-1]
+        for idx in tool_indices:
+            if idx == last_tool_i:
+                msgs[idx] = _truncate_tool_message(
+                    msgs[idx],
+                    latest_tool_chars,
+                    "\n... [output truncated to fit model token limit]",
+                )
+            else:
+                msgs[idx] = _truncate_tool_message(
+                    msgs[idx],
+                    older_tool_chars,
+                    "\n... [earlier tool output compacted]",
+                )
+
+    # 3. Hard total-character budget guard (leaves room for ~2.5k-3k tokens of tool schemas)
+    total_chars = sum(_msg_text_len(m) for m in msgs)
+    if total_chars > max_total_chars:
+        # First drop any remaining pre-turn non-system history
+        last_human_idx = -1
+        for i in range(len(msgs) - 1, -1, -1):
+            if isinstance(msgs[i], HumanMessage):
+                last_human_idx = i
+                break
+        if last_human_idx > 0:
+            msgs = [m for m in msgs[:last_human_idx] if isinstance(m, SystemMessage)] + msgs[last_human_idx:]
+            total_chars = sum(_msg_text_len(m) for m in msgs)
+
+    if total_chars > max_total_chars:
+        tool_indices = [i for i, m in enumerate(msgs) if isinstance(m, ToolMessage)]
+        if tool_indices:
+            last_tool_i = tool_indices[-1]
+            for idx in tool_indices:
+                cap = min(latest_tool_chars, 1800) if idx == last_tool_i else min(older_tool_chars, 120)
+                msgs[idx] = _truncate_tool_message(msgs[idx], cap, "\n... [compacted]")
+
+    return msgs
+
+
+def _is_payload_too_large_error(exc: Exception) -> bool:
+    code = getattr(exc, "status_code", None)
+    if code == 413:
+        return True
+    low = str(exc or "").lower()
+    return (
+        "error code: 413" in low
+        or "payload too large" in low
+        or "request too large" in low
+        or ("tpm" in low and "requested" in low and "limit" in low)
+    )
+
+
+def _build_context_compaction_middleware():
+    """Keep multi-step ReAct model calls under strict TPM limits (e.g. Groq 8k TPM).
+
+    Compacts stale `ToolMessage` outputs (like earlier `explore`/`inspect` dumps) before
+    sending to the LLM, and performs an immediate ultra-compact retry if HTTP 413 occurs.
+    """
+
+    @wrap_model_call
+    def compact_model_context(request: Any, handler: Any) -> Any:
+        raw_msgs = list(getattr(request, "messages", None) or [])
+        compacted = _compact_request_messages(raw_msgs)
+        eff_req = request.override(messages=compacted) if compacted != raw_msgs else request
+        try:
+            return handler(eff_req)
+        except Exception as exc:
+            if not _is_payload_too_large_error(exc):
+                raise
+            log.warning("HTTP 413 / TPM payload limit hit; retrying with ultra-compact context.")
+            tight = _compact_request_messages(
+                raw_msgs,
+                latest_tool_chars=1200,
+                older_tool_chars=90,
+                max_pre_turn_history=0,
+                max_total_chars=6500,
+            )
+            return handler(request.override(messages=tight))
+
+    return compact_model_context
 
 
 def _build_inline_tool_call_recovery_middleware(valid_tool_names: set[str]):
@@ -613,6 +760,7 @@ class GenoLangChainAgent:
                     on_failure="error",
                 )
             )
+            middleware.append(_build_context_compaction_middleware())
             middleware.append(
                 _build_inline_tool_call_recovery_middleware(set(self._tool_map.keys()))
             )

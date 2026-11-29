@@ -115,7 +115,7 @@ class GenoBackgroundService:
         # Live runtime preferences synced from SQLite `preferences` table
         self._settings_lock = threading.Lock()
         self._voice_style: str = "Calm"
-        self._speaking_speed: int = 55
+        self._speaking_speed: int = 45
         self._volume: int = 70
         self._wake_word_event = threading.Event()
         self._wake_word_event.set()  # True = require wake word 'GENO', False = direct speech recording
@@ -240,7 +240,7 @@ class GenoBackgroundService:
 
         with self._settings_lock:
             self._voice_style = str(prefs.get("voice_style", "Calm"))
-            self._speaking_speed = int(prefs.get("speaking_speed", 55))
+            self._speaking_speed = int(prefs.get("speaking_speed", 45))
             self._volume = int(prefs.get("volume", 70))
             self._process_offline = bool(prefs.get("process_offline", False))
             self._stt_language = str(prefs.get("stt_language", "auto") or "auto").strip().lower()

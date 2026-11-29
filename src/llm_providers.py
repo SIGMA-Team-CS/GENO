@@ -63,6 +63,12 @@ PROVIDERS: Tuple[ProviderSpec, ...] = (
         supports_reasoning_effort=True,
     ),
     ProviderSpec(
+        name="Grok (xAI)",
+        base_url="https://api.x.ai/v1",
+        default_model="grok-4",
+        supports_reasoning_effort=False,
+    ),
+    ProviderSpec(
         name="Moonshot AI (Kimi)",
         base_url="https://api.moonshot.ai/v1",
         default_model="kimi-k3.1-pro",
@@ -82,6 +88,39 @@ PROVIDER_NAMES: Tuple[str, ...] = tuple(p.name for p in PROVIDERS)
 
 def get_provider(name: str) -> ProviderSpec:
     return PROVIDER_BY_NAME.get(name, PROVIDERS[0])
+
+
+@dataclass(frozen=True)
+class STTProviderSpec:
+    name: str
+    base_url: str
+    default_model: str
+
+
+STT_PROVIDERS: Tuple[STTProviderSpec, ...] = (
+    STTProviderSpec(
+        name="Groq",
+        base_url="https://api.groq.com/openai/v1",
+        default_model="whisper-large-v3-turbo",
+    ),
+    STTProviderSpec(
+        name="OpenAI",
+        base_url="https://api.openai.com/v1",
+        default_model="whisper-1",
+    ),
+    STTProviderSpec(
+        name="Deepgram",
+        base_url="https://api.deepgram.com/v1/listen",
+        default_model="nova-3",
+    ),
+)
+
+STT_PROVIDER_BY_NAME: Dict[str, STTProviderSpec] = {p.name: p for p in STT_PROVIDERS}
+STT_PROVIDER_NAMES: Tuple[str, ...] = tuple(p.name for p in STT_PROVIDERS)
+
+
+def get_stt_provider(name: str) -> STTProviderSpec:
+    return STT_PROVIDER_BY_NAME.get(name, STT_PROVIDERS[0])
 
 
 def provider_supports_reasoning_effort(base_url: str, model: str) -> bool:

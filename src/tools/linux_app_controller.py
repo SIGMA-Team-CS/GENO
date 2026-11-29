@@ -207,7 +207,7 @@ def _execute_action(
     action: str,
     element_name: str = "",
     text_data: str = "",
-    max_elements: int = 150,
+    max_elements: int = 80,
 ) -> tuple[bool, str]:
     """Execute one action against an already-connected AT-SPI2 `app`. Returns `(ok, message)`."""
     action = action.strip().lower()
@@ -311,12 +311,31 @@ def _execute_action(
             element.text = text_data
             return True, f"Typed into '{element_name}' (EditableText)."
         except Exception:
-            _, type_text = _load_dogtail_rawinput()
+            key_combo, type_text = _load_dogtail_rawinput()
             try:
                 element.grab_focus()
             except Exception:
                 element.click()
             time.sleep(0.15)
+            # For Unicode/Arabic text, paste via clipboard (Wayland wl-copy / X11 xclip)
+            # because simulated key typing often garbles non-ASCII layouts.
+            if any(ord(ch) > 127 for ch in text_data):
+                try:
+                    try:
+                        from .screen_controller import _read_clipboard, _write_clipboard
+                    except ImportError:
+                        from screen_controller import _read_clipboard, _write_clipboard  # type: ignore[no-redef]
+
+                    prev_clip = _read_clipboard()
+                    if _write_clipboard(text_data):
+                        time.sleep(0.06)
+                        key_combo("<Control>v")
+                        time.sleep(0.12)
+                        if prev_clip is not None:
+                            _write_clipboard(prev_clip)
+                        return True, f"Typed into '{element_name}' (clipboard paste)."
+                except Exception:
+                    pass
             type_text(text_data)
             return True, f"Typed into '{element_name}' (keyboard)."
 
@@ -349,7 +368,7 @@ def linux_app_controller(
     steps: Optional[list[dict[str, Any]] | str] = None,
     delay: float = 0.15,
     stop_on_error: bool = True,
-    max_elements: int = 150,
+    max_elements: int = 80,
 ) -> str:
     action = action.strip().lower()
 

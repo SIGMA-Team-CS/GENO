@@ -22,6 +22,7 @@ from tools.reminder_tool import (
     notify_reminder,
 )
 from tools.run_shell_script import run_shell_script
+from tools.screen_controller import screen_controller
 from tools.web_app_controller import web_app_controller
 from tools.web_search import web_search
 from tools.window_and_display import window_and_display
@@ -45,6 +46,7 @@ TOOL_TO_INTENT: Dict[str, str] = {
     "stop_reminder_watcher": "reminder.watcher.stop",
     "notify_reminder": "reminder.notify",
     "run_shell_script": "shell.run",
+    "screen_controller": "desktop.screen",
     "web_app_controller": "browser.web_app",
     "web_search": "web.search",
     "window_and_display": "display.control",
@@ -198,6 +200,20 @@ window_and_display_tool = tool(
         "Key params: action, value, title, message."
     ),
 )(_window_and_display_lc)
+screen_controller_tool = tool(
+    description=(
+        "STRICTLY FALLBACK visual OCR + mouse/keyboard controller for Linux (Wayland & X11). "
+        "PRIORITY ORDER: ALWAYS try linux_app_controller (AT-SPI2) for native apps or web_app_controller/firefox_controller (Playwright/Selenium) for browsers FIRST. "
+        "Use screen_controller ONLY when: (1) AT-SPI2 or Playwright/Selenium failed or could not find/click the target element (e.g., YouTube video cards/controls, custom settings dialogs, canvas UI), "
+        "OR (2) the user explicitly asks what is visible on their screen right now. "
+        "Actions: inspect (screenshot + OCR listing visible text & (x, y) coords; optional target_text filter), "
+        "click_text (OCR-find target_text & click), click (exact x, y), double_click, right_click, "
+        "type_text (supports Arabic/Unicode via clipboard+paste; optional target_text/x/y, clear, press_enter), "
+        "hotkey (e.g. text_data='ctrl+l' or 'enter'), scroll (amount>0 up, <0 down), drag, switch_window, "
+        "sequence (multi-step list), capabilities. "
+        "Key params: action, target_text, text_data, x, y, clear, press_enter, amount, steps."
+    )
+)(screen_controller)
 
 #------------------------------------------------------------------------------
 def get_langchain_tools() -> List[BaseTool]:
@@ -212,6 +228,7 @@ def get_langchain_tools() -> List[BaseTool]:
         firefox_controller_tool,
         close_firefox_tool,
         linux_app_controller_tool,
+        screen_controller_tool,
         reminder_tool_lc,
         start_reminder_watcher_tool,
         stop_reminder_watcher_tool,

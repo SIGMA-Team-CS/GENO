@@ -19,6 +19,7 @@ from agent.tools import (
     stop_reminder_watcher,
     notify_reminder,
     run_shell_script,
+    screen_controller,
     web_app_controller,
     web_search,
     window_and_display,
@@ -60,6 +61,7 @@ def build_default_registry() -> "ActionRegistry":
     registry.register("reminder.watcher.stop", stop_reminder_watcher)
     registry.register("reminder.notify", notify_reminder)
     registry.register("shell.run", run_shell_script)
+    registry.register("desktop.screen", screen_controller)
     registry.register("browser.web_app", web_app_controller)
     registry.register("web.search", web_search)
     registry.register("display.control", window_and_display)

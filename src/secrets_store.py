@@ -26,6 +26,11 @@ def _provider_account(provider_name: str) -> str:
     return f"provider_api_key:{clean}"
 
 
+def _stt_provider_account(provider_name: str) -> str:
+    clean = (provider_name or "").strip().lower().replace(" ", "_")
+    return f"stt_api_key:{clean}"
+
+
 def is_keyring_available() -> bool:
     """Return True when a real persistent OS Keyring backend is active."""
     try:
@@ -104,6 +109,60 @@ def delete_provider_api_key(provider_name: str) -> None:
             pass
     except Exception as exc:
         log.debug("Keyring delete failed for %s: %s", provider_name, exc)
+
+
+def get_stt_api_key(provider_name: str, *, fallback_to_llm: bool = True) -> str:
+    """Read a Cloud STT provider API key from OS Keyring (with optional fallback to LLM key)."""
+    if not provider_name:
+        return ""
+    try:
+        import keyring
+
+        if is_keyring_available():
+            val = keyring.get_password(SERVICE_NAME, _stt_provider_account(provider_name))
+            clean = (val or "").strip()
+            if clean:
+                return clean
+    except Exception as exc:
+        log.debug("Keyring STT read failed for %s: %s", provider_name, exc)
+    if fallback_to_llm:
+        return get_provider_api_key(provider_name)
+    return ""
+
+
+def set_stt_api_key(provider_name: str, api_key: str) -> None:
+    """Save or delete a Cloud STT provider API key strictly in OS Keyring."""
+    import keyring
+
+    if not is_keyring_available():
+        raise RuntimeError(
+            "System Keyring is unavailable on this session "
+            f"({get_keyring_backend_name()}). "
+            "On desktop Linux, unlock GNOME Keyring / Secret Service."
+        )
+
+    account = _stt_provider_account(provider_name)
+    clean_key = (api_key or "").strip()
+    if clean_key:
+        keyring.set_password(SERVICE_NAME, account, clean_key)
+    else:
+        delete_stt_api_key(provider_name)
+
+
+def delete_stt_api_key(provider_name: str) -> None:
+    """Delete a Cloud STT provider API key from OS Keyring (no-op if not present)."""
+    if not provider_name or not is_keyring_available():
+        return
+    try:
+        import keyring
+        from keyring.errors import PasswordDeleteError
+
+        try:
+            keyring.delete_password(SERVICE_NAME, _stt_provider_account(provider_name))
+        except PasswordDeleteError:
+            pass
+    except Exception as exc:
+        log.debug("Keyring STT delete failed for %s: %s", provider_name, exc)
 
 
 def get_mcp_api_key() -> str:

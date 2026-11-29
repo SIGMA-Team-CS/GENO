@@ -48,8 +48,8 @@ ctk.set_default_color_theme("dark-blue")
 
 app = ctk.CTk(baseName="geno", className="Geno")
 app.title("GENO - Voice Control")
-app.geometry("1020x660")
-app.minsize(900, 600)
+app.geometry("1180x700")
+app.minsize(1040, 620)
 # استخدام لون أسود فحمي مطابق للتصميم
 app.configure(fg_color="#0B0B0D")
 

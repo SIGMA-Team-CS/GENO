@@ -163,10 +163,10 @@ def _run_text_mode_standalone(config, *, enable_tts: bool = False) -> int:
         try:
             prefs = UserPreferenceManager.get_all_system_settings()
             voice_style = str(prefs.get("voice_style", "Calm"))
-            speaking_speed = int(prefs.get("speaking_speed", 55))
+            speaking_speed = int(prefs.get("speaking_speed", 45))
             volume = int(prefs.get("volume", 70))
         except Exception:
-            voice_style, speaking_speed, volume = "Calm", 55, 70
+            voice_style, speaking_speed, volume = "Calm", 45, 70
 
         if volume <= 0:
             return
@@ -264,7 +264,14 @@ def _run_config_cli(argv: list[str]) -> int:
         SYSTEM_PREFERENCE_SPECS,
         UserPreferenceManager,
     )
-    from llm_providers import PROVIDERS, PROVIDER_BY_NAME, PROVIDER_NAMES
+    from llm_providers import (
+        PROVIDERS,
+        PROVIDER_BY_NAME,
+        PROVIDER_NAMES,
+        STT_PROVIDERS,
+        STT_PROVIDER_BY_NAME,
+        STT_PROVIDER_NAMES,
+    )
     from paths import apply_launch_at_startup
 
     parser = argparse.ArgumentParser(
@@ -288,6 +295,13 @@ def _run_config_cli(argv: list[str]) -> int:
     p_prov.add_argument("name", help=f"Provider name: {', '.join(PROVIDER_NAMES)}")
     p_prov.add_argument("--model", default="", help="Model ID (defaults to provider's primary model)")
     p_prov.add_argument("--api-key", dest="api_key", default="", help="API key for this provider")
+
+    sub.add_parser("stt-providers", help="List all supported Cloud Speech-to-Text providers and models")
+
+    p_stt = sub.add_parser("stt-provider", help="Configure Cloud Speech-to-Text provider, model, and API key")
+    p_stt.add_argument("name", help=f"STT provider name: {', '.join(STT_PROVIDER_NAMES)}")
+    p_stt.add_argument("--model", default="", help="STT model ID (defaults to provider's recommended model)")
+    p_stt.add_argument("--api-key", dest="api_key", default="", help="API key for this STT provider")
 
     sub.add_parser("reset-provider", help="Clear saved DB provider override and fall back to .env")
     sub.add_parser("local-status", help="Show offline Whisper & local Ollama LLM status")
@@ -332,6 +346,14 @@ def _run_config_cli(argv: list[str]) -> int:
             print(f"     Default Model : {spec.default_model}")
         return 0
 
+    if args.action == "stt-providers":
+        print("Supported Cloud Speech-to-Text Providers:")
+        for idx, spec in enumerate(STT_PROVIDERS, start=1):
+            print(f"  {idx}. {spec.name}")
+            print(f"     Endpoint      : {spec.base_url}")
+            print(f"     Default Model : {spec.default_model}")
+        return 0
+
     if not DatabaseManager.is_connected():
         DatabaseManager.connect()
 
@@ -342,7 +364,7 @@ def _run_config_cli(argv: list[str]) -> int:
             settings = UserPreferenceManager.get_all_system_settings()
             sel_prov = str(settings.get("selected_provider") or "Groq")
             for key, spec in SYSTEM_PREFERENCE_SPECS.items():
-                if key == "provider_configs":
+                if key in ("provider_configs", "stt_provider_configs"):
                     continue
                 val = settings.get(key)
                 if key == "llm_api_key":
@@ -355,6 +377,17 @@ def _run_config_cli(argv: list[str]) -> int:
                         val_disp = "*" * 8 + str(val)[-4:]
                     else:
                         val_disp = "(using .env)"
+                elif key == "stt_api_key":
+                    from secrets_store import get_stt_api_key
+
+                    sel_stt = str(settings.get("stt_provider") or "Groq")
+                    if val == KEYRING_SENTINEL:
+                        kr_val = get_stt_api_key(sel_stt)
+                        val_disp = f"saved (****{kr_val[-4:]})" if len(kr_val) >= 4 else "saved"
+                    elif val:
+                        val_disp = "*" * 8 + str(val)[-4:]
+                    else:
+                        val_disp = "(not set)"
                 elif key == "mcp_api_key":
                     val_disp = "saved" if val == KEYRING_SENTINEL else "(configured)"
                 else:
@@ -390,9 +423,9 @@ def _run_config_cli(argv: list[str]) -> int:
             return 0
 
         if args.action == "set":
-            if args.key in ("llm_api_key", "mcp_api_key"):
+            if args.key in ("llm_api_key", "stt_api_key", "mcp_api_key"):
                 print(
-                    "Use `geno config provider <name> --api-key <key>` to save an API key securely.",
+                    "Use `geno config provider` or `geno config stt-provider` to save API keys securely.",
                     file=sys.stderr,
                 )
                 return 1
@@ -500,6 +533,67 @@ def _run_config_cli(argv: list[str]) -> int:
             )
             key_note = "saved" if has_key else "empty (will fall back to .env)"
             print(f"Active AI provider set to: {spec.name} | model={model_id} | api_key={key_note}")
+            return 0
+
+        if args.action == "stt-provider":
+            from secrets_store import (
+                KEYRING_SENTINEL,
+                get_stt_api_key,
+                scrub_provider_configs_dict,
+                set_stt_api_key,
+            )
+
+            lower_map = {p.lower(): p for p in STT_PROVIDER_NAMES}
+            matched_name = lower_map.get(args.name.strip().lower())
+            if not matched_name:
+                print(
+                    f"Unknown STT provider '{args.name}'. Available: {', '.join(STT_PROVIDER_NAMES)}",
+                    file=sys.stderr,
+                )
+                return 1
+            spec = STT_PROVIDER_BY_NAME[matched_name]
+            model_id = (args.model or spec.default_model).strip()
+
+            raw_map = UserPreferenceManager.get_value("stt_provider_configs", "{}") or "{}"
+            try:
+                cfg_map = json.loads(raw_map)
+                if not isinstance(cfg_map, dict):
+                    cfg_map = {}
+            except Exception:
+                cfg_map = {}
+
+            clean_new_key = (args.api_key or "").strip()
+            if clean_new_key:
+                try:
+                    set_stt_api_key(spec.name, clean_new_key)
+                except Exception as exc:
+                    print(f"Could not save STT API key securely: {exc}", file=sys.stderr)
+                    return 1
+                has_key = True
+            else:
+                has_key = bool(get_stt_api_key(spec.name))
+
+            cfg_map[spec.name] = {
+                "model_name": model_id,
+                "base_url": spec.base_url,
+            }
+            UserPreferenceManager.update_preference("stt_provider", spec.name)
+            UserPreferenceManager.update_preference("stt_model", model_id)
+            UserPreferenceManager.update_preference(
+                "stt_api_key", KEYRING_SENTINEL if has_key else ""
+            )
+            UserPreferenceManager.update_preference(
+                "stt_provider_configs",
+                json.dumps(scrub_provider_configs_dict(cfg_map), ensure_ascii=False),
+            )
+            GenoIPCClient().reload_settings(
+                {
+                    "stt_provider": spec.name,
+                    "stt_model": model_id,
+                }
+            )
+            key_note = "saved" if has_key else "empty"
+            print(f"Active Cloud STT provider set to: {spec.name} | model={model_id} | api_key={key_note}")
             return 0
 
         if args.action == "reset-provider":

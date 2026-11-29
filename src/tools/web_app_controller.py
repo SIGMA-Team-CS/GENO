@@ -485,7 +485,7 @@ def _execute_action(
     element_name: str = "",
     text_data: str = "",
     tab_index: Optional[int] = None,
-    max_elements: int = 150,
+    max_elements: int = 80,
 ) -> tuple[bool, str, Page]:
     """Execute one action on `page`. Returns `(ok, message, current_page)`."""
     action = action.strip().lower()
@@ -662,7 +662,7 @@ def web_app_controller(
     user_data_dir: Optional[str | Path] = None,
     delay: float = 0.2,
     stop_on_error: bool = True,
-    max_elements: int = 150,
+    max_elements: int = 80,
 ) -> str:
     action = action.strip().lower()
     if not app_name.strip():
