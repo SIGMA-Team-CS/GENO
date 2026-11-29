@@ -1,4 +1,5 @@
 from collections import deque
+from typing import Optional
 import math
 import platform
 import queue
@@ -166,12 +167,15 @@ def _ensure_page(page_name: str):
 
         def on_settings_plan_changed(new_plan_id):
             plan_display = "Echo" if new_plan_id == "echo_plan" else "Free"
+            _sync_header_upgrade_visibility(new_plan_id == "echo_plan")
             if "help" in pages and hasattr(pages["help"], "set_subscription_plan"):
                 pages["help"].set_subscription_plan(plan_display)
 
         pages["settings"] = GenoSettingsPage(
             center_frame,
             on_plan_changed=on_settings_plan_changed,
+            on_require_login=lambda: open_auth_page("login"),
+            on_start_echo_checkout=start_echo_checkout_flow,
         )
 
     return pages.get(page_name)
@@ -266,16 +270,288 @@ def on_theme_change(new_mode):
 
 upgrade_overlay = None
 
-def apply_selected_plan(plan_key):
-    """تحديث الباقة في صفحة الإعدادات وصفحة المعلومات في نفس اللحظة"""
-    plan_id = "echo_plan" if plan_key == "echo" else "free_plan"
-    plan_display = "Echo" if plan_key == "echo" else "Free"
+def _sync_header_upgrade_visibility(is_echo: bool):
+    """Hide the header `Upgrade` button when user already has GENO Echo; show it on Free."""
+    try:
+        if "upgrade_btn" not in globals() or not upgrade_btn.winfo_exists():
+            return
+        if is_echo:
+            if upgrade_btn.winfo_ismapped():
+                upgrade_btn.pack_forget()
+        else:
+            if not upgrade_btn.winfo_ismapped():
+                upgrade_btn.pack(side="left", padx=(0, 14), pady=(22, 0), before=auth_column)
+    except Exception:
+        pass
+
+
+def apply_selected_plan(plan_key, *, ends_at: Optional[str] = None):
+    """تحديث الباقة في الهيدر وصفحة الإعدادات وصفحة المعلومات في نفس اللحظة"""
+    is_echo = plan_key == "echo"
+    plan_id = "echo_plan" if is_echo else "free_plan"
+    plan_display = "Echo" if is_echo else "Free"
+    clean_ends = "" if not is_echo else ends_at
+
+    _sync_header_upgrade_visibility(is_echo)
 
     if "settings" in pages and hasattr(pages["settings"], "sync_plan_ui"):
-        pages["settings"].sync_plan_ui(plan_id)
+        pages["settings"].sync_plan_ui(plan_id, ends_at=clean_ends)
 
     if "help" in pages and hasattr(pages["help"], "set_subscription_plan"):
         pages["help"].set_subscription_plan(plan_display)
+
+
+_checkout_bar_frame = None
+_checkout_cooldown_timer = None
+_checkout_verify_inflight = False
+_checkout_active_invoice_id = ""
+
+
+def _dismiss_checkout_bar() -> None:
+    """Close the floating payment verification bar cleanly without restarting GENO."""
+    global _checkout_bar_frame, _checkout_cooldown_timer, _checkout_active_invoice_id
+    _checkout_active_invoice_id = ""
+    if _checkout_cooldown_timer is not None:
+        try:
+            app.after_cancel(_checkout_cooldown_timer)
+        except Exception:
+            pass
+        _checkout_cooldown_timer = None
+    if _checkout_bar_frame is not None and _checkout_bar_frame.winfo_exists():
+        _checkout_bar_frame.destroy()
+    _checkout_bar_frame = None
+
+
+def _show_checkout_action_bar(invoice_id: str, amount=None, currency: str = "") -> None:
+    """Floating bottom action bar with rate-limited `Check payment` + `Cancel` buttons."""
+    global _checkout_bar_frame, _checkout_active_invoice_id, _checkout_verify_inflight
+    _dismiss_checkout_bar()
+    _checkout_active_invoice_id = str(invoice_id or "").strip()
+
+    price_hint = f" ({amount} {currency})" if amount is not None and currency else ""
+    bar = ctk.CTkFrame(
+        app,
+        fg_color="#1B160D",
+        border_width=1,
+        border_color="#F59E0B",
+        corner_radius=14,
+    )
+    _checkout_bar_frame = bar
+
+    ctk.CTkLabel(
+        bar,
+        text="⏳",
+        text_color="#F59E0B",
+        font=(FONT_UI, 14, "bold"),
+    ).pack(side="left", padx=(14, 8), pady=10)
+
+    status_lbl = ctk.CTkLabel(
+        bar,
+        text=f"Complete payment in browser{price_hint}, then click Check payment.",
+        text_color="#F5F5F7",
+        font=(FONT_UI, 12, "bold"),
+        justify="left",
+        anchor="w",
+        wraplength=390,
+    )
+    status_lbl.pack(side="left", padx=(0, 14), pady=10)
+
+    def _tick_cooldown(btn_ref):
+        global _checkout_cooldown_timer
+        _checkout_cooldown_timer = None
+        if not btn_ref.winfo_exists():
+            return
+        if _checkout_verify_inflight:
+            btn_ref.configure(text="Checking...", state="disabled")
+            return
+        from backend_client import check_verify_payment_cooldown
+
+        allowed, wait_sec = check_verify_payment_cooldown(consume=False)
+        if allowed:
+            btn_ref.configure(
+                text="Check payment",
+                state="normal",
+                fg_color="#F59E0B",
+                hover_color="#D97706",
+                text_color="#0B0B0D",
+            )
+        else:
+            btn_ref.configure(
+                text=f"Wait {wait_sec}s",
+                state="disabled",
+                fg_color="#3A2D14",
+                hover_color="#3A2D14",
+                text_color="#F59E0B",
+            )
+            _checkout_cooldown_timer = app.after(1000, lambda b=btn_ref: _tick_cooldown(b))
+
+    def _on_check_click():
+        global _checkout_verify_inflight
+        if _checkout_verify_inflight or not _checkout_active_invoice_id:
+            return
+        from backend_client import check_verify_payment_cooldown, verify_fawaterak_payment
+
+        allowed, wait_sec = check_verify_payment_cooldown(consume=True)
+        if not allowed:
+            status_lbl.configure(
+                text=f"Please wait {wait_sec}s before checking again (max 2 checks/min).",
+                text_color="#FBBF24",
+            )
+            _tick_cooldown(check_btn)
+            return
+
+        _checkout_verify_inflight = True
+        inv_id = _checkout_active_invoice_id
+        check_btn.configure(text="Checking...", state="disabled", fg_color="#3A2D14", text_color="#F59E0B")
+        status_lbl.configure(text="Verifying payment status with server...", text_color="#F5F5F7")
+
+        def _worker():
+            ok_v, v_info, v_err = verify_fawaterak_payment(inv_id)
+
+            def _done():
+                global _checkout_verify_inflight
+                _checkout_verify_inflight = False
+                if _checkout_active_invoice_id != inv_id or not bar.winfo_exists():
+                    return
+                if not ok_v:
+                    status_lbl.configure(
+                        text=f"Could not verify right now: {(v_err or 'Network error')[:90]}",
+                        text_color="#FF6B6B",
+                    )
+                    _tick_cooldown(check_btn)
+                    return
+
+                if v_info.get("paid"):
+                    _dismiss_checkout_bar()
+                    apply_selected_plan("echo", ends_at=v_info.get("ends_at") or "")
+                    _show_global_alert_toast(
+                        "Payment verified! GENO Echo subscription is now active.",
+                        level="success",
+                        duration_ms=6000,
+                    )
+                    return
+
+                st = str(v_info.get("status") or "pending").lower()
+                from backend_client import _is_failed_payment_status
+
+                if _is_failed_payment_status(st):
+                    _dismiss_checkout_bar()
+                    _show_global_alert_toast(
+                        f"Payment was declined or failed ({st}). Please try again.",
+                        level="error",
+                        duration_ms=7000,
+                    )
+                    return
+
+                status_lbl.configure(
+                    text="Still pending — if paying via Fawry, complete payment then check again.",
+                    text_color="#FBBF24",
+                )
+                _tick_cooldown(check_btn)
+
+            app.after(0, _done)
+
+        threading.Thread(target=_worker, name="geno-manual-verify-payment", daemon=True).start()
+
+    check_btn = ctk.CTkButton(
+        bar,
+        text="Check payment",
+        width=118,
+        height=32,
+        corner_radius=16,
+        fg_color="#F59E0B",
+        hover_color="#D97706",
+        text_color="#0B0B0D",
+        font=(FONT_UI, 11.5, "bold"),
+        command=_on_check_click,
+    )
+    check_btn.pack(side="left", padx=(0, 8), pady=10)
+
+    cancel_btn = ctk.CTkButton(
+        bar,
+        text="Cancel",
+        width=74,
+        height=32,
+        corner_radius=16,
+        fg_color="#23232A",
+        hover_color="#32323C",
+        border_width=1,
+        border_color="#3A3A44",
+        text_color="#D4D4DC",
+        font=(FONT_UI, 11.5, "bold"),
+        command=lambda: (
+            _dismiss_checkout_bar(),
+            _show_global_alert_toast(
+                "Checkout dismissed — if you pay later (e.g. Fawry), click Upgrade or reopen GENO to sync.",
+                level="warning",
+                duration_ms=5000,
+            ),
+        ),
+    )
+    cancel_btn.pack(side="left", padx=(0, 12), pady=10)
+
+    bar.place(relx=0.5, rely=0.92, anchor="s")
+    bar.lift()
+    _tick_cooldown(check_btn)
+
+
+def start_echo_checkout_flow():
+    """Pre-check live subscription first; if not already Echo, open Fawaterak & show Check/Cancel bar."""
+    from backend_client import get_auth_session, start_fawaterak_checkout_session
+
+    if not get_auth_session():
+        _show_global_alert_toast(
+            "Sign in required: Please log in first to upgrade to GENO Echo.",
+            level="warning",
+            duration_ms=5500,
+        )
+        open_auth_page("login")
+        return
+
+    _show_global_alert_toast(
+        "Checking your subscription & preparing Fawaterak checkout...",
+        level="warning",
+        duration_ms=7000,
+    )
+
+    def _worker():
+        ok, info, err = start_fawaterak_checkout_session(
+            plan_name="echo",
+            open_browser=True,
+        )
+
+        def _finish():
+            if not ok:
+                _show_global_alert_toast(
+                    err or "Could not start Fawaterak checkout.",
+                    level="error",
+                    duration_ms=7000,
+                )
+                return
+
+            if info.get("already_active"):
+                _dismiss_checkout_bar()
+                apply_selected_plan("echo", ends_at=info.get("ends_at") or "")
+                _show_global_alert_toast(
+                    "Your GENO Echo subscription is already active!",
+                    level="success",
+                    duration_ms=6000,
+                )
+                return
+
+            # Clear the transient toast and present the interactive Check payment / Cancel bar
+            if _global_toast_frame is not None and _global_toast_frame.winfo_exists():
+                _global_toast_frame.destroy()
+            _show_checkout_action_bar(
+                invoice_id=str(info.get("invoice_id") or ""),
+                amount=info.get("amount"),
+                currency=str(info.get("currency") or ""),
+            )
+
+        app.after(0, _finish)
+
+    threading.Thread(target=_worker, name="geno-fawaterak-checkout", daemon=True).start()
+
 
 def open_upgrade_page():
     global upgrade_overlay
@@ -289,8 +565,11 @@ def open_upgrade_page():
         upgrade_overlay = None
 
     def handle_plan_select(plan_key):
-        apply_selected_plan(plan_key)
         close_upgrade()
+        if plan_key == "echo":
+            start_echo_checkout_flow()
+        else:
+            apply_selected_plan("free")
 
     from gui.upgrade_page import UpgradePage
     upgrade_overlay = UpgradePage(
@@ -361,6 +640,7 @@ def handle_logout():
         except Exception:
             pass
     threading.Thread(target=_clear_session_bg, name="geno-auth-logout", daemon=True).start()
+    apply_selected_plan("free", ends_at="")
 
     default_avatar = load_safe_icon("icons/user_icon.png", size=(60, 60))
     user_avatar_label.configure(image=default_avatar, text="" if default_avatar else "🕵")
@@ -416,7 +696,9 @@ def _handle_login_submit(email, password):
                 close_auth_page()
                 disp = user.get("display_name") or email.split("@")[0]
                 set_logged_in_ui(disp, user.get("email") or email)
-                _show_global_alert_toast(f"Welcome back, {disp}!", accent="#4ADE80", duration_ms=3200)
+                if user.get("plan_key"):
+                    apply_selected_plan(user["plan_key"], ends_at=user.get("ends_at") or "")
+                _show_global_alert_toast(f"Welcome back, {disp}!", level="success", duration_ms=3200)
             else:
                 if overlay_ref is not None and overlay_ref.winfo_exists():
                     overlay_ref.show_error(err or "Invalid email or password.")
@@ -440,7 +722,7 @@ def _handle_signup_submit(first_name, last_name, email, password):
                 close_auth_page()
                 disp = user.get("display_name") or first_name
                 set_logged_in_ui(disp, user.get("email") or email)
-                _show_global_alert_toast(f"Account created! Welcome, {disp}.", accent="#4ADE80", duration_ms=3600)
+                _show_global_alert_toast(f"Account created! Welcome, {disp}.", level="success", duration_ms=3600)
             else:
                 if overlay_ref is not None and overlay_ref.winfo_exists():
                     overlay_ref.show_error(err or "Could not create account.")
@@ -484,9 +766,9 @@ def _handle_google_auth():
                         user_avatar_label._avatar_ref = new_av
                         _save_pref_async("avatar_path", av_path)
                 if user.get("plan_key"):
-                    apply_selected_plan(user["plan_key"])
+                    apply_selected_plan(user["plan_key"], ends_at=user.get("ends_at") or "")
                 greeting = f"Account created! Welcome, {disp}." if user.get("is_new_user") else f"Welcome back, {disp}!"
-                _show_global_alert_toast(greeting, accent="#4ADE80", duration_ms=3600)
+                _show_global_alert_toast(greeting, level="success", duration_ms=3600)
             else:
                 if overlay_ref is not None and overlay_ref.winfo_exists():
                     overlay_ref.show_error(err or "Google sign-in failed.")
@@ -1254,22 +1536,32 @@ def _on_daemon_event(event: dict) -> None:
     _gui_event_queue.put(event)
 
 
-def _start_async_hydration(*, include_history: bool = True) -> None:
+def _start_async_hydration(*, include_history: bool = True, sync_url: bool = False) -> None:
     """Load DB profile (+ optionally history) off the Tk main thread."""
     def _hydrate_db() -> None:
         name_val = ""
         avatar_pil = None
         sessions = None
         auth_session = None
+        local_expired_date = ""
         db_ok = False
         try:
             from database import DatabaseManager, UserPreferenceManager
-            from backend_client import verify_auth_session
+            from backend_client import (
+                enforce_local_subscription_expiry,
+                sync_backend_production_url,
+                verify_auth_session,
+            )
 
             if not DatabaseManager.is_connected():
                 DatabaseManager.connect()
             db_ok = True
+            if sync_url:
+                sync_backend_production_url(timeout=8.0)
             auth_session = verify_auth_session()
+            was_exp, exp_date = enforce_local_subscription_expiry()
+            if was_exp:
+                local_expired_date = exp_date
             val = UserPreferenceManager.get_value("name", "")
             if val and val.strip() and val.strip() not in ("Visionary", "Enter your name..."):
                 name_val = val.strip()
@@ -1289,6 +1581,7 @@ def _start_async_hydration(*, include_history: bool = True) -> None:
                 "avatar_pil": avatar_pil,
                 "sessions": sessions,
                 "auth_session": auth_session,
+                "local_expired_date": local_expired_date,
             }
         )
 
@@ -1351,7 +1644,20 @@ def _apply_daemon_event(event: dict) -> None:
         if isinstance(auth_sess, dict) and auth_sess.get("email") and current_user is None:
             set_logged_in_ui(auth_sess.get("display_name") or "", auth_sess.get("email") or "")
             if auth_sess.get("plan_key"):
-                apply_selected_plan(auth_sess["plan_key"])
+                apply_selected_plan(auth_sess["plan_key"], ends_at=auth_sess.get("ends_at") or "")
+            if auth_sess.get("subscription_expired"):
+                _show_global_alert_toast(
+                    "Your GENO Echo subscription expired. Click Upgrade to renew.",
+                    level="warning",
+                    duration_ms=7000,
+                )
+        elif event.get("local_expired_date"):
+            apply_selected_plan("free")
+            _show_global_alert_toast(
+                f"Your GENO Echo subscription expired on {event['local_expired_date']}. Click Upgrade to renew.",
+                level="warning",
+                duration_ms=7000,
+            )
         name_val = event.get("name") or ""
         if name_val:
             _cached_user_name = name_val
@@ -1509,8 +1815,20 @@ _global_toast_frame = None
 _global_toast_timer = None
 
 
-def _show_global_alert_toast(message: str, accent: str = "#FF5252", duration_ms: int = 6500) -> None:
-    """Display a visible floating alert banner across any active tab in the GENO window."""
+def _show_global_alert_toast(
+    message: str,
+    accent: Optional[str] = None,
+    duration_ms: int = 6500,
+    *,
+    level: Optional[str] = None,
+) -> None:
+    """Display a color-coded floating toast banner across any active tab in the GENO window.
+
+    Levels:
+    - `success`: green (`✓`) — e.g. payment confirmed, login succeeded
+    - `warning`: amber/yellow (`⏳`) — e.g. generating checkout link, waiting for payment
+    - `error`:   red (`⚠`) — actual errors/failures
+    """
     global _global_toast_frame, _global_toast_timer
     try:
         if _global_toast_timer is not None:
@@ -1519,17 +1837,36 @@ def _show_global_alert_toast(message: str, accent: str = "#FF5252", duration_ms:
         if _global_toast_frame is not None and _global_toast_frame.winfo_exists():
             _global_toast_frame.destroy()
 
+        eff_level = (level or "").strip().lower()
+        if not eff_level:
+            acc_low = (accent or "").strip().lower()
+            if acc_low in ("#4ade80", "#34d399", "#22c55e", "#10b981"):
+                eff_level = "success"
+            elif acc_low in ("#f59e0b", "#fbbf24", "#eab308"):
+                eff_level = "warning"
+            else:
+                eff_level = "error"
+
+        styles = {
+            "success": ("#0F1D16", "#34D399", "✓"),
+            "warning": ("#1E180D", "#F59E0B", "⏳"),
+            "error": ("#1D1214", "#FF5252", "⚠"),
+        }
+        bg_col, border_col, icon_char = styles.get(eff_level, styles["error"])
+        if accent:
+            border_col = accent
+
         _global_toast_frame = ctk.CTkFrame(
             app,
-            fg_color="#1D1214",
+            fg_color=bg_col,
             border_width=1,
-            border_color=accent,
+            border_color=border_col,
             corner_radius=12,
         )
         ctk.CTkLabel(
             _global_toast_frame,
-            text="⚠",
-            text_color=accent,
+            text=icon_char,
+            text_color=border_col,
             font=(FONT_UI, 14, "bold"),
         ).pack(side="left", padx=(14, 8), pady=10)
         ctk.CTkLabel(
@@ -1603,7 +1940,7 @@ def _on_gui_ready() -> None:
     if GenoIPCClient is not None:
         GenoIPCClient().subscribe_background(_on_daemon_event, _ipc_stop_event, role="gui")
     _poll_daemon_events()
-    _start_async_hydration()
+    _start_async_hydration(sync_url=True)
     _ensure_daemon_after_paint()
 
 

@@ -183,6 +183,8 @@ web_app_controller_tool = tool(
 web_search_tool = tool(
     description=(
         "Searches Google in GENO's Chrome (extracting AI Overview, Direct Answer, and Top Results) or fetches a URL's text. "
+        "ALWAYS call this FIRST before answering OR writing files whenever the user asks for live/current info "
+        "(today's news, weather, match schedules, prices, latest releases). "
         "Actions: search, fetch, search_and_read. "
         "Key params: action, query, url, max_results, max_chars, keep_tab."
     )

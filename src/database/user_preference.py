@@ -99,6 +99,13 @@ SYSTEM_PREFERENCE_SPECS: dict[str, SystemPreferenceSpec] = {
         default=False,
         description="Prefer local offline Whisper voice processing when downloaded.",
     ),
+    "stt_language": SystemPreferenceSpec(
+        key="stt_language",
+        kind="enum",
+        default="auto",
+        choices=("auto", "en", "ar"),
+        description="Speech recognition language mode (auto = Arabic & English, en = English only, ar = Arabic only).",
+    ),
     "whisper_offline_installed": SystemPreferenceSpec(
         key="whisper_offline_installed",
         kind="bool",
@@ -124,6 +131,18 @@ SYSTEM_PREFERENCE_SPECS: dict[str, SystemPreferenceSpec] = {
         default="Free",
         choices=("Free", "Echo"),
         description="Display label for active subscription plan.",
+    ),
+    "subscription_ends_at": SystemPreferenceSpec(
+        key="subscription_ends_at",
+        kind="str",
+        default="",
+        description="ISO timestamp when the active paid subscription expires.",
+    ),
+    "pending_payment_invoice_id": SystemPreferenceSpec(
+        key="pending_payment_invoice_id",
+        kind="str",
+        default="",
+        description="Most recent pending Fawaterak invoice/intent ID awaiting async payment (e.g. Fawry).",
     ),
     "local_models_installed": SystemPreferenceSpec(
         key="local_models_installed",
@@ -366,15 +385,33 @@ class UserPreferenceManager:
     @staticmethod
     def ensure_system_defaults() -> None:
         """Seed missing reserved system settings into the `preferences` table with valid defaults."""
+        default_backend_url = ""
+        try:
+            from backend_client import get_default_backend_url
+
+            default_backend_url = get_default_backend_url()
+        except Exception:
+            pass
+
         with DatabaseManager.get_connection() as conn:
             for ckey, spec in SYSTEM_PREFERENCE_SPECS.items():
-                _, norm_val = validate_system_preference(ckey, spec.default)
+                val_to_seed = default_backend_url if (ckey == "backend_url" and default_backend_url) else spec.default
+                _, norm_val = validate_system_preference(ckey, val_to_seed)
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO preferences (key, value)
                     VALUES (?, ?)
                     """,
                     (ckey, norm_val),
+                )
+            if default_backend_url:
+                conn.execute(
+                    """
+                    UPDATE preferences
+                    SET value = ?
+                    WHERE key = 'backend_url' AND TRIM(COALESCE(value, '')) = ''
+                    """,
+                    (default_backend_url,),
                 )
 
     @staticmethod

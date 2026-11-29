@@ -84,6 +84,21 @@ class GenoController:
         except Exception:
             log.exception("Failed to record turn into agent memory")
 
+    def _resolve_active_language(self, text: str) -> str:
+        """Honor explicit `stt_language` ('ar'|'en') from Settings; fall back to auto-detection."""
+        try:
+            from database.db_manager import DatabaseManager
+            from database.user_preference import UserPreferenceManager
+
+            if not DatabaseManager.is_connected():
+                DatabaseManager.connect()
+            pref_lang = (UserPreferenceManager.get_value("stt_language", "auto") or "auto").strip().lower()
+            if pref_lang in ("ar", "en"):
+                return pref_lang
+        except Exception:
+            pass
+        return self.confirm.detect_language(text)
+
     def handle_text(self, text: str) -> None:
 
         if not text:
@@ -101,7 +116,7 @@ class GenoController:
             return
 
         self.command_text = text
-        self.current_language = self.confirm.detect_language(text)
+        self.current_language = self._resolve_active_language(text)
 
         self._execute_command()
 
@@ -168,7 +183,7 @@ class GenoController:
                 awaiting_confirmation=True,
                 message=question,
             )
-            log.info("awaiting confirmation for shell command")
+            log.info("awaiting confirmation for shell command: %s", script)
             return
 
         executed_records = list(getattr(turn, "executed_records", None) or [])
@@ -245,10 +260,17 @@ class GenoController:
         # Preferred path: LangChain v1 `create_agent` ReAct loop with smart confirmation.
         if self._uses_react_agent():
             try:
-                turn = self.agent.invoke_agent_turn(
-                    user_prompt,
-                    confirm_destructive=self.config.agent.confirm_destructive,
-                )
+                try:
+                    turn = self.agent.invoke_agent_turn(
+                        user_prompt,
+                        confirm_destructive=self.config.agent.confirm_destructive,
+                        language=self.current_language,
+                    )
+                except TypeError:
+                    turn = self.agent.invoke_agent_turn(
+                        user_prompt,
+                        confirm_destructive=self.config.agent.confirm_destructive,
+                    )
             except Exception as exc:
                 log.exception("ReAct agent execution failed")
                 if classify_llm_error is not None:
@@ -484,12 +506,14 @@ class GenoController:
                 self._reset()
                 return
 
+            pending_script = (self._pending_interrupt or {}).get("script", "")
             response = self._llm_response(
                 tool_name="confirmation",
                 tool_result=(
-                    "The user's answer was unclear. "
-                    "Ask them to answer yes or no. "
-                    "Do not execute any action."
+                    f"Pending shell command: {pending_script}. "
+                    f"The user replied '{text}', which was unclear. "
+                    "Briefly ask them to answer yes or no to run this command. "
+                    "Do not execute any action or invent new details."
                 ),
             )
             self.on_result(
@@ -539,12 +563,14 @@ class GenoController:
 
         else:
 
+            pending_script = (self._pending_interrupt or {}).get("script", "")
             response = self._llm_response(
                 tool_name="confirmation",
                 tool_result=(
-                    "The user's answer was unclear. "
-                    "Ask them to answer yes or no. "
-                    "Do not execute any action."
+                    f"Pending shell command: {pending_script}. "
+                    f"The user replied '{text}', which was unclear. "
+                    "Briefly ask them to answer yes or no to run this command. "
+                    "Do not execute any action or invent new details."
                 ),
             )
 

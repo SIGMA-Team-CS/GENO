@@ -243,6 +243,7 @@ class GenoBackgroundService:
             self._speaking_speed = int(prefs.get("speaking_speed", 55))
             self._volume = int(prefs.get("volume", 70))
             self._process_offline = bool(prefs.get("process_offline", False))
+            self._stt_language = str(prefs.get("stt_language", "auto") or "auto").strip().lower()
 
             if bool(prefs.get("wake_word", True)):
                 self._wake_word_event.set()
@@ -290,7 +291,7 @@ class GenoBackgroundService:
             return False
         effective_vol = volume if volume > 0 else 70
 
-        from audio.audio_convert import delete_audio, say
+        from audio.audio_convert import delete_audio, sanitize_for_speech, say
         from audio.player import Player
 
         audio_path = None
@@ -304,8 +305,8 @@ class GenoBackgroundService:
         self._emit_log("INFO", "Generating voice audio...")
 
         try:
-            clean_text = re.sub(r"[^\w\s]", "", text)
-            for _attempt in range(3):
+            clean_text = sanitize_for_speech(text) or text.strip()
+            for _attempt in range(2):
                 if self._stop_event.is_set():
                     return False
                 try:
@@ -320,8 +321,8 @@ class GenoBackgroundService:
                     if audio_path:
                         break
                 except Exception as exc:
-                    log.warning("tts failed: %s", exc)
-                time.sleep(1)
+                    log.warning("tts failed: %s: %s", type(exc).__name__, exc)
+                time.sleep(0.5)
 
             if not audio_path:
                 log.warning("TTS did not return an audio path.")
@@ -509,6 +510,28 @@ class GenoBackgroundService:
                 DatabaseManager.connect()
             self._load_preferences_from_db()
             self._emit_log("OK", "SQLite database & preferences connected")
+
+            def _bg_sync_backend_url() -> None:
+                try:
+                    from backend_client import sync_backend_production_url
+
+                    ok_sync, new_url, changed = sync_backend_production_url(
+                        timeout=8.0,
+                        notify_daemon=False,
+                    )
+                    if ok_sync and changed:
+                        log.info("Daemon synced updated GAS production_url: %s", new_url)
+                        self._emit_log("OK", "Backend URL updated automatically from server")
+                        self._reload_controller_llm_if_changed()
+                except Exception as exc:
+                    log.debug("Daemon backend URL sync skipped: %s", exc)
+
+            threading.Thread(
+                target=_bg_sync_backend_url,
+                name="geno-backend-url-sync",
+                daemon=True,
+            ).start()
+
             start_reminder_watcher()
             self._controller = self._init_controller()
             self._emit_log("OK", f"AI Agent ready ({self._active_provider_name} · {self._active_llm_config.model})")
@@ -536,7 +559,7 @@ class GenoBackgroundService:
                 self._current_user_text = ""
 
                 if job_type == "audio":
-                    from audio.audio_convert import delete_audio, sound_to_text
+                    from audio.audio_convert import STTNotConfiguredError, delete_audio, sound_to_text
 
                     audio_path = Path(str(job.get("path", "")))
                     if not audio_path.is_file():
@@ -544,14 +567,29 @@ class GenoBackgroundService:
                     self._set_status("reasoning")
                     with self._settings_lock:
                         use_offline_stt = bool(getattr(self, "_process_offline", False))
+                        stt_lang = str(getattr(self, "_stt_language", "auto") or "auto").strip().lower()
+                    lang_badge = stt_lang.upper() if stt_lang in ("ar", "en") else "Auto AR/EN"
                     self._emit_log(
                         "INFO",
-                        "Transcribing voice command offline (Whisper Turbo)..."
+                        f"Transcribing voice command offline (Whisper Turbo · {lang_badge})..."
                         if use_offline_stt
-                        else "Transcribing voice command via Whisper...",
+                        else f"Transcribing voice command via Whisper ({lang_badge})...",
                     )
                     try:
-                        transcript = sound_to_text(str(audio_path), process_offline=use_offline_stt)
+                        transcript = sound_to_text(
+                            str(audio_path),
+                            process_offline=use_offline_stt,
+                            language=stt_lang,
+                        )
+                    except STTNotConfiguredError as exc:
+                        err_msg = str(exc)
+                        log.warning("STT not configured: %s", err_msg)
+                        self._emit_log("ERR", err_msg)
+                        self._broadcast({"event": "ai_error", "code": "stt_unconfigured", "message": err_msg})
+                        self._play_error_chime()
+                        if self._current_job_speak:
+                            self._speak(err_msg, force=True)
+                        continue
                     except Exception as exc:
                         log.exception("Whisper STT failed")
                         self._emit_log("ERR", f"Speech-to-text failed: {exc}")
@@ -751,7 +789,7 @@ class GenoBackgroundService:
                 self._emit_log("OK", "Settings reloaded from preferences")
             if changed_dict and any(
                 k in changed_dict
-                for k in ("llm_reconfigure", "selected_provider", "llm_model", "llm_base_url", "llm_api_key")
+                for k in ("llm_reconfigure", "selected_provider", "llm_model", "llm_base_url", "llm_api_key", "backend_url")
             ):
                 threading.Thread(
                     target=self._reload_controller_llm_if_changed,

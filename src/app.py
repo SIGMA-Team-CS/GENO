@@ -311,6 +311,14 @@ def _run_config_cli(argv: list[str]) -> int:
     sub.add_parser("logout", help="Sign out of the active GENO account")
     sub.add_parser("whoami", help="Show currently signed-in GENO account")
 
+    p_upg = sub.add_parser("upgrade", help="Upgrade to GENO Echo via Fawaterak checkout")
+    p_upg.add_argument("--no-browser", action="store_true", help="Print the checkout URL instead of opening a browser")
+
+    p_vpay = sub.add_parser("verify-payment", help="Verify a Fawaterak invoice ID and activate GENO Echo if paid")
+    p_vpay.add_argument("invoice_id", help="Fawaterak invoice ID returned during checkout")
+
+    sub.add_parser("sync-url", help="Fetch the latest GAS production_url and update local database if changed")
+
     args = parser.parse_args(argv)
     if not args.action:
         parser.print_help()
@@ -612,6 +620,63 @@ def _run_config_cli(argv: list[str]) -> int:
                 print("Not signed in.")
                 return 0
             print(f"{sess['display_name']} <{sess['email']}>")
+            return 0
+
+        if args.action == "upgrade":
+            from backend_client import run_fawaterak_checkout_flow
+
+            def _print_checkout(url: str, inv_id: str) -> None:
+                print(f"Fawaterak Checkout (Invoice #{inv_id}):\n{url}", flush=True)
+
+            def _print_status(msg: str) -> None:
+                print(f"  {msg}", flush=True)
+
+            ok, info, err = run_fawaterak_checkout_flow(
+                plan_name="echo",
+                open_browser=not args.no_browser,
+                on_checkout_url=_print_checkout,
+                on_status=_print_status,
+            )
+            if not ok:
+                print(f"Upgrade failed: {err}", file=sys.stderr)
+                return 1
+            print(f"GENO Echo activated! (Invoice #{info.get('invoice_id', '')})")
+            return 0
+
+        if args.action == "verify-payment":
+            from backend_client import verify_fawaterak_payment
+
+            ok, info, err = verify_fawaterak_payment(args.invoice_id)
+            if not ok:
+                print(f"Verification failed: {err}", file=sys.stderr)
+                return 1
+            if info.get("paid"):
+                print(f"Payment verified (Invoice #{info['invoice_id']}) — GENO Echo is now active.")
+                return 0
+            print(f"Invoice #{info['invoice_id']} status: {info.get('status', 'pending')} (not paid yet).")
+            raw_resp = info.get("raw")
+            if raw_resp:
+                print("Backend response:", json.dumps(raw_resp, ensure_ascii=False))
+            return 1
+
+        if args.action == "sync-url":
+            from backend_client import sync_backend_production_url
+
+            ok, active_url, changed = sync_backend_production_url()
+            if not ok:
+                if active_url:
+                    print(f"Could not reach GAS server. Keeping current URL: {active_url}", file=sys.stderr)
+                else:
+                    print(
+                        "No backend URL configured. Set DEFAULT_BACKEND_URL in src/backend_client.py "
+                        "or run `geno config set backend_url <URL>`.",
+                        file=sys.stderr,
+                    )
+                return 1
+            if changed:
+                print(f"Backend URL updated to: {active_url}")
+            else:
+                print(f"Backend URL is already up to date: {active_url}")
             return 0
     finally:
         if DatabaseManager.is_connected():

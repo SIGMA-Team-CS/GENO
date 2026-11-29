@@ -282,16 +282,33 @@ def _extract_json_object(raw_text: str) -> Dict[str, Any]:
     if not text:
         return {"memories": []}
 
+    # Strip any leaked `<think>...</think>` blocks from local reasoning models
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+
     fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
     if fenced:
-        return json.loads(fenced.group(1))
+        try:
+            obj = json.loads(fenced.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
 
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        return json.loads(text[start : end + 1])
+    decoder = json.JSONDecoder()
+    pos = 0
+    while pos < len(text):
+        start = text.find("{", pos)
+        if start == -1:
+            break
+        try:
+            obj, _end = decoder.raw_decode(text, start)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+        pos = start + 1
 
-    return json.loads(text)
+    return {"memories": []}
 
 
 # ------------------------------------------------------------------
@@ -540,7 +557,12 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
         with self._llm_call_lock:
             return self.model.invoke(list(messages))
 
-    def _prepare_agent_messages(self, user_text: str) -> List[BaseMessage]:
+    def _prepare_agent_messages(
+        self,
+        user_text: str,
+        *,
+        language: Optional[str] = None,
+    ) -> List[BaseMessage]:
         """
         تجهيز رسائل `create_agent` بالذاكرة الدلالية المسترجعة مرة واحدة
         بدون تكرار AGENT_SYSTEM_PROMPT (لأن `create_agent` يضيفه تلقائياً).
@@ -554,6 +576,11 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
             ordered.append(mem_msg)
 
         ordered.extend(history_snapshot)
+        build_lang_fn = getattr(_agent_mod, "_build_language_directive", None)
+        if callable(build_lang_fn):
+            lang_msg = build_lang_fn(language)
+            if lang_msg is not None:
+                ordered.append(lang_msg)
         ordered.append(HumanMessage(content=user_text))
         return ordered
 
@@ -694,11 +721,12 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
         if language == "ar":
             lang_hint = (
                 "Respond ONLY in Arabic with full Tashkeel "
-                "(plain text, no emojis). "
+                "(natural spoken plain words only, NO links, NO markdown, NO emojis, and NO punctuation marks). "
             )
         elif language == "en":
             lang_hint = (
-                "Respond ONLY in English (plain text, no emojis). "
+                "Respond ONLY in English "
+                "(natural spoken plain words only, NO links, NO markdown, NO emojis, and NO punctuation marks). "
             )
 
         if ai_message is not None and tool_messages:
@@ -751,9 +779,11 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
                 "Final LLM response type: %s",
                 type(response).__name__,
             )
-            result = self._extract_text_content(
+            raw_result = self._extract_text_content(
                 getattr(response, "content", response)
             )
+            clean_fn = getattr(_agent_mod, "_clean_spoken_reply", None)
+            result = clean_fn(raw_result) if callable(clean_fn) else raw_result
             if not result:
                 log.error(
                     "LLM returned an empty final response. Response: %r",
@@ -796,7 +826,12 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
         except Exception:
             log.exception("Failed to save message to `messages` table.")
 
-        if self.auto_extract_memories and not is_shutting_down():
+        # Skip background LLM memory extraction when running on local CPU Ollama so it never
+        # queues behind or stalls the next live voice command.
+        _base_url = str(getattr(self.config, "base_url", "") or "").lower()
+        _is_local_ollama = "11434" in _base_url and ("localhost" in _base_url or "127.0.0.1" in _base_url)
+
+        if self.auto_extract_memories and not _is_local_ollama and not is_shutting_down():
             executor = _get_background_executor()
             if executor is not None:
                 try:

@@ -263,11 +263,38 @@ class DatabaseManager:
                 )
 
     @classmethod
+    def _seed_initial_backend_url(cls, connection: sqlite3.Connection) -> None:
+        """Seed `preferences.backend_url` on initial DB creation if missing/empty."""
+        try:
+            row = connection.execute(
+                "SELECT value FROM preferences WHERE key = 'backend_url';"
+            ).fetchone()
+            existing = (row["value"] or "").strip() if row else ""
+            if existing:
+                return
+            from backend_client import get_default_backend_url
+
+            default_url = get_default_backend_url()
+            if default_url:
+                connection.execute(
+                    """
+                    INSERT INTO preferences (key, value)
+                    VALUES ('backend_url', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    WHERE TRIM(COALESCE(preferences.value, '')) = ''
+                    """,
+                    (default_url,),
+                )
+        except Exception:
+            pass
+
+    @classmethod
     def _create_tables(cls, connection: sqlite3.Connection) -> None:
         with connection:
             cls._migrate_existing_tables(connection)
             for statement in _SCHEMA_STATEMENTS:
                 connection.execute(statement)
+            cls._seed_initial_backend_url(connection)
 
     @classmethod
     def connect(cls) -> sqlite3.Connection:

@@ -15,29 +15,178 @@ load_env_file()
 load_dotenv(PROJECT_ROOT / ".env")
 
 # ---------------------- connect to the model -----------------------------
-_client = None
+class STTNotConfiguredError(RuntimeError):
+    """Raised when no speech-to-text backend (Offline Whisper, Groq, OpenAI, or Subscription) is available."""
+
+
+_groq_clients: dict[str, Groq] = {}
+_openai_clients: dict[str, object] = {}
+
+
+def _get_groq_api_key() -> str:
+    """Resolve Groq API key from OS Keyring (`AI Providers -> Groq`) first, then `.env`."""
+    try:
+        from secrets_store import get_provider_api_key
+
+        kr_key = (get_provider_api_key("Groq") or "").strip()
+        if kr_key:
+            return kr_key
+    except Exception:
+        pass
+    env_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    # Only reuse GENO_LLM_API_KEY if it looks like a Groq key (`gsk_...`) or base URL is Groq
+    llm_key = (os.getenv("GENO_LLM_API_KEY") or "").strip()
+    llm_url = (os.getenv("GENO_LLM_BASE_URL") or "").lower()
+    if llm_key and (llm_key.startswith("gsk_") or "groq.com" in llm_url):
+        return llm_key
+    return ""
+
+
+def _get_openai_api_key() -> str:
+    """Resolve OpenAI API key from OS Keyring (`AI Providers -> OpenAI`) or env."""
+    try:
+        from secrets_store import get_provider_api_key
+
+        kr_key = (get_provider_api_key("OpenAI") or "").strip()
+        if kr_key:
+            return kr_key
+    except Exception:
+        pass
+    env_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    llm_key = (os.getenv("GENO_LLM_API_KEY") or "").strip()
+    llm_url = (os.getenv("GENO_LLM_BASE_URL") or "").lower()
+    if llm_key and "api.openai.com" in llm_url:
+        return llm_key
+    return ""
+
+
+def _get_groq_client(api_key: str) -> Groq:
+    client = _groq_clients.get(api_key)
+    if client is None:
+        client = Groq(api_key=api_key)
+        _groq_clients[api_key] = client
+    return client
+
+
+def _get_openai_client(api_key: str):
+    client = _openai_clients.get(api_key)
+    if client is None:
+        from openai import OpenAI
+
+        client = OpenAI(api_key=api_key)
+        _openai_clients[api_key] = client
+    return client
+
+
+def _get_active_ai_mode() -> str:
+    try:
+        from database.db_manager import DatabaseManager
+        from database.user_preference import UserPreferenceManager
+
+        if not DatabaseManager.is_connected():
+            DatabaseManager.connect()
+        return (UserPreferenceManager.get_value("ai_mode", "provider") or "provider").strip().lower()
+    except Exception:
+        return "provider"
+
+
+def has_any_stt_backend(*, process_offline: bool = False) -> bool:
+    """Return True if at least one voice-to-text backend is currently ready."""
+    try:
+        from local_models import is_whisper_turbo_installed
+
+        if is_whisper_turbo_installed():
+            return True
+    except Exception:
+        pass
+    if _get_groq_api_key() or _get_openai_api_key():
+        return True
+    if _get_active_ai_mode() == "subscription":
+        try:
+            from backend_client import get_auth_session
+
+            if get_auth_session():
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _get_client():
-    global _client
-    if _client is None:
-        api_key = (
-            os.getenv("GROQ_API_KEY")
-            or os.getenv("GENO_LLM_API_KEY")
-            or ""
-        ).strip()
-        if not api_key:
-            raise RuntimeError(
-                "Missing GROQ_API_KEY (or GENO_LLM_API_KEY) for Whisper speech-to-text."
-            )
-        _client = Groq(api_key=api_key)
-    return _client
+    api_key = _get_groq_api_key()
+    if not api_key:
+        raise STTNotConfiguredError(
+            "No voice recognition key configured. Add a Groq API key in Settings -> AI Providers, "
+            "or download Offline Whisper in Settings -> System."
+        )
+    return _get_groq_client(api_key)
 
 
 DEFAULT_STT_PROMPT = (
-    "افتح، اقفل، جوجل كروم، فايرفوكس، يوتيوب، الإعدادات، اللغة، الآلة الحاسبة، "
-    "ابحث عن، الصوت، السطوع، واي فاي، بلوتوث، تذكير، نعم، لا، Chrome، Firefox، YouTube."
+    "Geno, open, close, search, Chrome, Firefox, YouTube, Settings, Calculator, volume, brightness, Wi-Fi, Bluetooth, reminder, yes, no. "
+    "جينو، افتح، اقفل، ابحث عن، جوجل كروم، فايرفوكس، يوتيوب، الإعدادات، الآلة الحاسبة، الصوت، السطوع، واي فاي، بلوتوث، تذكير، نعم، لا."
 )
+
+# Strictly restrict auto-detected STT output to Arabic or English only
+_ALLOWED_STT_LANGS = frozenset({"ar", "arabic", "en", "english"})
+# Languages Whisper frequently confuses specifically with Arabic dialects on noisy mics
+_ARABIC_CONFUSED_LANGS = frozenset(
+    {"ur", "urdu", "fa", "persian", "ps", "pashto", "sd", "sindhi", "ckb", "ku", "he", "hebrew", "iw"}
+)
+
+
+def _is_ar_or_en_letter(ch: str) -> bool:
+    code = ord(ch)
+    if (65 <= code <= 90) or (97 <= code <= 122):  # ASCII A-Z / a-z
+        return True
+    if (
+        0x0600 <= code <= 0x06FF
+        or 0x0750 <= code <= 0x077F
+        or 0x08A0 <= code <= 0x08FF
+        or 0xFB50 <= code <= 0xFDFF
+        or 0xFE70 <= code <= 0xFEFF
+    ):
+        return True
+    return False
+
+
+def _has_foreign_script(text: str) -> bool:
+    """Return True if text contains letters outside Arabic and English (e.g. CJK, Cyrillic, Hindi, Turkish)."""
+    for ch in text or "":
+        if ch.isalpha() and not _is_ar_or_en_letter(ch):
+            return True
+    return False
+
+
+def _resolve_stt_language(explicit_language: str | None = None) -> str | None:
+    """Return forced ISO-639-1 language ('ar'/'en') or None for bilingual AR/EN auto-detect.
+
+    Priority: explicit argument -> SQLite `stt_language` preference -> `GENO_STT_LANGUAGE` env -> 'auto'.
+    """
+    raw = (explicit_language or "").strip().lower()
+    if not raw:
+        try:
+            from database.db_manager import DatabaseManager
+            from database.user_preference import UserPreferenceManager
+
+            if not DatabaseManager.is_connected():
+                DatabaseManager.connect()
+            raw = (UserPreferenceManager.get_value("stt_language", "") or "").strip().lower()
+        except Exception:
+            raw = ""
+    if not raw:
+        raw = (os.getenv("GENO_STT_LANGUAGE") or "auto").strip().lower()
+    if not raw or raw in ("auto", "bilingual", "both", "ar-en", "en-ar"):
+        return None
+    if raw in ("en", "english"):
+        return "en"
+    if raw in ("ar", "arabic"):
+        return "ar"
+    return raw
 
 # Common Whisper hallucinations produced on silent or low-energy Arabic/English clips
 _HALLUCINATION_PATTERNS = (
@@ -150,16 +299,7 @@ def _load_wav_float32_16k(path_file: str):
     return np.ascontiguousarray(audio, dtype=np.float32)
 
 
-def _transcribe_offline(path_file: str, stt_prompt: str) -> str:
-    model = _get_offline_whisper_model()
-    audio_input = _load_wav_float32_16k(path_file) if str(path_file).lower().endswith(".wav") else path_file
-    segments, _info = model.transcribe(
-        audio_input,
-        language="ar",
-        initial_prompt=stt_prompt or None,
-        vad_filter=True,
-        temperature=0.0,
-    )
+def _extract_offline_text(segments, stt_prompt: str) -> str:
     kept_texts = []
     for seg in segments:
         no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
@@ -176,35 +316,67 @@ def _transcribe_offline(path_file: str, stt_prompt: str) -> str:
     return final_text
 
 
-def sound_to_text(path_file, *, process_offline: bool = False):
-    if not _wav_has_speech(path_file):
-        return ""
+def _transcribe_offline(path_file: str, stt_prompt: str, stt_language: str | None = None) -> str:
+    model = _get_offline_whisper_model()
+    audio_input = _load_wav_float32_16k(path_file) if str(path_file).lower().endswith(".wav") else path_file
 
-    stt_prompt = os.getenv("GENO_STT_PROMPT", DEFAULT_STT_PROMPT).strip()
+    def _run(lang: str | None):
+        segs, info = model.transcribe(
+            audio_input,
+            language=lang,
+            initial_prompt=stt_prompt or None,
+            vad_filter=True,
+            temperature=0.0,
+        )
+        return list(segs), info
 
-    if process_offline:
-        from local_models import is_whisper_turbo_installed
+    segments, info = _run(stt_language)
+    final_text = _extract_offline_text(segments, stt_prompt)
+    detected_lang = str(getattr(info, "language", "") or "").strip().lower()
 
-        if is_whisper_turbo_installed():
-            return _transcribe_offline(path_file, stt_prompt)
+    if stt_language is None and (
+        (detected_lang and detected_lang not in _ALLOWED_STT_LANGS)
+        or _has_foreign_script(final_text)
+    ):
+        # Strictly restrict output to Arabic or English using Faster-Whisper's language probabilities
+        if detected_lang in _ARABIC_CONFUSED_LANGS:
+            best_lang = "ar"
+        else:
+            probs = dict(getattr(info, "all_language_probs", None) or [])
+            ar_p = float(probs.get("ar", 0.0) or 0.0)
+            en_p = float(probs.get("en", 0.0) or 0.0)
+            best_lang = "en" if en_p > ar_p else "ar"
+        segments, _info = _run(best_lang)
+        final_text = _extract_offline_text(segments, stt_prompt)
 
-    client = _get_client()
+    return final_text
+
+
+def _call_whisper_api(client, model_name: str, path_file: str, stt_prompt: str, lang: str | None):
     with open(path_file, "rb") as audio_file:
         kwargs = {
             "file": audio_file,
-            "model": "whisper-large-v3",
+            "model": model_name,
             "response_format": "verbose_json",
-            "language": "ar",
             "temperature": 0.0,
         }
+        if lang:
+            kwargs["language"] = lang
         if stt_prompt:
             kwargs["prompt"] = stt_prompt
-        transcription = client.audio.transcriptions.create(**kwargs)
+        return client.audio.transcriptions.create(**kwargs)
 
-    # Filter out low-confidence / high no_speech_prob segments returned by verbose_json
+
+def _call_groq_whisper(client, path_file: str, stt_prompt: str, lang: str | None):
+    return _call_whisper_api(client, "whisper-large-v3", path_file, stt_prompt, lang)
+
+
+def _extract_groq_text_and_score(transcription, stt_prompt: str) -> tuple[str, float]:
+    """Extract filtered text and an average confidence score from a Groq verbose_json response."""
     segments = getattr(transcription, "segments", None)
     if isinstance(segments, list) and segments:
         kept_texts = []
+        scores = []
         for seg in segments:
             if isinstance(seg, dict):
                 no_speech = float(seg.get("no_speech_prob", 0.0) or 0.0)
@@ -221,23 +393,148 @@ def sound_to_text(path_file, *, process_offline: bool = False):
                 continue
             if seg_text and not _is_whisper_hallucination(seg_text, stt_prompt):
                 kept_texts.append(seg_text)
+                scores.append(avg_logprob - 2.0 * no_speech)
         final_text = " ".join(kept_texts).strip()
+        avg_score = (sum(scores) / len(scores)) if scores else -999.0
     else:
         final_text = str(getattr(transcription, "text", "") or "").strip()
+        avg_score = -1.0 if final_text else -999.0
 
     if _is_whisper_hallucination(final_text, stt_prompt):
-        return ""
+        return "", -999.0
+    if _has_foreign_script(final_text):
+        avg_score -= 5.0
+    return final_text, avg_score
+
+
+def _transcribe_with_api_client(client, model_name: str, path_file: str, stt_prompt: str, stt_language: str | None) -> str:
+    transcription = _call_whisper_api(client, model_name, path_file, stt_prompt, stt_language)
+    final_text, _score = _extract_groq_text_and_score(transcription, stt_prompt)
+    detected_lang = str(getattr(transcription, "language", "") or "").strip().lower()
+
+    # Strictly restrict auto-detected output to Arabic or English ONLY.
+    if stt_language is None and (
+        (detected_lang and detected_lang not in _ALLOWED_STT_LANGS)
+        or _has_foreign_script(final_text)
+    ):
+        if detected_lang in _ARABIC_CONFUSED_LANGS:
+            ar_res = _call_whisper_api(client, model_name, path_file, stt_prompt, "ar")
+            final_text, _ = _extract_groq_text_and_score(ar_res, stt_prompt)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_ar = pool.submit(_call_whisper_api, client, model_name, path_file, stt_prompt, "ar")
+                fut_en = pool.submit(_call_whisper_api, client, model_name, path_file, stt_prompt, "en")
+                ar_text, ar_score = _extract_groq_text_and_score(fut_ar.result(), stt_prompt)
+                en_text, en_score = _extract_groq_text_and_score(fut_en.result(), stt_prompt)
+
+            if ar_text and not en_text:
+                final_text = ar_text
+            elif en_text and not ar_text:
+                final_text = en_text
+            else:
+                final_text = en_text if en_score > ar_score else ar_text
+
     return final_text
+
+
+def sound_to_text(path_file, *, process_offline: bool = False, language: str | None = None):
+    if not _wav_has_speech(path_file):
+        return ""
+
+    stt_prompt = os.getenv("GENO_STT_PROMPT", DEFAULT_STT_PROMPT).strip()
+    stt_language = _resolve_stt_language(language)
+
+    from local_models import is_whisper_turbo_installed
+
+    whisper_local_ok = is_whisper_turbo_installed()
+
+    # 1. Explicit Offline Whisper toggle
+    if process_offline and whisper_local_ok:
+        return _transcribe_offline(path_file, stt_prompt, stt_language=stt_language)
+
+    ai_mode = _get_active_ai_mode()
+
+    # 2. Subscription mode (GENO Free / GENO Echo) -> Apps Script `transcribe`
+    if ai_mode == "subscription":
+        try:
+            from backend_client import get_auth_session, transcribe_via_backend
+
+            if get_auth_session():
+                ok_tr, tr_text, _tr_err = transcribe_via_backend(
+                    path_file,
+                    language=stt_language,
+                )
+                if ok_tr:
+                    return "" if _is_whisper_hallucination(tr_text, stt_prompt) else tr_text
+        except Exception:
+            pass
+
+    # 3. Local Ollama mode prefers Offline Whisper first
+    if ai_mode == "local" and whisper_local_ok:
+        return _transcribe_offline(path_file, stt_prompt, stt_language=stt_language)
+
+    # 4. Groq Whisper (`whisper-large-v3`) using saved Keyring `Groq` key (even when LLM is DeepSeek!) or `.env`
+    groq_key = _get_groq_api_key()
+    if groq_key:
+        return _transcribe_with_api_client(
+            _get_groq_client(groq_key),
+            "whisper-large-v3",
+            path_file,
+            stt_prompt,
+            stt_language,
+        )
+
+    # 5. OpenAI Whisper (`whisper-1`) using saved Keyring `OpenAI` key or env
+    openai_key = _get_openai_api_key()
+    if openai_key:
+        return _transcribe_with_api_client(
+            _get_openai_client(openai_key),
+            "whisper-1",
+            path_file,
+            stt_prompt,
+            stt_language,
+        )
+
+    # 6. Automatic fallback to Offline Whisper Turbo if downloaded on disk
+    if whisper_local_ok:
+        return _transcribe_offline(path_file, stt_prompt, stt_language=stt_language)
+
+    raise STTNotConfiguredError(
+        "لا توجد خدمة لتحويل الصوت لنص حالياً أضف مفتاح Groq في Settings AI Providers "
+        "أو نزّل Offline Whisper من كارت System"
+    )
 
 
 # ------------------------ text to speech ---------------------------------
 # edge-tts supports `rate` (+/-%) and `pitch` (+/-Hz) natively (SSML express-as
 # emotional styles are not supported by Microsoft's free Edge TTS endpoint).
 _VOICE_STYLE_PRESETS = {
-    "calm": {"pitch": -18, "rate_offset": 0},
+    "calm": {"pitch": -10, "rate_offset": 0},
     "clear": {"pitch": 6, "rate_offset": 0},
     "warm": {"pitch": -6, "rate_offset": 0},
 }
+
+_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+_ARABIC_VOICES = (
+    "ar-EG-ShakirNeural",
+    "ar-SA-HamedNeural",
+    "ar-AE-HamdanNeural",
+    "ar-EG-SalmaNeural",
+)
+_ENGLISH_VOICES = (
+    "en-US-AndrewMultilingualNeural",
+    "en-US-GuyNeural",
+    "en-US-AriaNeural",
+)
+
+
+def _is_arabic_tts(text: str, language: str) -> bool:
+    """Route to Arabic voices whenever text contains Arabic script (or language is Arabic)."""
+    if text and _ARABIC_CHAR_RE.search(text):
+        return True
+    return not str(language or "").startswith(("e", "E"))
 
 
 def build_tts_params(
@@ -245,12 +542,11 @@ def build_tts_params(
     *,
     voice_style: str = "Calm",
     speaking_speed: int = 55,
+    text: str = "",
 ) -> dict:
     """Compute edge-tts `(voice, rate, pitch)` from GENO system preferences."""
-    if str(language or "").startswith(("e", "E")):
-        voice = "en-US-AndrewMultilingualNeural"
-    else:
-        voice = "ar-EG-ShakirNeural"
+    is_ar = _is_arabic_tts(text, language)
+    voice = _ARABIC_VOICES[0] if is_ar else _ENGLISH_VOICES[0]
 
     preset = _VOICE_STYLE_PRESETS.get(str(voice_style or "Calm").strip().lower(), _VOICE_STYLE_PRESETS["calm"])
     try:
@@ -267,7 +563,26 @@ def build_tts_params(
         "voice": voice,
         "rate": f"{total_rate:+d}%",
         "pitch": f"{pitch_hz:+d}Hz",
+        "fallback_voices": _ARABIC_VOICES[1:] if is_ar else _ENGLISH_VOICES[1:],
     }
+
+
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?://|www\.)[^)]+\)", re.IGNORECASE)
+_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_SPEECH_STRIP_RE = re.compile(r"[^\w\s\u064B-\u065F\u0670]|_")
+
+
+def sanitize_for_speech(text: str) -> str:
+    """Strip URLs, markdown links, punctuation, and symbols so TTS sounds natural."""
+    cleaned = str(text or "")
+    # Keep visible text of markdown links, drop the URL
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+    # Remove any bare URLs
+    cleaned = _URL_RE.sub(" ", cleaned)
+    # Remove all punctuation, brackets, quotes, underscores, and symbols (preserve letters, digits, Arabic Tashkeel)
+    cleaned = _SPEECH_STRIP_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
 
 
 async def say(
@@ -277,34 +592,59 @@ async def say(
     voice_style: str = "Calm",
     speaking_speed: int = 55,
 ) -> str:
+    import asyncio
+
+    clean_text = sanitize_for_speech(text) or (text or "").strip()
+    if not clean_text:
+        raise ValueError("Cannot synthesize empty text.")
+
     params = build_tts_params(
         language,
         voice_style=voice_style,
         speaking_speed=speaking_speed,
+        text=clean_text,
     )
     output_file = str(get_cache_dir(create=True) / "audio.mp3")
+    tmp_file = f"{output_file}.tmp"
 
-    # Try full style (rate + pitch); if Edge TTS rejects parameters on this voice/text
-    # (e.g. mixed Arabic+English or unsupported pitch), fall back cleanly to rate-only then default.
+    # Try primary voice ONCE with tight timeout, then immediately fall back to
+    # reliable alternative voices (handles Microsoft Edge TTS's intermittent
+    # NoAudioReceived / slow stalls on `ar-EG-ShakirNeural` without 20s+ delays).
+    # Scale timeout smoothly for longer sentences so valid long replies never hit TimeoutError.
+    extra_s = min(16.0, len(clean_text) / 110.0)
+    primary_t = round(7.0 + extra_s, 1)
+    fallback_t = round(8.0 + extra_s, 1)
+
     attempts = [
-        {"voice": params["voice"], "rate": params["rate"], "pitch": params["pitch"]},
-        {"voice": params["voice"], "rate": params["rate"], "pitch": "+0Hz"},
-        {"voice": params["voice"], "rate": "+0%", "pitch": "+0Hz"},
+        {"voice": params["voice"], "rate": params["rate"], "pitch": params["pitch"], "timeout": primary_t},
     ]
+    for fb_voice in params["fallback_voices"]:
+        attempts.append({"voice": fb_voice, "rate": params["rate"], "pitch": "+0Hz", "timeout": fallback_t})
+    attempts.append({"voice": params["fallback_voices"][0], "rate": "+0%", "pitch": "+0Hz", "timeout": fallback_t})
+
     last_exc = None
     for cfg in attempts:
         try:
+            t_lim = float(cfg["timeout"])
             tts = edge_tts.Communicate(
-                text,
+                clean_text,
                 cfg["voice"],
                 rate=cfg["rate"],
                 pitch=cfg["pitch"],
+                connect_timeout=5,
+                receive_timeout=int(t_lim),
             )
-            await tts.save(output_file)
-            if os.path.isfile(output_file) and os.path.getsize(output_file) > 0:
+            await asyncio.wait_for(tts.save(tmp_file), timeout=t_lim + 1.0)
+            if os.path.isfile(tmp_file) and os.path.getsize(tmp_file) > 0:
+                os.replace(tmp_file, output_file)
                 return output_file
         except Exception as exc:
             last_exc = exc
+            try:
+                if os.path.exists(tmp_file):
+                    os.remove(tmp_file)
+            except OSError:
+                pass
             continue
 
     if last_exc is not None:

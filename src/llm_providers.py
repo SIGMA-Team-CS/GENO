@@ -176,11 +176,20 @@ def get_active_ai_context(base_llm_config: Any) -> Dict[str, Any]:
                     OllamaManager(base_url=lstat["ollama_url"]).start_server(wait_sec=10)
                 active_local = lstat["active_model"]
                 ollama_v1 = f"{lstat['ollama_url'].rstrip('/')}/v1"
+                local_timeout = max(float(getattr(base_llm_config, "timeout", 20.0) or 20.0), 180.0)
+                # Thinking-only local models (e.g. `qwen3:*`) need room to finish `</think>` before
+                # outputting their reply/tool call; non-thinking models stay capped at 512 for speed.
+                if "qwen3" in (active_local or "").lower():
+                    local_max_tokens = max(int(getattr(base_llm_config, "max_tokens", 2048) or 2048), 2048)
+                else:
+                    local_max_tokens = min(int(getattr(base_llm_config, "max_tokens", 1200) or 1200), 512)
                 local_cfg = replace(
                     base_llm_config,
                     base_url=ollama_v1,
                     model=active_local,
                     api_key="ollama",
+                    timeout=local_timeout,
+                    max_tokens=local_max_tokens,
                     reasoning_effort=None,
                 )
                 return {
@@ -440,21 +449,37 @@ def classify_llm_error(exc: Exception, base_llm_config: Any, *, language: str = 
             "credit",
         )
     )
-    is_conn = any(
+    is_timeout = any(
+        tok in raw
+        for tok in (
+            "timeouterror",
+            "timed out",
+            "timeout",
+        )
+    )
+    is_conn = (not is_timeout) and any(
         tok in raw
         for tok in (
             "apiconnectionerror",
             "connection error",
             "connecterror",
             "connection refused",
-            "timed out",
-            "timeout",
             "name or service not known",
             "failed to establish",
         )
     )
 
     if mode == "local":
+        if is_timeout:
+            if is_ar:
+                return (
+                    "local_timeout",
+                    f"الموديل المحلي {model} استغرق وقتاً طويلاً للرد على المعالج. جرب تاني أو نزّل موديل أخف من Local Models.",
+                )
+            return (
+                "local_timeout",
+                f"Local model {model} timed out on CPU. Try again or download a lighter model in Local Models.",
+            )
         if is_conn or is_auth:
             if is_ar:
                 return (
@@ -532,7 +557,7 @@ def classify_llm_error(exc: Exception, base_llm_config: Any, *, language: str = 
             f"Rate limit or quota reached on {prov}. Check your account quota or try another provider.",
         )
 
-    if is_conn:
+    if is_conn or is_timeout:
         if is_ar:
             return (
                 "connection_error",

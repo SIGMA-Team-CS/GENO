@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -13,7 +15,9 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import (
     ModelCallLimitMiddleware,
     ModelFallbackMiddleware,
+    ModelResponse,
     ModelRetryMiddleware,
+    wrap_model_call,
     wrap_tool_call,
 )
 from langchain_core.messages import (
@@ -42,12 +46,14 @@ AGENT_SYSTEM_PROMPT = """You are Geno, a bilingual AI desktop voice assistant on
 LANGUAGE & OUTPUT:
 - Reply in the user's language (dominant language if mixed); never force English into Arabic.
 - STRICT ARABIC DIACRITICS: Every single Arabic word in your response MUST have full, accurate Tashkeel (فتحة، ضمة، كسرة، سكون، شدة، تنوين). Unvocalized Arabic is strictly forbidden.
-- Plain text only, NO emojis or decorative symbols, very brief (around 20 words or fewer).
-- Silently correct obvious voice-to-text typos/misheard words; ask briefly only if genuinely ambiguous.
+- SPOKEN VOICE STYLE (STRICT): Your reply will be read aloud by text-to-speech. Output ONE short, natural conversational sentence (around 20 words or fewer) in pure plain words ONLY — STRICTLY NO URLs or links (no http, https, www, .com, or markdown links), NO file paths, NO markdown formatting, NO bullet lists, NO emojis, and NO punctuation marks or symbols at all (no periods, commas, colons, question marks, exclamation marks, quotes, brackets, or dashes).
+- Silently correct obvious voice-to-text typos/misheard words (e.g., Arabic "الأهل" in a match question means "الأهلي") and act directly; ask briefly only if genuinely ambiguous.
 
 CONVERSATION & HONESTY:
 - Distinguish questions from commands ("What is Firefox?" = answer; "Open Firefox" = command). Introduce yourself as Geno when asked.
-- Answer general questions and simple math directly in plain text (never JSON) without unnecessary tool calls.
+- Answer timeless general knowledge and simple math directly in plain text (never JSON) without unnecessary tool calls.
+- RESEARCH FIRST (STRICT): For ANY question OR action (including writing to a file, saving notes, summarizing, or copying to clipboard) that requires live, current, or time-sensitive information (today's news / أخبار اليوم, weather, match schedules, scores, prices, exchange rates, latest products/releases, or facts you are not 100% sure of), ALWAYS call `web_search` FIRST to fetch real, up-to-date facts, and ONLY THEN perform the follow-up action (such as writing the real fetched results into a file).
+- NEVER write generic placeholder/filler text (like "لا توجد تفاصيل محددة" or "visit a news site") into a file or response when real data can be fetched with `web_search`.
 - Only claim capabilities backed by your registered tools. Never invent tool names, arguments, or results, and never expose raw tool output or internal parameter/code names (like element_name, text_data, press_key) to the user.
 - Confirm success only when tool output confirms it; if a tool fails, explain briefly in plain user language.
 
@@ -70,6 +76,7 @@ TOOL SELECTION PRIORITY (STRICT):
   * Reminders -> ALWAYS use `reminder_tool`.
   * Simple math or general questions -> answer directly without `run_shell_script`.
 - If a background shell process is truly needed via `run_shell_script`, detach with `nohup <cmd> >/dev/null 2>&1 &`.
+- When using `run_shell_script` for paths in the user's home directory (e.g. Arabic "الهوم" / "الهم" or "home"), ALWAYS use `"$HOME"` (e.g. `mkdir -p "$HOME/اسم_المجلد"`) — NEVER guess `/home/user`. Combine related shell operations into ONE single script call so the user only confirms once.
 """
 
 
@@ -84,7 +91,24 @@ class AgentTurnResult:
     thread_id: str = ""
 
 
-def _build_shell_confirmation_middleware(confirm_destructive: bool):
+_ACTIVE_REACT_THREAD_ID: ContextVar[str] = ContextVar("_ACTIVE_REACT_THREAD_ID", default="")
+
+_HIGH_RISK_SHELL_TOKENS = (
+    "rm ", "rm\t", "rmdir ", "sudo ", "su ", "kill ", "pkill ", "killall ",
+    "chmod ", "chown ", "chgrp ", "shutdown", "reboot", "poweroff",
+    "apt ", "apt-get ", "dpkg ", "mount ", "umount ", "passwd", "userdel",
+)
+
+
+def _is_high_risk_script(script: str) -> bool:
+    low = f" {(script or '').lower()} "
+    return any(f" {tok}" in low or f";{tok}" in low or f"&&{tok}" in low for tok in _HIGH_RISK_SHELL_TOKENS)
+
+
+def _build_shell_confirmation_middleware(
+    confirm_destructive: bool,
+    approved_threads: Optional[set[str]] = None,
+):
     """Pause the ReAct loop ONLY when `run_shell_script` runs a modifying command."""
 
     @wrap_tool_call
@@ -99,6 +123,29 @@ def _build_shell_confirmation_middleware(confirm_destructive: bool):
                     with shell_confirmation_granted():
                         return handler(request)
 
+                # If the user already confirmed a shell action in this same resumed turn,
+                # allow a non-high-risk follow-up/retry (e.g. `mkdir -p "$HOME/..."`) without
+                # looping the exact same confirmation prompt twice.
+                tid = _ACTIVE_REACT_THREAD_ID.get() or ""
+                if not tid:
+                    try:
+                        runtime = getattr(request, "runtime", None)
+                        cfg = getattr(runtime, "config", None) or {}
+                        tid = str((cfg.get("configurable") or {}).get("thread_id") or "")
+                    except Exception:
+                        tid = ""
+
+                if (
+                    approved_threads is not None
+                    and tid
+                    and tid in approved_threads
+                    and not _is_high_risk_script(script)
+                ):
+                    log.info("Auto-approving follow-up non-destructive shell command in confirmed turn: %s", script)
+                    with shell_confirmation_granted():
+                        return handler(request)
+
+                log.info("Requesting user confirmation for shell script: %s (%s)", script, reason)
                 approved = interrupt(
                     {
                         "tool": "run_shell_script",
@@ -118,11 +165,209 @@ def _build_shell_confirmation_middleware(confirm_destructive: bool):
                         tool_call_id=tc.get("id") or "call_rejected",
                         name="run_shell_script",
                     )
+                if approved_threads is not None and tid:
+                    approved_threads.add(tid)
+                log.info("Executing user-approved shell script: %s", script)
                 with shell_confirmation_granted():
                     return handler(request)
         return handler(request)
 
     return guard_shell_tool
+
+
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_think_blocks(text: str) -> str:
+    """Remove leaked `<think>...</think>` reasoning blocks emitted by local reasoning models."""
+    if not text:
+        return ""
+    cleaned = _THINK_TAG_RE.sub("", text)
+    # Also drop unclosed trailing `<think>...` if truncated by max_tokens
+    if "<think>" in cleaned.lower():
+        idx = cleaned.lower().find("<think>")
+        cleaned = cleaned[:idx]
+    return cleaned.strip()
+
+
+def _coerce_tool_call_dict(obj: Any, valid_tool_names: set[str]) -> Optional[Dict[str, Any]]:
+    """Validate and normalize a single JSON object representing a tool invocation."""
+    if not isinstance(obj, dict):
+        return None
+    # Support nested OpenAI shape `{"function": {"name": ..., "arguments": ...}}`
+    if "function" in obj and isinstance(obj["function"], dict):
+        obj = obj["function"]
+    name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
+    if not isinstance(name, str) or name.strip() not in valid_tool_names:
+        return None
+    name = name.strip()
+
+    raw_args = obj.get("arguments")
+    if raw_args is None:
+        raw_args = obj.get("args")
+    if raw_args is None:
+        raw_args = obj.get("parameters")
+    if raw_args is None:
+        raw_args = {}
+
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args)
+        except Exception:
+            return None
+    if not isinstance(raw_args, dict):
+        return None
+
+    return {
+        "name": name,
+        "args": raw_args,
+        "id": f"call_local_{uuid4().hex[:10]}",
+        "type": "tool_call",
+    }
+
+
+def _extract_inline_tool_calls(text: str, valid_tool_names: set[str]) -> List[Dict[str, Any]]:
+    """Recover tool calls that small/local LLMs emit as raw JSON or `<tool_call>` text."""
+    if not text or not valid_tool_names:
+        return []
+
+    cleaned = _strip_think_blocks(text)
+    if not cleaned:
+        return []
+
+    candidates: List[str] = []
+    # 1. Explicit `<tool_call>...</tool_call>` blocks
+    for m in _TOOL_CALL_TAG_RE.finditer(cleaned):
+        candidates.append(m.group(1).strip())
+    # 2. Whole cleaned text (handles bare JSON or ```json ... ``` fenced blocks)
+    if not candidates:
+        candidates.append(cleaned)
+
+    decoder = json.JSONDecoder()
+    recovered: List[Dict[str, Any]] = []
+    for chunk in candidates:
+        pos = 0
+        n = len(chunk)
+        while pos < n:
+            next_obj = chunk.find("{", pos)
+            next_arr = chunk.find("[", pos)
+            starts = [i for i in (next_obj, next_arr) if i != -1]
+            if not starts:
+                break
+            start = min(starts)
+            try:
+                parsed, end = decoder.raw_decode(chunk, start)
+            except Exception:
+                pos = start + 1
+                continue
+            pos = end
+            items = parsed if isinstance(parsed, list) else [parsed]
+            for item in items:
+                tc = _coerce_tool_call_dict(item, valid_tool_names)
+                if tc is not None:
+                    recovered.append(tc)
+
+    return recovered
+
+
+_MD_LINK_CLEAN_RE = re.compile(r"\[([^\]]+)\]\((?:https?://|www\.)[^)]+\)", re.IGNORECASE)
+_URL_CLEAN_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_PUNCT_CLEAN_RE = re.compile(r"[^\w\s\u064B-\u065F\u0670]|_")
+
+
+def _clean_spoken_reply(text: str) -> str:
+    """Guarantee user-facing replies contain pure spoken words: no links, no markdown, no punctuation."""
+    cleaned = _strip_think_blocks(text or "")
+    cleaned = _MD_LINK_CLEAN_RE.sub(r"\1", cleaned)
+    cleaned = _URL_CLEAN_RE.sub(" ", cleaned)
+    cleaned = _PUNCT_CLEAN_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _build_language_directive(language: Optional[str]) -> Optional[SystemMessage]:
+    lang = (language or "").strip().lower()
+    if lang == "ar":
+        return SystemMessage(
+            content=(
+                "STRICT OUTPUT LANGUAGE: Respond ONLY in Arabic with full Tashkeel. "
+                "Write ONE short natural spoken sentence with NO links, NO markdown, and NO punctuation marks."
+            )
+        )
+    if lang == "en":
+        return SystemMessage(
+            content=(
+                "STRICT OUTPUT LANGUAGE: Respond ONLY in English. "
+                "Write ONE short natural spoken sentence with NO links, NO markdown, and NO punctuation marks."
+            )
+        )
+    return None
+
+
+def _build_inline_tool_call_recovery_middleware(valid_tool_names: set[str]):
+    """Convert raw JSON tool calls emitted in `AIMessage.content` into real LangChain `tool_calls`.
+
+    Small local Ollama models (e.g. `qwen3:4b`, `llama3.2:3b`) occasionally emit
+    `{"name": "...", "arguments": {...}}` as plain text instead of structured OpenAI `tool_calls`.
+    Recovering them inside `wrap_model_call` lets LangGraph execute the tool normally instead of
+    printing/speaking raw JSON to the user.
+    """
+
+    @wrap_model_call
+    def recover_inline_tool_calls(request: Any, handler: Any) -> Any:
+        response = handler(request)
+        if not isinstance(response, ModelResponse) or not response.result:
+            return response
+
+        new_messages: List[Any] = []
+        modified = False
+        for msg in response.result:
+            if isinstance(msg, AIMessage) and not (getattr(msg, "tool_calls", None) or []):
+                raw_content = msg.content
+                if isinstance(raw_content, str):
+                    text = raw_content
+                elif isinstance(raw_content, list):
+                    text = " ".join(
+                        str(it.get("text", "")) if isinstance(it, dict) else str(it)
+                        for it in raw_content
+                    )
+                else:
+                    text = ""
+
+                recovered = _extract_inline_tool_calls(text, valid_tool_names)
+                if recovered:
+                    log.info(
+                        "Recovered %d inline JSON tool call(s) from model text: %s",
+                        len(recovered),
+                        [tc["name"] for tc in recovered],
+                    )
+                    repaired = msg.model_copy(
+                        update={
+                            "content": "",
+                            "tool_calls": recovered,
+                        }
+                    )
+                    new_messages.append(repaired)
+                    modified = True
+                    continue
+
+                # Also strip any leaked `<think>...</think>` tags from plain text responses
+                if text and "<think>" in text.lower():
+                    stripped = _strip_think_blocks(text)
+                    new_messages.append(msg.model_copy(update={"content": stripped}))
+                    modified = True
+                    continue
+
+            new_messages.append(msg)
+
+        if modified:
+            return ModelResponse(
+                result=new_messages,
+                structured_response=response.structured_response,
+            )
+        return response
+
+    return recover_inline_tool_calls
 
 
 def build_chat_model(config: LLMConfig) -> ChatOpenAI:
@@ -132,18 +377,34 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
         provider_supports_reasoning_effort,
     )
 
+    base_url = config.base_url.rstrip("/")
+    is_local_ollama = (
+        "11434" in base_url
+        and any(host in base_url.lower() for host in ("localhost", "127.0.0.1"))
+    )
+
     kwargs: Dict[str, Any] = {
         "model": config.model,
         "api_key": config.api_key or "not-configured",
-        "base_url": config.base_url.rstrip("/"),
-        "timeout": config.timeout,
+        "base_url": base_url,
+        "timeout": max(float(config.timeout), 180.0) if is_local_ollama else config.timeout,
         "max_tokens": config.max_tokens,
-        "max_retries": 1,
+        "max_retries": 0 if is_local_ollama else 1,
     }
-    if model_supports_temperature(config.base_url, config.model):
+    if model_supports_temperature(base_url, config.model):
         kwargs["temperature"] = config.temperature
-    if config.reasoning_effort and provider_supports_reasoning_effort(config.base_url, config.model):
+    if config.reasoning_effort and provider_supports_reasoning_effort(base_url, config.model):
         kwargs["reasoning_effort"] = config.reasoning_effort
+
+    # For local Ollama on CPU: keep model warm in RAM.
+    # NOTE: Do NOT force `reasoning_effort="none"` or `think=False` on `qwen3` here:
+    # Ollama's `qwen3:4b` (Thinking-2507) hardcodes `<think>` in its template, so passing
+    # `think=False` / `reasoning_effort="none"` disables Ollama's `<think>` splitter and leaks
+    # raw English chain-of-thought straight into `AIMessage.content`.
+    if is_local_ollama:
+        kwargs["extra_body"] = {"keep_alive": "10m"}
+        if "qwen3" in (config.model or "").lower():
+            kwargs["max_tokens"] = max(int(config.max_tokens or 2048), 2048)
 
     return ChatOpenAI(**kwargs)
 
@@ -188,6 +449,7 @@ class GenoLangChainAgent:
         self._confirm_destructive = confirm_destructive
         self._max_model_calls = max_model_calls
         self._turn_input_counts: Dict[str, int] = {}
+        self._approved_shell_threads: set[str] = set()
 
         # Temporary session memory in RAM only: unlimited when max_history_messages is None
         self.chat_history: List[Any] = []
@@ -352,7 +614,13 @@ class GenoLangChainAgent:
                 )
             )
             middleware.append(
-                _build_shell_confirmation_middleware(self._confirm_destructive)
+                _build_inline_tool_call_recovery_middleware(set(self._tool_map.keys()))
+            )
+            middleware.append(
+                _build_shell_confirmation_middleware(
+                    self._confirm_destructive,
+                    approved_threads=self._approved_shell_threads,
+                )
             )
             self._react_agent = create_agent(
                 model=self.model,
@@ -364,10 +632,19 @@ class GenoLangChainAgent:
 
         return self._react_agent
 
-    def _prepare_agent_messages(self, user_text: str) -> List[BaseMessage]:
+    def _prepare_agent_messages(
+        self,
+        user_text: str,
+        *,
+        language: Optional[str] = None,
+    ) -> List[BaseMessage]:
         """Build the message list passed into `react_agent` for a new user turn."""
-
-        return [*self.chat_history, HumanMessage(content=user_text)]
+        msgs: List[BaseMessage] = list(self.chat_history)
+        lang_msg = _build_language_directive(language)
+        if lang_msg is not None:
+            msgs.append(lang_msg)
+        msgs.append(HumanMessage(content=user_text))
+        return msgs
 
     def _parse_react_result(
         self,
@@ -445,7 +722,11 @@ class GenoLangChainAgent:
                 ):
                     log.warning("Agent hit middleware error/limit: %s", extracted)
                     continue
-                final_text = extracted
+                # Safety net: never surface raw tool-call JSON blobs as user-facing speech/text
+                if _extract_inline_tool_calls(extracted, set(self._tool_map.keys())):
+                    log.warning("Suppressed leaked raw tool-call JSON in final response.")
+                    continue
+                final_text = _clean_spoken_reply(extracted)
                 break
 
         return AgentTurnResult(
@@ -461,6 +742,7 @@ class GenoLangChainAgent:
         *,
         thread_id: Optional[str] = None,
         confirm_destructive: Optional[bool] = None,
+        language: Optional[str] = None,
     ) -> AgentTurnResult:
         """Run one ReAct turn via `create_agent` (may pause on modifying shell commands)."""
 
@@ -472,14 +754,24 @@ class GenoLangChainAgent:
             self._react_agent = None
 
         tid = thread_id or f"turn-{uuid4().hex}"
-        messages = self._prepare_agent_messages(user_text)
+        try:
+            messages = self._prepare_agent_messages(user_text, language=language)
+        except TypeError:
+            messages = self._prepare_agent_messages(user_text)
         self._turn_input_counts[tid] = len(messages)
 
-        result = self.react_agent.invoke(
-            {"messages": messages},
-            config={"configurable": {"thread_id": tid}},
-        )
-        return self._parse_react_result(result, tid)
+        tok = _ACTIVE_REACT_THREAD_ID.set(tid)
+        try:
+            result = self.react_agent.invoke(
+                {"messages": messages},
+                config={"configurable": {"thread_id": tid}},
+            )
+        finally:
+            _ACTIVE_REACT_THREAD_ID.reset(tok)
+        parsed = self._parse_react_result(result, tid)
+        if not parsed.interrupted:
+            self._approved_shell_threads.discard(tid)
+        return parsed
 
     def resume_agent_turn(
         self,
@@ -489,11 +781,18 @@ class GenoLangChainAgent:
     ) -> AgentTurnResult:
         """Resume a paused `create_agent` turn after the user approves or declines."""
 
-        result = self.react_agent.invoke(
-            Command(resume=bool(approved)),
-            config={"configurable": {"thread_id": thread_id}},
-        )
-        return self._parse_react_result(result, thread_id)
+        tok = _ACTIVE_REACT_THREAD_ID.set(thread_id)
+        try:
+            result = self.react_agent.invoke(
+                Command(resume=bool(approved)),
+                config={"configurable": {"thread_id": thread_id}},
+            )
+        finally:
+            _ACTIVE_REACT_THREAD_ID.reset(tok)
+        parsed = self._parse_react_result(result, thread_id)
+        if not parsed.interrupted:
+            self._approved_shell_threads.discard(thread_id)
+        return parsed
 
     def invoke_raw(
         self,
@@ -715,12 +1014,13 @@ class GenoLangChainAgent:
         if language == "ar":
             lang_hint = (
                 "Respond ONLY in Arabic with full Tashkeel "
-                "(plain text, no emojis). "
+                "(natural spoken plain words only, NO links, NO markdown, NO emojis, and NO punctuation marks). "
             )
 
         elif language == "en":
             lang_hint = (
-                "Respond ONLY in English (plain text, no emojis). "
+                "Respond ONLY in English "
+                "(natural spoken plain words only, NO links, NO markdown, NO emojis, and NO punctuation marks). "
             )
 
         if ai_message is not None and tool_messages:
@@ -770,8 +1070,8 @@ class GenoLangChainAgent:
                 type(response).__name__,
             )
 
-            result = self._extract_text_content(
-                response.content
+            result = _clean_spoken_reply(
+                self._extract_text_content(response.content)
             )
 
             if not result:

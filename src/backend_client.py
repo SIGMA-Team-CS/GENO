@@ -1,8 +1,9 @@
 """Google Apps Script Web App backend client for GENO.
 
 Supports:
-- Email + password authentication (`action: "signup"` / `action: "signin"`) via Supabase
-- Audio transcription (`action: "transcribe"`) via Base64 JSON -> OpenAI Transcriptions API
+- Automatic `backend_url` bootstrap (default URL -> SQLite) & startup `production_url` sync
+- Email + password & Google OAuth authentication (`signup` / `signin` / `google_auth`) via Supabase
+- Audio transcription (`action: "transcribe"`) via Base64 JSON -> Groq Audio Transcriptions API
 - OpenAI-compatible LangChain ChatOpenAI `httpx.Client` hook rewriting `/chat/completions`
   to the Apps Script `/exec` URL with `follow_redirects=True` (Apps Script returns HTTP 302).
 """
@@ -16,6 +17,9 @@ import json
 import logging
 import os
 import secrets
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -30,9 +34,30 @@ log = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 25.0
 
+# Default Google Apps Script Web App `/exec` URL used to seed SQLite `backend_url`
+# when the database is created for the first time (or when `backend_url` is empty).
+# Paste your initial deployed `/exec` URL here (e.g. copied from `.env`).
+DEFAULT_BACKEND_URL: str = ""
 
-def get_backend_url() -> str:
-    """Resolve the Google Apps Script `/exec` Web App URL from env/dotenv or SQLite preferences."""
+
+def _is_valid_backend_url(url: str) -> bool:
+    """Return True if `url` is a clean HTTPS URL suitable for the GENO GAS backend."""
+    clean = (url or "").strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(clean)
+        return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def get_default_backend_url() -> str:
+    """Return the bootstrap GAS `/exec` URL from `DEFAULT_BACKEND_URL` or `.env`/env vars."""
+    hardcoded = (DEFAULT_BACKEND_URL or "").strip()
+    if _is_valid_backend_url(hardcoded):
+        return hardcoded
+
     try:
         from config import load_env_file
         from dotenv import load_dotenv
@@ -47,9 +72,41 @@ def get_backend_url() -> str:
 
     for env_key in ("GENO_BACKEND_URL", "GENO_WEB_APP_URL", "APPS_SCRIPT_URL"):
         val = (os.getenv(env_key) or "").strip()
-        if val:
+        if _is_valid_backend_url(val):
             return val
 
+    return ""
+
+
+def _open_url_in_existing_window(url: str) -> None:
+    """Open a URL as a new tab in the user's existing browser window (never a new window)."""
+    clean_url = (url or "").strip()
+    if not clean_url:
+        return
+    try:
+        if sys.platform.startswith("linux"):
+            xdg = shutil.which("xdg-open")
+            if xdg:
+                subprocess.Popen(
+                    [xdg, clean_url],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return
+        webbrowser.open_new_tab(clean_url)
+    except Exception as exc:
+        log.debug("Failed opening URL in existing browser window: %s", exc)
+
+
+def get_backend_url() -> str:
+    """Resolve the active Google Apps Script `/exec` URL.
+
+    Precedence:
+    1. SQLite `preferences.backend_url` (kept up-to-date automatically via GAS `production_url`).
+    2. First-run bootstrap from `DEFAULT_BACKEND_URL` (or `.env` fallback), immediately persisted
+       into SQLite `preferences.backend_url`.
+    """
     try:
         from database.db_manager import DatabaseManager
         from database.user_preference import UserPreferenceManager
@@ -57,12 +114,110 @@ def get_backend_url() -> str:
         if not DatabaseManager.is_connected():
             DatabaseManager.connect()
         saved = (UserPreferenceManager.get_value("backend_url", "") or "").strip()
-        if saved:
+        if _is_valid_backend_url(saved):
             return saved
+
+        bootstrap = get_default_backend_url()
+        if bootstrap:
+            try:
+                UserPreferenceManager.update_preference("backend_url", bootstrap)
+            except Exception:
+                pass
+            return bootstrap
     except Exception:
-        pass
+        bootstrap = get_default_backend_url()
+        if bootstrap:
+            return bootstrap
 
     return ""
+
+
+def _extract_production_url_from_response(resp: httpx.Response) -> str:
+    """Parse a GAS JSON response and return a validated `production_url` (or empty string)."""
+    if resp.status_code >= 400:
+        return ""
+    try:
+        data = resp.json()
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    logical_status = data.get("status")
+    if isinstance(logical_status, str) and logical_status.isdigit():
+        logical_status = int(logical_status)
+    if isinstance(logical_status, int) and logical_status >= 400:
+        return ""
+    if data.get("ok") is False or data.get("success") is False:
+        return ""
+    candidate = str(data.get("production_url") or data.get("url") or "").strip()
+    return candidate if _is_valid_backend_url(candidate) else ""
+
+
+def sync_backend_production_url(
+    *,
+    timeout: float = 10.0,
+    notify_daemon: bool = True,
+) -> Tuple[bool, str, bool]:
+    """Fetch the latest GAS `production_url` on startup and update SQLite `backend_url` if changed.
+
+    Calls `GET <current_url>?action=production_url` (falling back to POST `{"action": "production_url"}`),
+    compares the returned `production_url` against the URL stored in SQLite, and updates the DB
+    if a newer deployment URL is advertised.
+
+    Returns `(ok, active_url, changed)`. Never raises on network/offline errors.
+    """
+    current_url = get_backend_url()
+    if not current_url:
+        return False, "", False
+
+    latest_url = ""
+    try:
+        with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+            resp = client.get(
+                current_url,
+                params={"action": "production_url"},
+                headers={"Accept": "application/json"},
+            )
+            latest_url = _extract_production_url_from_response(resp)
+
+            if not latest_url:
+                post_resp = client.post(
+                    current_url,
+                    json={"action": "production_url"},
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                )
+                latest_url = _extract_production_url_from_response(post_resp)
+    except Exception as exc:
+        log.debug("Could not sync GAS production_url (keeping current URL): %s", exc)
+        return False, current_url, False
+
+    if not latest_url:
+        return False, current_url, False
+
+    if latest_url == current_url:
+        return True, current_url, False
+
+    try:
+        from database.db_manager import DatabaseManager
+        from database.user_preference import UserPreferenceManager
+
+        if not DatabaseManager.is_connected():
+            DatabaseManager.connect()
+        UserPreferenceManager.update_preference("backend_url", latest_url)
+        log.info("Updated SQLite backend_url to latest GAS production_url: %s", latest_url)
+    except Exception as exc:
+        log.warning("Failed persisting updated backend_url to SQLite: %s", exc)
+        return False, current_url, False
+
+    if notify_daemon:
+        try:
+            from ipc import GenoIPCClient
+
+            GenoIPCClient().reload_settings({"backend_url": latest_url})
+        except Exception:
+            pass
+
+    return True, latest_url, True
 
 
 def _post_apps_script(payload: Dict[str, Any], *, timeout: float = _DEFAULT_TIMEOUT) -> Tuple[bool, Dict[str, Any], str]:
@@ -72,7 +227,7 @@ def _post_apps_script(payload: Dict[str, Any], *, timeout: float = _DEFAULT_TIME
         return (
             False,
             {},
-            "Backend URL is not configured. Set GENO_BACKEND_URL in .env (or run `geno config set backend_url <URL>`).",
+            "Backend URL is not configured. Set DEFAULT_BACKEND_URL in src/backend_client.py, GENO_BACKEND_URL in .env, or run `geno config set backend_url <URL>`.",
         )
 
     try:
@@ -234,7 +389,109 @@ def signup_user(fname: str, lname: str, email: str, password: str) -> Tuple[bool
     return True, user, ""
 
 
-def signin_user(email: str, password: str) -> Tuple[bool, Dict[str, str], str]:
+def get_subscription_expiry_state(ends_at: str) -> Dict[str, Any]:
+    """Evaluate ISO-8601 `ends_at` against current UTC time."""
+    raw = str(ends_at or "").strip()
+    if not raw:
+        return {"has_date": False, "expired": False, "expiring_soon": False, "days_left": None, "date_label": ""}
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        delta_sec = (dt - now).total_seconds()
+        date_label = dt.strftime("%b %d, %Y")
+        if delta_sec <= 0:
+            return {"has_date": True, "expired": True, "expiring_soon": False, "days_left": 0, "date_label": date_label}
+        days_left = max(1, int((delta_sec + 86399) // 86400))
+        return {
+            "has_date": True,
+            "expired": False,
+            "expiring_soon": days_left <= 3,
+            "days_left": days_left,
+            "date_label": date_label,
+        }
+    except Exception:
+        return {
+            "has_date": bool(raw),
+            "expired": False,
+            "expiring_soon": False,
+            "days_left": None,
+            "date_label": raw[:10] if len(raw) >= 10 else raw,
+        }
+
+
+def _extract_subscription_info(data: Dict[str, Any]) -> Tuple[Dict[str, Any], str, str]:
+    """Return `(sub_obj, plan_key ('echo'|'free'|''), ends_at_iso)` from a backend payload.
+
+    Automatically downgrades `echo` -> `free` if `status` is not active OR `ends_at` is in the past.
+    """
+    sub_obj = data.get("subscription") if isinstance(data.get("subscription"), dict) else {}
+    if not sub_obj and isinstance(data.get("data"), dict):
+        inner = data["data"]
+        if isinstance(inner.get("subscription"), dict):
+            sub_obj = inner["subscription"]
+    plan_raw = str(
+        sub_obj.get("plan_name") or sub_obj.get("plan") or sub_obj.get("plan_id") or ""
+    ).strip().lower()
+    status_raw = str(sub_obj.get("status") or "active").strip().lower()
+    ends_at = str(sub_obj.get("ends_at") or sub_obj.get("expires_at") or "").strip()
+    exp_state = get_subscription_expiry_state(ends_at)
+    is_active = status_raw in ("active", "paid", "trialing", "") and not exp_state["expired"]
+    if "echo" in plan_raw and is_active:
+        plan_key = "echo"
+    elif plan_raw:
+        plan_key = "free"
+    else:
+        plan_key = ""
+    return sub_obj, plan_key, ends_at
+
+
+def format_subscription_expiry(ends_at: str) -> str:
+    """Format an ISO-8601 `ends_at` timestamp into a readable date like `Expires Dec 29, 2026`."""
+    st = get_subscription_expiry_state(ends_at)
+    if not st["has_date"]:
+        return ""
+    if st["expired"]:
+        return f"Expired {st['date_label']}"
+    if st["expiring_soon"] and st["days_left"] is not None:
+        unit = "day" if st["days_left"] == 1 else "days"
+        return f"Expires {st['date_label']} ({st['days_left']} {unit} left)"
+    return f"Expires {st['date_label']}"
+
+
+def enforce_local_subscription_expiry() -> Tuple[bool, str]:
+    """Downgrade local `echo_plan` -> `free_plan` automatically if `subscription_ends_at` has passed.
+
+    Returns `(was_downgraded, expired_date_label)`.
+    """
+    try:
+        from database.db_manager import DatabaseManager
+        from database.user_preference import UserPreferenceManager
+
+        if not DatabaseManager.is_connected():
+            DatabaseManager.connect()
+        cur_plan = (UserPreferenceManager.get_value("plan", "free_plan") or "free_plan").strip()
+        ends_at = (UserPreferenceManager.get_value("subscription_ends_at", "") or "").strip()
+        if cur_plan == "echo_plan" and ends_at:
+            st = get_subscription_expiry_state(ends_at)
+            if st["expired"]:
+                UserPreferenceManager.update_preference("plan", "free_plan")
+                UserPreferenceManager.update_preference("subscription_plan", "Free")
+                try:
+                    from ipc import GenoIPCClient
+                    GenoIPCClient().reload_settings({"plan": "free_plan", "llm_reconfigure": True})
+                except Exception:
+                    pass
+                return True, str(st.get("date_label") or "")
+    except Exception:
+        pass
+    return False, ""
+
+
+def signin_user(email: str, password: str) -> Tuple[bool, Dict[str, Any], str]:
     """Authenticate an existing account via Google Apps Script (`action: 'signin'`)."""
     clean_email = (email or "").strip().lower()
     if not clean_email or "@" not in clean_email:
@@ -255,7 +512,10 @@ def signin_user(email: str, password: str) -> Tuple[bool, Dict[str, str], str]:
     user = _extract_user_info(data, fallback_email=clean_email)
     token = _extract_token(data)
     save_auth_session(user, token=token)
-    return True, user, ""
+    sub_obj, plan_key, ends_at = _extract_subscription_info(data)
+    if plan_key:
+        _persist_verified_plan(plan_key, ends_at=ends_at, activate_mode=False)
+    return True, {**user, "subscription": sub_obj, "plan_key": plan_key, "ends_at": ends_at}, ""
 
 
 def save_auth_session(user: Dict[str, str], *, token: str = "") -> None:
@@ -304,6 +564,10 @@ def clear_auth_session() -> None:
         UserPreferenceManager.update_preference("auth_email", "")
         UserPreferenceManager.update_preference("auth_fname", "")
         UserPreferenceManager.update_preference("auth_lname", "")
+        UserPreferenceManager.update_preference("plan", "free_plan")
+        UserPreferenceManager.update_preference("subscription_plan", "Free")
+        UserPreferenceManager.update_preference("subscription_ends_at", "")
+        UserPreferenceManager.update_preference("pending_payment_invoice_id", "")
     except Exception as exc:
         log.debug("Could not clear auth session: %s", exc)
 
@@ -369,13 +633,39 @@ def verify_auth_session() -> Optional[Dict[str, Any]]:
     ok, data, err = _post_apps_script({"action": "me", "token": token}, timeout=12.0)
     if ok:
         user = _extract_user_info(data)
-        sub_obj = data.get("subscription") if isinstance(data.get("subscription"), dict) else {}
-        plan_raw = str(
-            sub_obj.get("plan_name") or sub_obj.get("plan") or sub_obj.get("plan_id") or ""
-        ).strip().lower()
-        plan_key = "echo" if "echo" in plan_raw else ("free" if plan_raw else "")
+        sub_obj, plan_key, ends_at = _extract_subscription_info(data)
+        exp_state = get_subscription_expiry_state(ends_at)
+        was_echo_expired = bool(
+            exp_state["expired"]
+            and "echo" in str(sub_obj.get("plan_name") or sub_obj.get("plan") or "").lower()
+        )
         save_auth_session(user, token=_extract_token(data) or token)
-        return {**user, "subscription": sub_obj, "plan_key": plan_key, "verified": True}
+        if plan_key == "echo":
+            _set_pending_invoice_id("")
+        if plan_key:
+            _persist_verified_plan(
+                plan_key,
+                ends_at=ends_at if (plan_key == "echo" or was_echo_expired) else "",
+                activate_mode=False,
+            )
+        # If user had a pending async payment (e.g. Fawry/Aman) while GENO was closed, check it once
+        if plan_key != "echo":
+            pending_id = _get_pending_invoice_id()
+            if pending_id:
+                ok_v, v_info, _ = verify_fawaterak_payment(pending_id)
+                if ok_v and v_info.get("paid"):
+                    plan_key = "echo"
+                    ends_at = str(v_info.get("ends_at") or ends_at)
+                    sub_obj = v_info.get("subscription") or sub_obj
+                    was_echo_expired = False
+        return {
+            **user,
+            "subscription": sub_obj,
+            "plan_key": plan_key,
+            "ends_at": ends_at,
+            "subscription_expired": was_echo_expired,
+            "verified": True,
+        }
 
     # Explicit invalid/expired token from backend -> force logout locally
     low_err = (err or "").lower()
@@ -406,8 +696,8 @@ def build_apps_script_http_client(web_app_url: str, *, timeout: float = 45.0) ->
 def transcribe_via_backend(
     audio_path: str,
     *,
-    language: str = "ar",
-    model: str = "whisper-1",
+    language: Optional[str] = None,
+    model: str = "whisper-large-v3-turbo",
 ) -> Tuple[bool, str, str]:
     """Send an audio file as Base64 JSON to Apps Script (`action: 'transcribe'`)."""
     p = Path(audio_path)
@@ -426,8 +716,9 @@ def transcribe_via_backend(
         "fileName": p.name,
         "mimeType": mime,
         "model": model,
-        "language": language,
     }
+    if language and language.strip().lower() not in ("auto", "bilingual", "both"):
+        payload["language"] = language.strip()
     tok = get_auth_token()
     if tok:
         payload["token"] = tok
@@ -671,10 +962,7 @@ def authenticate_with_google(
             pass
 
     if open_browser:
-        try:
-            webbrowser.open(auth_url, new=1, autoraise=True)
-        except Exception as exc:
-            log.debug("webbrowser.open failed: %s", exc)
+        _open_url_in_existing_window(auth_url)
 
     # Wait for the single callback while honoring cancellation and timeout cleanly
     deadline = time.monotonic() + max(10.0, float(timeout_sec))
@@ -719,9 +1007,9 @@ def authenticate_with_google(
     save_auth_session(user, token=token)
 
     # Sync subscription plan returned by backend (if any)
-    sub_obj = data.get("subscription") if isinstance(data.get("subscription"), dict) else {}
-    plan_raw = str(sub_obj.get("plan") or sub_obj.get("plan_id") or "").strip().lower()
-    plan_key = "echo" if "echo" in plan_raw else ("free" if plan_raw else "")
+    sub_obj, plan_key, ends_at = _extract_subscription_info(data)
+    if plan_key:
+        _persist_verified_plan(plan_key, ends_at=ends_at, activate_mode=False)
 
     return (
         True,
@@ -732,6 +1020,441 @@ def authenticate_with_google(
             "is_new_user": bool(data.get("is_new_user", False)),
             "subscription": sub_obj,
             "plan_key": plan_key,
+            "ends_at": ends_at,
         },
         "",
+    )
+
+
+# ==============================================================================
+#  FAWATERAK PAYMENT CHECKOUT & VERIFICATION (SERVER-SIDE REDIRECT VIA GAS)
+# ==============================================================================
+
+_FAILED_PAYMENT_TOKENS = ("fail", "declin", "reject", "cancel", "expir", "unsuccessful", "denied", "error")
+_VERIFY_RATE_LOCK = threading.Lock()
+_VERIFY_TIMESTAMPS: list[float] = []
+
+
+def check_verify_payment_cooldown(
+    *,
+    max_per_minute: int = 2,
+    min_gap_sec: float = 25.0,
+    consume: bool = True,
+) -> Tuple[bool, int]:
+    """Rate-limit manual payment verification to at most `max_per_minute` calls / 60s.
+
+    Returns `(allowed, wait_seconds)`. When `allowed` is True and `consume` is True,
+    records the call timestamp.
+    """
+    now = time.monotonic()
+    with _VERIFY_RATE_LOCK:
+        # Drop entries older than 60 seconds
+        cutoff = now - 60.0
+        _VERIFY_TIMESTAMPS[:] = [ts for ts in _VERIFY_TIMESTAMPS if ts > cutoff]
+
+        if len(_VERIFY_TIMESTAMPS) >= max_per_minute:
+            wait = max(1, int(round(60.0 - (now - _VERIFY_TIMESTAMPS[0]) + 0.5)))
+            return False, wait
+
+        if _VERIFY_TIMESTAMPS and (now - _VERIFY_TIMESTAMPS[-1]) < min_gap_sec:
+            wait = max(1, int(round(min_gap_sec - (now - _VERIFY_TIMESTAMPS[-1]) + 0.5)))
+            return False, wait
+
+        if consume:
+            _VERIFY_TIMESTAMPS.append(now)
+        return True, 0
+
+
+def check_existing_echo_subscription() -> Tuple[bool, Dict[str, Any], str]:
+    """Query Apps Script (`me` + any pending invoice) BEFORE creating a new checkout.
+
+    Prevents duplicate checkouts if the user already paid (e.g. via Fawry/Webhook)
+    while `Upgrade` was still shown on screen.
+    """
+    from secrets_store import get_auth_token
+
+    token = get_auth_token()
+    if not token or _is_jwt_expired(token):
+        return False, {}, "Please sign in first before upgrading to GENO Echo."
+
+    sess = verify_auth_session()
+    if not sess:
+        return False, {}, "Your session expired. Please sign in again."
+
+    if sess.get("plan_key") == "echo" and not sess.get("subscription_expired"):
+        return (
+            True,
+            {
+                "active_echo": True,
+                "paid": True,
+                "ends_at": str(sess.get("ends_at") or ""),
+                "subscription": sess.get("subscription") or {},
+            },
+            "",
+        )
+    return True, {"active_echo": False, "paid": False}, ""
+
+
+def start_fawaterak_checkout_session(
+    *,
+    plan_name: str = "echo",
+    open_browser: bool = True,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Interactive GUI checkout starter:
+    1. First checks live backend status (`me` + pending invoice) — if already active Echo,
+       returns `already_active=True` without creating a new invoice!
+    2. Otherwise creates a Fawaterak checkout with GAS `payment_return` URLs, persists
+       `pending_payment_invoice_id`, and opens the checkout URL in the user's browser.
+    """
+    ok_chk, chk_info, chk_err = check_existing_echo_subscription()
+    if not ok_chk:
+        return False, {}, chk_err
+    if chk_info.get("active_echo"):
+        return True, {**chk_info, "already_active": True}, ""
+
+    ok_co, co_info, co_err = create_fawaterak_checkout(plan_name=plan_name)
+    if not ok_co:
+        return False, co_info, co_err
+
+    invoice_id = co_info["invoice_id"]
+    checkout_url = co_info["checkout_url"]
+    _set_pending_invoice_id(invoice_id)
+
+    if open_browser:
+        _open_url_in_existing_window(checkout_url)
+
+    return True, {**co_info, "already_active": False}, ""
+
+
+def _is_failed_payment_status(status: str) -> bool:
+    low = str(status or "").strip().lower()
+    if not low or low in ("pending", "processing", "open", "paid", "success", "succeeded", "completed"):
+        return False
+    return any(tok in low for tok in _FAILED_PAYMENT_TOKENS)
+
+
+def _get_pending_invoice_id() -> str:
+    try:
+        from database.db_manager import DatabaseManager
+        from database.user_preference import UserPreferenceManager
+
+        if not DatabaseManager.is_connected():
+            DatabaseManager.connect()
+        return (UserPreferenceManager.get_value("pending_payment_invoice_id", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _set_pending_invoice_id(invoice_id: str) -> None:
+    try:
+        from database.db_manager import DatabaseManager
+        from database.user_preference import UserPreferenceManager
+
+        if not DatabaseManager.is_connected():
+            DatabaseManager.connect()
+        UserPreferenceManager.update_preference("pending_payment_invoice_id", str(invoice_id or "").strip())
+    except Exception:
+        pass
+
+
+def _build_gas_payment_return_urls() -> Dict[str, str]:
+    """Build permanent Google Apps Script `doGet` return URLs (works even if GENO is closed)."""
+    base = get_backend_url().strip()
+    if not base:
+        return {}
+    sep = "&" if "?" in base else "?"
+    return {
+        "redirect_url": f"{base}{sep}action=payment_return&result=success",
+        "success_url": f"{base}{sep}action=payment_return&result=success",
+        "fail_url": f"{base}{sep}action=payment_return&result=failed",
+        "pending_url": f"{base}{sep}action=payment_return&result=pending",
+    }
+
+
+def _persist_verified_plan(plan_key: str, *, ends_at: str = "", activate_mode: bool = True) -> None:
+    """Persist server-verified subscription plan & expiry to SQLite and notify running daemon."""
+    plan_id = "echo_plan" if plan_key == "echo" else "free_plan"
+    plan_display = "Echo" if plan_key == "echo" else "Free"
+    clean_ends = str(ends_at or "").strip()
+    try:
+        from database.db_manager import DatabaseManager
+        from database.user_preference import UserPreferenceManager
+
+        if not DatabaseManager.is_connected():
+            DatabaseManager.connect()
+        UserPreferenceManager.update_preference("plan", plan_id)
+        UserPreferenceManager.update_preference("subscription_plan", plan_display)
+        UserPreferenceManager.update_preference("subscription_ends_at", clean_ends)
+        if activate_mode:
+            UserPreferenceManager.update_preference("ai_mode", "subscription")
+    except Exception as exc:
+        log.debug("Could not persist verified subscription plan: %s", exc)
+    try:
+        from ipc import GenoIPCClient
+
+        reload_payload: Dict[str, Any] = {"plan": plan_id, "llm_reconfigure": True}
+        if activate_mode:
+            reload_payload["ai_mode"] = "subscription"
+        GenoIPCClient().reload_settings(reload_payload)
+    except Exception:
+        pass
+
+
+def create_fawaterak_checkout(
+    plan_name: str = "echo",
+    *,
+    redirect_url: str = "",
+    success_url: str = "",
+    fail_url: str = "",
+    pending_url: str = "",
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Request a Fawaterak API v3 checkout URL from Apps Script (`action: 'create_checkout'`)."""
+    from secrets_store import get_auth_token
+
+    token = get_auth_token()
+    if not token or _is_jwt_expired(token):
+        return False, {}, "Please sign in first before upgrading to GENO Echo."
+
+    gas_urls = _build_gas_payment_return_urls()
+    eff_redirect = (redirect_url or gas_urls.get("redirect_url") or "").strip()
+    eff_success = (success_url or gas_urls.get("success_url") or eff_redirect).strip()
+    eff_fail = (fail_url or gas_urls.get("fail_url") or eff_redirect).strip()
+    eff_pending = (pending_url or gas_urls.get("pending_url") or eff_redirect).strip()
+
+    payload: Dict[str, Any] = {
+        "action": "create_checkout",
+        "token": token,
+        "plan_name": (plan_name or "echo").strip().lower(),
+    }
+    if eff_redirect:
+        payload["redirect_url"] = eff_redirect
+    if eff_success:
+        payload["success_url"] = eff_success
+    if eff_fail:
+        payload["fail_url"] = eff_fail
+    if eff_pending:
+        payload["pending_url"] = eff_pending
+
+    ok, data, err = _post_apps_script(payload, timeout=30.0)
+    if not ok:
+        return False, data, err
+
+    inner = data.get("data") if isinstance(data.get("data"), dict) else data
+    checkout_url = str(
+        inner.get("checkout_url")
+        or inner.get("url")
+        or inner.get("payment_url")
+        or data.get("checkout_url")
+        or ""
+    ).strip()
+    invoice_id = str(
+        inner.get("invoice_id")
+        or inner.get("invoiceId")
+        or data.get("invoice_id")
+        or ""
+    ).strip()
+
+    if not checkout_url or not invoice_id:
+        return False, data, "Backend did not return a valid Fawaterak checkout URL or invoice ID."
+
+    return (
+        True,
+        {
+            "invoice_id": invoice_id,
+            "invoice_key": str(inner.get("invoice_key") or data.get("invoice_key") or "").strip(),
+            "checkout_url": checkout_url,
+            "amount": inner.get("amount", data.get("amount")),
+            "currency": str(inner.get("currency") or data.get("currency") or "").strip(),
+            "status": str(inner.get("status") or data.get("status") or "pending").strip().lower(),
+        },
+        "",
+    )
+
+
+def verify_fawaterak_payment(invoice_id: str) -> Tuple[bool, Dict[str, Any], str]:
+    """Verify a Fawaterak invoice via Apps Script (`action: 'verify_payment'`) and activate Echo if paid."""
+    from secrets_store import get_auth_token
+
+    clean_inv = str(invoice_id or "").strip()
+    if not clean_inv:
+        return False, {}, "Missing invoice ID."
+
+    token = get_auth_token()
+    if not token or _is_jwt_expired(token):
+        return False, {}, "Your session expired. Please sign in again to verify payment."
+
+    ok, data, err = _post_apps_script(
+        {
+            "action": "verify_payment",
+            "token": token,
+            "invoice_id": clean_inv,
+        },
+        timeout=25.0,
+    )
+    if not ok:
+        return False, data, err
+
+    inner = data.get("data") if isinstance(data.get("data"), dict) else data
+    raw_status = str(
+        inner.get("payment_status")
+        or data.get("payment_status")
+        or inner.get("invoice_status")
+        or data.get("invoice_status")
+        or inner.get("status")
+        or data.get("status")
+        or ""
+    ).strip().lower()
+    if raw_status.isdigit():
+        # Guard against Apps Script returning HTTP status `200` in `"status"`
+        pay_obj = inner.get("payment") if isinstance(inner.get("payment"), dict) else {}
+        raw_status = str(pay_obj.get("status") or ("paid" if data.get("paid") else "pending")).strip().lower()
+
+    raw_paid = inner.get("paid", data.get("paid", False))
+    paid_flag = (
+        raw_paid is True
+        or raw_paid == 1
+        or str(raw_paid).strip().lower() in ("1", "true", "yes", "paid")
+    )
+    paid = paid_flag or raw_status in ("paid", "success", "completed")
+    sub_obj = inner.get("subscription") if isinstance(inner.get("subscription"), dict) else data.get("subscription")
+    pay_obj = inner.get("payment") if isinstance(inner.get("payment"), dict) else data.get("payment")
+    ends_at = str(
+        (sub_obj.get("ends_at") or sub_obj.get("expires_at") or "") if isinstance(sub_obj, dict) else ""
+    ).strip()
+
+    if paid:
+        _set_pending_invoice_id("")
+        _persist_verified_plan("echo", ends_at=ends_at, activate_mode=True)
+    elif _is_failed_payment_status(raw_status):
+        if _get_pending_invoice_id() == clean_inv:
+            _set_pending_invoice_id("")
+
+    return (
+        True,
+        {
+            "paid": paid,
+            "status": "paid" if paid else (raw_status or "pending"),
+            "invoice_id": clean_inv,
+            "ends_at": ends_at,
+            "payment": pay_obj if isinstance(pay_obj, dict) else {},
+            "subscription": sub_obj if isinstance(sub_obj, dict) else {},
+            "raw": data,
+        },
+        "",
+    )
+
+
+def run_fawaterak_checkout_flow(
+    *,
+    plan_name: str = "echo",
+    open_browser: bool = True,
+    timeout_sec: float = 300.0,
+    poll_interval_sec: float = 15.0,
+    cancel_event: Optional[threading.Event] = None,
+    wake_event: Optional[threading.Event] = None,
+    on_checkout_url: Optional[Callable[[str, str], None]] = None,
+    on_status: Optional[Callable[[str], None]] = None,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Server-directed Fawaterak checkout flow (NO local HTTP server needed):
+    1. Call `create_checkout` on Apps Script with GAS `payment_return` URLs (works even if GENO closes
+       or user pays asynchronously via Fawry/Aman hours later).
+    2. Persist `pending_payment_invoice_id` so startup/focus sync activates Echo automatically later.
+    3. Open checkout URL in the user's existing browser window.
+    4. Gently poll `verify_payment` (and verify immediately when `wake_event` fires on window focus).
+    """
+    def _emit_status(msg: str) -> None:
+        if callable(on_status):
+            try:
+                on_status(msg)
+            except Exception:
+                pass
+
+    _emit_status("Creating secure Fawaterak checkout...")
+
+    ok_co, co_info, co_err = create_fawaterak_checkout(plan_name=plan_name)
+    if not ok_co:
+        return False, co_info, co_err
+
+    invoice_id = co_info["invoice_id"]
+    checkout_url = co_info["checkout_url"]
+    _set_pending_invoice_id(invoice_id)
+
+    if callable(on_checkout_url):
+        try:
+            on_checkout_url(checkout_url, invoice_id)
+        except Exception:
+            pass
+
+    if open_browser:
+        _open_url_in_existing_window(checkout_url)
+
+    amt = co_info.get("amount")
+    cur = co_info.get("currency") or ""
+    price_hint = f" ({amt} {cur})".strip() if amt is not None and cur else ""
+    _emit_status(f"Complete payment in your browser{price_hint} — waiting for confirmation...")
+
+    deadline = time.monotonic() + max(30.0, float(timeout_sec))
+    interval = max(8.0, float(poll_interval_sec))
+    next_poll = time.monotonic() + interval
+    consecutive_errors = 0
+    max_polls = 15
+    poll_count = 0
+
+    while time.monotonic() < deadline and poll_count < max_polls:
+        if cancel_event is not None and cancel_event.is_set():
+            return False, {"paid": False, "invoice_id": invoice_id, "status": "cancelled"}, "Payment checkout cancelled."
+
+        # Wait up to 0.4s at a time so cancel_event and wake_event respond immediately
+        if wake_event is not None:
+            woke = wake_event.wait(timeout=0.4)
+            if woke:
+                wake_event.clear()
+        else:
+            time.sleep(0.4)
+            woke = False
+
+        now = time.monotonic()
+        if woke or now >= next_poll:
+            if woke:
+                _emit_status("Checking payment status with Fawaterak...")
+            next_poll = now + interval
+            poll_count += 1
+
+            ok_v, v_info, v_err = verify_fawaterak_payment(invoice_id)
+            log.info(
+                "Fawaterak verify_payment(%s) [poll %d/%d, focus=%s]: ok=%s paid=%s status=%s err=%s",
+                invoice_id,
+                poll_count,
+                max_polls,
+                woke,
+                ok_v,
+                v_info.get("paid") if isinstance(v_info, dict) else False,
+                v_info.get("status") if isinstance(v_info, dict) else "",
+                v_err,
+            )
+            if ok_v:
+                consecutive_errors = 0
+                if v_info.get("paid"):
+                    _emit_status("Payment confirmed! GENO Echo is now active.")
+                    return True, {**co_info, **v_info, "plan": "echo_plan"}, ""
+                st = str(v_info.get("status") or "pending").lower()
+                if _is_failed_payment_status(st):
+                    return (
+                        False,
+                        {**co_info, **v_info},
+                        f"Payment was declined or failed ({st}, Invoice #{invoice_id}).",
+                    )
+            else:
+                consecutive_errors += 1
+                if consecutive_errors >= 2:
+                    return (
+                        False,
+                        {"paid": False, "invoice_id": invoice_id, "status": "error"},
+                        f"Verification error (Invoice #{invoice_id}): {v_err}",
+                    )
+
+    return (
+        False,
+        {"paid": False, "invoice_id": invoice_id, "status": "pending"},
+        f"Payment pending (Invoice #{invoice_id}) — Fawry/kiosk payments activate GENO Echo automatically once paid.",
     )

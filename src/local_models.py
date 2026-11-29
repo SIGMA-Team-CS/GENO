@@ -42,22 +42,22 @@ WHISPER_ALLOW_PATTERNS = [
     "vocabulary.*",
 ]
 
-# Curated top bilingual (Arabic + English) tool-calling local models for Ollama,
-# spanning every hardware tier from lightweight laptops (1.5B-4B) to high-RAM/GPU desktops (7B-32B).
+# Curated top bilingual (Arabic + English) tool-calling local models for Ollama.
+# Prefer fast non-thinking instruct models (`qwen2.5:*`, `llama3.2:*`) ahead of thinking-only
+# `qwen3:*` variants so CPU-only laptops get fast 2-6s responses instead of 30s+ thinking stalls.
 CURATED_LOCAL_LLMS: Tuple[str, ...] = (
-    "qwen3:32b",
-    "qwen3:14b",
-    "qwen3:8b",
     "qwen2.5:14b",
     "qwen2.5:7b",
-    "gemma3:12b",
-    "qwen3:4b",
-    "gemma3:4b",
-    "llama3.2:3b",
     "qwen2.5:3b",
-    "qwen3:1.7b",
+    "llama3.2:3b",
     "qwen2.5:1.5b",
     "llama3.2:1b",
+    "gemma3:12b",
+    "gemma3:4b",
+    "qwen3:14b",
+    "qwen3:8b",
+    "qwen3:4b",
+    "qwen3:1.7b",
     "qwen3:0.6b",
 )
 
@@ -464,12 +464,14 @@ def get_local_llm_status() -> Dict[str, Any]:
     can_use_local = ollama_installed and len(installed_models) > 0
     dl_entry = get_download_entry("llm")
 
-    # If user uninstalled Ollama or wiped `~/.ollama`, clear stale "interrupted" resume state
-    if not ollama_installed and dl_entry.get("status") in ("interrupted", "completed"):
-        dl_entry = {"status": "idle", "percent": 0.0, "model": "", "message": ""}
-        _update_download_entry("llm", dl_entry)
-    elif ollama_installed and not installed_models:
-        # Check if ~/.ollama/models/blobs even exists before offering Resume
+    # Reconcile stale download/DB flags whenever Ollama or its models were deleted externally
+    if not ollama_installed:
+        if dl_entry.get("status") in ("interrupted", "completed"):
+            dl_entry = {"status": "idle", "percent": 0.0, "model": "", "message": ""}
+            _update_download_entry("llm", dl_entry)
+        _sync_local_llm_pref(False, "")
+    elif not installed_models:
+        # Check if ~/.ollama/models/blobs even has partial chunks before offering Resume
         try:
             from agent.Ollama_model_detection import get_ollama_models_path
             mpath, _, _ = get_ollama_models_path()
@@ -477,11 +479,15 @@ def get_local_llm_status() -> Dict[str, Any]:
             has_partial = blobs_dir.is_dir() and any(blobs_dir.iterdir())
         except Exception:
             has_partial = False
-        if not has_partial and dl_entry.get("status") == "interrupted":
+        if dl_entry.get("status") == "completed" or (not has_partial and dl_entry.get("status") == "interrupted"):
             dl_entry = {"status": "idle", "percent": 0.0, "model": "", "message": ""}
             _update_download_entry("llm", dl_entry)
-    elif can_use_local and dl_entry.get("status") == "interrupted" and active_model == dl_entry.get("model"):
-        dl_entry["status"] = "completed"
+        _sync_local_llm_pref(False, "")
+    else:
+        if dl_entry.get("status") == "interrupted" and active_model == dl_entry.get("model"):
+            dl_entry["status"] = "completed"
+        if saved_model != active_model:
+            _sync_local_llm_pref(True, active_model)
 
     return {
         "ollama_installed": ollama_installed,
@@ -501,6 +507,11 @@ def get_full_local_status() -> Dict[str, Any]:
     whisper_dl = get_download_entry("whisper")
     if whisper_ok and whisper_dl.get("status") != "downloading":
         whisper_dl = {"status": "completed", "percent": 100.0, "model": WHISPER_MODEL_ID}
+    elif not whisper_ok:
+        if whisper_dl.get("status") == "completed":
+            whisper_dl = {"status": "idle", "percent": 0.0, "model": "", "message": ""}
+            _update_download_entry("whisper", whisper_dl)
+        _sync_whisper_pref(False)
 
     llm_status = get_local_llm_status()
     return {
@@ -700,7 +711,7 @@ def download_best_local_llm(
         return {"success": False, "cancelled": False, "error": err}
 
 
-def _sync_local_llm_pref(installed: bool, model_name: str = "") -> None:
+def _sync_local_llm_pref(installed: bool, model_name: Optional[str] = None) -> None:
     try:
         from database.db_manager import DatabaseManager
         from database.user_preference import UserPreferenceManager
@@ -708,7 +719,7 @@ def _sync_local_llm_pref(installed: bool, model_name: str = "") -> None:
         if not DatabaseManager.is_connected():
             DatabaseManager.connect()
         UserPreferenceManager.update_preference("local_models_installed", bool(installed))
-        if model_name:
-            UserPreferenceManager.update_preference("local_llm_model", model_name)
+        if model_name is not None:
+            UserPreferenceManager.update_preference("local_llm_model", str(model_name))
     except Exception:
         pass

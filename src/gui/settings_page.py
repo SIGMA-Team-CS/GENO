@@ -7,6 +7,7 @@ import threading
 import time
 import tkinter as tk
 from collections import deque
+from typing import Optional
 
 import customtkinter as ctk
 from PIL import Image, ImageTk
@@ -87,10 +88,12 @@ class GenoBackend:
         "speak_responses",
         "confirmation_sounds",
         "process_offline",
+        "stt_language",
         "whisper_offline_installed",
         "launch_at_startup",
         "ai_mode",
         "plan",
+        "subscription_ends_at",
         "selected_provider",
         "llm_model",
         "llm_base_url",
@@ -127,10 +130,12 @@ class GenoBackend:
             "speak_responses": True,        # Enable/disable TTS playback
             "confirmation_sounds": True,    # Start/stop listening chimes
             "process_offline": False,
+            "stt_language": "auto",         # auto | en | ar
             "whisper_offline_installed": False,
             "launch_at_startup": False,     # Auto-start GENO daemon on boot/login
             "ai_mode": "provider",          # provider | subscription | local
             "plan": "free_plan",            # free_plan | echo_plan
+            "subscription_ends_at": "",
             "selected_provider": default_provider.name,
             "llm_model": default_provider.default_model,
             "llm_base_url": default_provider.base_url,
@@ -385,37 +390,60 @@ class GenoBackend:
         threading.Thread(target=_worker, name="geno-save-provider", daemon=True).start()
         return True, ""
 
-    def set_plan(self, plan_id: str):
+    def set_plan(self, plan_id: str, ends_at: Optional[str] = None):
         self.state["plan"] = plan_id
         self.update_setting("plan", plan_id)
+        if ends_at is not None:
+            self.state["subscription_ends_at"] = str(ends_at)
+            self.update_setting("subscription_ends_at", str(ends_at))
+        elif plan_id != "echo_plan":
+            self.state["subscription_ends_at"] = ""
+            self.update_setting("subscription_ends_at", "")
 
     def refresh_local_status(self) -> dict:
         """Inspect real Whisper + Ollama local state on disk (safe to call off the GUI thread)."""
         from local_models import get_full_local_status
 
+        prev_whisper = bool(self.state.get("whisper_offline_installed", False))
+        prev_can_local = bool(self.state.get("can_use_local", False))
+        prev_model = str(self.state.get("local_llm_model") or "")
+
         info = get_full_local_status()
-        self.state["whisper_offline_installed"] = bool(info.get("whisper_installed", False))
+        new_whisper = bool(info.get("whisper_installed", False))
+        new_can_local = bool(info.get("can_use_local", False))
+        new_model = str(info.get("active_model") or "")
+
+        self.state["whisper_offline_installed"] = new_whisper
         self.state["ollama_installed"] = bool(info.get("ollama_installed", False))
         self.state["installed_ollama_models"] = list(info.get("installed_models") or [])
-        self.state["can_use_local"] = bool(info.get("can_use_local", False))
-        self.state["local_models_installed"] = bool(info.get("can_use_local", False))
-        if info.get("active_model"):
-            self.state["local_llm_model"] = str(info["active_model"])
+        self.state["can_use_local"] = new_can_local
+        self.state["local_models_installed"] = new_can_local
+        self.state["local_llm_model"] = new_model
         self.state["whisper_download"] = dict(info.get("whisper_download") or {})
         self.state["llm_download"] = dict(info.get("download") or {})
 
-        # Never allow `process_offline` to stay ON if Whisper Turbo is not actually on disk
-        if not self.state["whisper_offline_installed"] and self.state.get("process_offline"):
+        changed_ipc: dict = {}
+        # Never allow `process_offline` to stay ON if Whisper Turbo was deleted from disk
+        if not new_whisper and self.state.get("process_offline"):
             self.state["process_offline"] = False
-            try:
-                from database.db_manager import DatabaseManager
-                from database.user_preference import UserPreferenceManager
+            changed_ipc["process_offline"] = False
+            changed_ipc["whisper_offline_installed"] = False
+        elif prev_whisper != new_whisper:
+            changed_ipc["whisper_offline_installed"] = new_whisper
 
-                if not DatabaseManager.is_connected():
-                    DatabaseManager.connect()
-                UserPreferenceManager.update_preference("process_offline", False)
+        # If Ollama or all local models were removed, sync daemon so preflight alerts accurately
+        if prev_can_local != new_can_local or prev_model != new_model:
+            changed_ipc["local_models_installed"] = new_can_local
+            changed_ipc["local_llm_model"] = new_model
+            changed_ipc["llm_reconfigure"] = True
+
+        if changed_ipc:
+            try:
+                from ipc import GenoIPCClient
+                GenoIPCClient().reload_settings(changed_ipc)
             except Exception:
                 pass
+            self._persist_json()
 
         return info
 
@@ -1137,11 +1165,22 @@ class GenoSettingsPage(ctk.CTkFrame):
     - backend: (اختياري) كائن الداتابيز المشترك من التيم.
     - on_plan_changed: (اختياري) Callback يتنادى لما اليوزر يغير الخطة ("free_plan" | "echo_plan").
     """
-    def __init__(self, master, backend=None, on_plan_changed=None, **kwargs):
+    def __init__(
+        self,
+        master,
+        backend=None,
+        on_plan_changed=None,
+        on_require_login=None,
+        on_start_echo_checkout=None,
+        **kwargs,
+    ):
         super().__init__(master, fg_color=BG_MAIN, corner_radius=0, **kwargs)
 
         self.backend = backend or GenoBackend()
         self.on_plan_changed = on_plan_changed
+        self.on_require_login = on_require_login
+        self.on_start_echo_checkout = on_start_echo_checkout
+        self._checkout_cancel_event = None
 
         self.hub_expanded = False
         self.active_hub_idx = None
@@ -1154,6 +1193,10 @@ class GenoSettingsPage(ctk.CTkFrame):
         self.llm_downloading = False
         self._whisper_cancel_event = None
         self._llm_cancel_event = None
+        self._local_watchdog_job = None
+        self._local_refresh_inflight = False
+        self._last_whisper_ui_sig = None
+        self._last_llm_ui_sig = None
         self.upgrade_overlay = None
         self.toggle_vars = {}
         self.toggle_switches = {}
@@ -1180,22 +1223,83 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._build_top_cards()
         self._build_interactive_hub()
         self._build_mcp_section()
-        self._refresh_local_status_async()
+        self._refresh_local_status_async(force_redraw=True)
+        self._schedule_local_status_watchdog()
+        self.bind("<Map>", lambda _e: self._refresh_local_status_async(), add="+")
+        try:
+            self.winfo_toplevel().bind("<FocusIn>", self._on_window_focus_refresh_local, add="+")
+        except Exception:
+            pass
 
     # --- Public API for Teammate's Home Header / Sidebar ---
     def open_upgrade(self):
         """يمكن لصاحبك ربط زرار Upgrade اللي في الـ Header بهذه الدالة مباشرة."""
         self._open_upgrade_modal()
 
-    def sync_plan_ui(self, plan_id: str):
-        """تحديث الخطة في الصفحة لو تم تغييرها من خارج Settings."""
-        self.backend.set_plan(plan_id)
+    def _format_expiry_caption(self) -> tuple[str, str]:
+        raw = str(self.backend.state.get("subscription_ends_at") or "").strip()
+        try:
+            from backend_client import format_subscription_expiry, get_subscription_expiry_state
+            st = get_subscription_expiry_state(raw)
+            formatted = format_subscription_expiry(raw)
+        except Exception:
+            st = {"has_date": bool(raw), "expired": False, "expiring_soon": False}
+            formatted = f"Expires {raw[:10]}" if len(raw) >= 10 else ""
+
+        if self.backend.state.get("plan") == "echo_plan":
+            if st.get("expired"):
+                # Auto-downgrade stale local Echo state when expiry date has passed
+                self.backend.set_plan("free_plan", ends_at=raw)
+                return (f"Echo {formatted}" if formatted else "Echo subscription expired"), "#F59E0B"
+            if formatted:
+                return formatted, ("#F59E0B" if st.get("expiring_soon") else TEXT_GREEN)
+            return "Active subscription", TEXT_GREEN
+
+        if st.get("expired") and formatted:
+            return f"Echo {formatted} · Renew anytime", "#F59E0B"
+        return "Free forever", TEXT_SECONDARY
+
+    def _upgrade_btn_state(self) -> tuple[bool, str]:
+        """Return `(should_show, button_label)` for the Membership Upgrade/Renew button."""
+        is_echo = self.backend.state.get("plan") == "echo_plan"
+        raw = str(self.backend.state.get("subscription_ends_at") or "").strip()
+        if not is_echo:
+            try:
+                from backend_client import get_subscription_expiry_state
+                if get_subscription_expiry_state(raw).get("expired"):
+                    return True, "Renew"
+            except Exception:
+                pass
+            return True, "Upgrade"
+        try:
+            from backend_client import get_subscription_expiry_state
+            st = get_subscription_expiry_state(raw)
+            if st.get("expired") or st.get("expiring_soon"):
+                return True, "Renew"
+        except Exception:
+            pass
+        return False, "Upgrade"
+
+    def sync_plan_ui(self, plan_id: str, ends_at: Optional[str] = None):
+        """تحديث الخطة وتاريخ الانتهاء وإخفاء/إظهار زرار Upgrade/Renew في الصفحة."""
+        self.backend.set_plan(plan_id, ends_at=ends_at)
+        exp_txt, exp_col = self._format_expiry_caption()
+        is_echo = self.backend.state.get("plan") == "echo_plan"
+        show_upg, upg_label = self._upgrade_btn_state()
         if hasattr(self, "orb_canvas") and self.orb_canvas.winfo_exists():
-            self.orb_canvas.set_plan_text(plan_id)
+            self.orb_canvas.set_plan_text(self.backend.state.get("plan", plan_id))
         if hasattr(self, "plan_name_lbl") and self.plan_name_lbl.winfo_exists():
             self.plan_name_lbl.configure(
-                text="GENO Echo" if plan_id == "echo_plan" else "GENO Free"
+                text="GENO Echo" if is_echo else "GENO Free"
             )
+        if hasattr(self, "plan_expiry_lbl") and self.plan_expiry_lbl.winfo_exists():
+            self.plan_expiry_lbl.configure(text=exp_txt, text_color=exp_col)
+        if hasattr(self, "membership_upgrade_btn") and self.membership_upgrade_btn is not None and self.membership_upgrade_btn.winfo_exists():
+            self.membership_upgrade_btn.configure(text=upg_label)
+            if not show_upg:
+                self.membership_upgrade_btn.pack_forget()
+            elif not self.membership_upgrade_btn.winfo_ismapped():
+                self.membership_upgrade_btn.pack(side="left")
 
     def destroy(self):
         # Signal any active local model download to pause cleanly (resumable on next launch)
@@ -1203,7 +1307,15 @@ class GenoSettingsPage(ctk.CTkFrame):
             self._whisper_cancel_event.set()
         if getattr(self, "_llm_cancel_event", None) is not None:
             self._llm_cancel_event.set()
+        if getattr(self, "_checkout_cancel_event", None) is not None:
+            self._checkout_cancel_event.set()
         # تنظيف كل المؤقتات قبل إغلاق أو تبديل الصفحة
+        if getattr(self, "_local_watchdog_job", None):
+            try:
+                self.after_cancel(self._local_watchdog_job)
+            except Exception:
+                pass
+            self._local_watchdog_job = None
         if self.toast_timer:
             try:
                 self.after_cancel(self.toast_timer)
@@ -1342,8 +1454,45 @@ class GenoSettingsPage(ctk.CTkFrame):
             title="Launch at startup",
             subtitle="Start GENO automatically when device boots",
             key="launch_at_startup",
-            divider=False,
+            divider=True,
         )
+
+        # Voice recognition language switch: Auto (AR & EN) | EN | AR
+        lang_hdr = ctk.CTkFrame(sys_card, fg_color="transparent")
+        lang_hdr.pack(fill="x", padx=16, pady=(10, 4))
+        ctk.CTkLabel(
+            lang_hdr,
+            text="Voice language",
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            lang_hdr,
+            text="Auto detects Arabic & English",
+            font=(FONT_FAMILY, 10.5),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        ).pack(anchor="w", pady=(1, 4))
+
+        _lang_to_label = {"auto": "Auto", "en": "EN", "ar": "AR"}
+        _label_to_lang = {"Auto": "auto", "EN": "en", "AR": "ar"}
+        cur_stt_lang = str(self.backend.state.get("stt_language") or "auto").strip().lower()
+        init_lang_lbl = _lang_to_label.get(cur_stt_lang, "Auto")
+
+        def _on_stt_lang_change(lbl_val: str):
+            code = _label_to_lang.get(lbl_val, "auto")
+            self.backend.update_setting("stt_language", code)
+            desc_map = {"auto": "Auto (Arabic & English)", "en": "English only", "ar": "Arabic only"}
+            self.show_toast(f"Voice language: {desc_map.get(code, code)}", accent=TEXT_GREEN, duration_ms=2200)
+
+        self.stt_lang_seg = VoiceSegmentedControl(
+            sys_card,
+            values=["Auto", "EN", "AR"],
+            initial=init_lang_lbl,
+            command=_on_stt_lang_change,
+        )
+        self.stt_lang_seg.pack(fill="x", padx=16, pady=(4, 16))
 
     def _make_card(self, master):
         return ctk.CTkFrame(
@@ -1760,18 +1909,24 @@ class GenoSettingsPage(ctk.CTkFrame):
             border_width=1.2,
             border_color=BORDER_ACTIVE,
             corner_radius=16,
-            height=96,
+            height=112,
         )
-        panel.pack(fill="x", pady=(102, 0))
+        panel.pack(fill="x", pady=(96, 0))
         panel.pack_propagate(False)
 
         left = ctk.CTkFrame(panel, fg_color="transparent")
-        left.pack(side="left", padx=22, pady=18)
+        left.pack(side="left", padx=22, pady=16)
 
+        exp_txt, exp_col = self._format_expiry_caption()
+        is_echo = self.backend.state["plan"] == "echo_plan"
+        show_upg, upg_label = self._upgrade_btn_state()
         ctk.CTkLabel(left, text="YOUR PLAN", font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w")
-        plan_display = "GENO Echo" if self.backend.state["plan"] == "echo_plan" else "GENO Free"
+        plan_display = "GENO Echo" if is_echo else "GENO Free"
         self.plan_name_lbl = ctk.CTkLabel(left, text=plan_display, font=(FONT_FAMILY, 18, "bold"), text_color=TEXT_PRIMARY)
         self.plan_name_lbl.pack(anchor="w", pady=(2, 0))
+
+        self.plan_expiry_lbl = ctk.CTkLabel(left, text=exp_txt, font=(FONT_FAMILY, 11), text_color=exp_col)
+        self.plan_expiry_lbl.pack(anchor="w", pady=(2, 0))
 
         right_btns = ctk.CTkFrame(panel, fg_color="transparent")
         right_btns.pack(side="right", padx=18)
@@ -1791,11 +1946,11 @@ class GenoSettingsPage(ctk.CTkFrame):
             font=(FONT_FAMILY, 12, "bold"),
             command=self._activate_subscription_mode,
         )
-        self.sub_mode_btn.pack(side="left", padx=(0, 8))
+        self.sub_mode_btn.pack(side="left", padx=(0, 8 if show_upg else 0))
 
-        ctk.CTkButton(
+        self.membership_upgrade_btn = ctk.CTkButton(
             right_btns,
-            text="Upgrade",
+            text=upg_label,
             width=98,
             height=38,
             corner_radius=19,
@@ -1804,7 +1959,9 @@ class GenoSettingsPage(ctk.CTkFrame):
             text_color=TEXT_DARK,
             font=(FONT_FAMILY, 13, "bold"),
             command=self._open_upgrade_modal,
-        ).pack(side="left")
+        )
+        if show_upg:
+            self.membership_upgrade_btn.pack(side="left")
 
     def _activate_subscription_mode(self):
         self.backend.set_ai_mode("subscription")
@@ -1848,13 +2005,48 @@ class GenoSettingsPage(ctk.CTkFrame):
             self.orb_canvas.set_paused(False)
 
     def _on_upgrade_selected(self, plan_key: str):
-        plan_map = {"free": "free_plan", "echo": "echo_plan"}
-        new_plan_id = plan_map.get(plan_key, "free_plan")
         self._close_upgrade_overlay()
-        self._handle_plan_change(new_plan_id)
+        if plan_key == "echo":
+            self._start_echo_checkout()
+            return
+        self._handle_plan_change("free_plan")
 
-    def _handle_plan_change(self, new_plan_id: str):
-        self.sync_plan_ui(new_plan_id)
+    def _start_echo_checkout(self):
+        if callable(self.on_start_echo_checkout):
+            self.on_start_echo_checkout()
+            return
+
+        from backend_client import get_auth_session, start_fawaterak_checkout_session
+
+        if not get_auth_session():
+            self.show_toast("Please sign in first to upgrade to GENO Echo.", accent="#F59E0B", duration_ms=4500)
+            if callable(self.on_require_login):
+                self.on_require_login()
+            return
+
+        self.show_toast("Checking subscription & opening Fawaterak checkout...", accent="#F59E0B", duration_ms=6500)
+
+        def _worker():
+            ok, info, err = start_fawaterak_checkout_session(plan_name="echo", open_browser=True)
+
+            def _finish():
+                if not self.winfo_exists():
+                    return
+                if not ok:
+                    self.show_toast(err or "Could not start checkout.", accent=ACCENT_RED, duration_ms=6000)
+                elif info.get("already_active"):
+                    self._handle_plan_change("echo_plan", ends_at=info.get("ends_at") or "")
+                else:
+                    inv = info.get("invoice_id") or ""
+                    self.show_toast(f"Checkout opened (Invoice #{inv}) — complete payment in browser.", accent="#F59E0B", duration_ms=7000)
+
+            if self.winfo_exists():
+                self.after(0, _finish)
+
+        threading.Thread(target=_worker, name="geno-settings-fawaterak", daemon=True).start()
+
+    def _handle_plan_change(self, new_plan_id: str, ends_at: Optional[str] = None):
+        self.sync_plan_ui(new_plan_id, ends_at=ends_at)
         self.backend.set_ai_mode("subscription")
         if hasattr(self, "sub_mode_btn") and self.sub_mode_btn.winfo_exists():
             self.sub_mode_btn.configure(
@@ -2006,27 +2198,96 @@ class GenoSettingsPage(ctk.CTkFrame):
         if not ok:
             self.show_toast("Could not save API key securely on this system.", accent=ACCENT_RED, duration_ms=5000)
             return
-        self.show_toast(f"API key saved for {spec.name} ({model_name})", accent=TEXT_GREEN)
+        # If provider doesn't include Whisper STT (e.g. DeepSeek/Gemini) and user has no STT configured yet,
+        # surface a helpful amber tip instead of letting the mic fail silently later.
+        needs_stt_tip = False
+        if spec.name not in ("Groq", "OpenAI"):
+            try:
+                from audio.audio_convert import has_any_stt_backend
+
+                needs_stt_tip = not has_any_stt_backend()
+            except Exception:
+                needs_stt_tip = False
+        if needs_stt_tip:
+            self.show_toast(
+                f"Saved {spec.name} ({model_name}) · Tip: add a Groq key or download Offline Whisper for voice.",
+                accent="#F59E0B",
+                duration_ms=6500,
+            )
+        else:
+            self.show_toast(f"API key saved for {spec.name} ({model_name})", accent=TEXT_GREEN)
 
     # --- DETAIL PANEL 2: LOCAL MODELS (OLLAMA LLM ONLY) ---
-    def _refresh_local_status_async(self):
+    def _current_whisper_ui_sig(self):
+        w_dl = self.backend.state.get("whisper_download") or {}
+        return (
+            bool(self.backend.state.get("whisper_offline_installed", False)),
+            bool(self.backend.state.get("process_offline", False)),
+            str(w_dl.get("status") or ""),
+            round(float(w_dl.get("percent") or 0.0), 1),
+        )
+
+    def _current_llm_ui_sig(self):
+        l_dl = self.backend.state.get("llm_download") or {}
+        return (
+            bool(self.backend.state.get("ollama_installed", False)),
+            bool(self.backend.state.get("can_use_local", False)),
+            tuple(self.backend.state.get("installed_ollama_models") or []),
+            str(self.backend.state.get("local_llm_model") or ""),
+            str(self.backend.state.get("ai_mode") or ""),
+            str(l_dl.get("status") or ""),
+            round(float(l_dl.get("percent") or 0.0), 1),
+        )
+
+    def _on_window_focus_refresh_local(self, _event=None):
+        if not self.winfo_exists() or not self.winfo_ismapped():
+            return
+        if self.whisper_downloading or self.llm_downloading:
+            return
+        self._refresh_local_status_async()
+
+    def _schedule_local_status_watchdog(self):
+        """Periodically verify Whisper & Ollama presence on disk so deletions flip UI back to Download."""
+        if not self.winfo_exists():
+            return
+
+        def _tick():
+            self._local_watchdog_job = None
+            if not self.winfo_exists():
+                return
+            if self.winfo_ismapped() and not (self.whisper_downloading or self.llm_downloading):
+                self._refresh_local_status_async()
+            self._schedule_local_status_watchdog()
+
+        self._local_watchdog_job = self.after(4000, _tick)
+
+    def _refresh_local_status_async(self, force_redraw: bool = False):
         """Check real Whisper + Ollama installation status off the GUI thread."""
+        if self._local_refresh_inflight:
+            return
+        self._local_refresh_inflight = True
+
         def _worker():
             try:
                 self.backend.refresh_local_status()
             except Exception:
+                self._local_refresh_inflight = False
                 return
+            self._local_refresh_inflight = False
             if self.winfo_exists():
-                self.after(0, self._apply_refreshed_local_ui)
+                self.after(0, lambda f=force_redraw: self._apply_refreshed_local_ui(force_redraw=f))
 
         threading.Thread(target=_worker, name="geno-local-status", daemon=True).start()
 
-    def _apply_refreshed_local_ui(self):
+    def _apply_refreshed_local_ui(self, force_redraw: bool = False):
         if not self.winfo_exists():
             return
-        # Update Card 3 `Process voice offline` (Download button <-> Switch)
+        # Update Card 3 `Process voice offline` (Download button <-> Switch) only on real change
         if not self.whisper_downloading:
-            self._render_offline_voice_row()
+            w_sig = self._current_whisper_ui_sig()
+            if force_redraw or w_sig != self._last_whisper_ui_sig:
+                self._last_whisper_ui_sig = w_sig
+                self._render_offline_voice_row()
 
         if (
             self.active_hub_idx == 2
@@ -2034,7 +2295,11 @@ class GenoSettingsPage(ctk.CTkFrame):
             and self.local_inner.winfo_exists()
             and not self.llm_downloading
         ):
-            self._draw_local_models_state()
+            l_sig = self._current_llm_ui_sig()
+            # Avoid closing the "Download another model" drawer unless installed state actually changed
+            if force_redraw or l_sig != self._last_llm_ui_sig:
+                self._last_llm_ui_sig = l_sig
+                self._draw_local_models_state()
 
     def _render_local_models_panel(self):
         panel = ctk.CTkFrame(
@@ -2048,6 +2313,7 @@ class GenoSettingsPage(ctk.CTkFrame):
 
         self.local_inner = ctk.CTkFrame(panel, fg_color="transparent")
         self.local_inner.pack(fill="both", expand=True, padx=22, pady=20)
+        self._last_llm_ui_sig = self._current_llm_ui_sig()
         self._draw_local_models_state()
         self._refresh_local_status_async()
 
@@ -2274,8 +2540,16 @@ class GenoSettingsPage(ctk.CTkFrame):
         ).grid(row=0, column=1, sticky="e")
 
     def _activate_local_mode(self):
+        # Live re-verify on disk in case user just removed Ollama or the model externally
+        try:
+            self.backend.refresh_local_status()
+        except Exception:
+            pass
         if not self.backend.state.get("can_use_local", False):
-            self.show_toast("Install Ollama and download a local model first.", accent=ACCENT_RED)
+            self._last_llm_ui_sig = self._current_llm_ui_sig()
+            if hasattr(self, "local_inner") and self.local_inner.winfo_exists():
+                self._draw_local_models_state()
+            self.show_toast("Local model or Ollama was removed — download it again first.", accent=ACCENT_RED)
             return
         self.backend.set_ai_mode("local")
         if getattr(self, "local_mode_btn", None) is not None and self.local_mode_btn.winfo_exists():
