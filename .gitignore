@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Packaging caches & build artifacts
+packaging/cache/
+dist/
+
+# Local SQLite databases & runtime logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.log

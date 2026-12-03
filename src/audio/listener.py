@@ -12,7 +12,8 @@ class Listener:
         self.__rate = rate
         self.__block_size = block_size
 
-        self.__q = queue.Queue()
+        # Bounded queue prevents unbounded RAM/backlog growth when daemon is paused or busy
+        self.__q = queue.Queue(maxsize=16)
         self.__recorded_frames = []
         self.__is_recording = False
 
@@ -23,7 +24,18 @@ class Listener:
     def audio_callback(self, indata, frames, time, status):
         if status:
             log(status, file=sys.stderr)
-        self.__q.put(indata[:, 0].copy())
+        chunk = indata[:, 0].copy()
+        try:
+            self.__q.put_nowait(chunk)
+        except queue.Full:
+            try:
+                self.__q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.__q.put_nowait(chunk)
+            except queue.Full:
+                pass
 
     def get_chunk(self, timeout=None):
         if timeout is None:

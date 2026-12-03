@@ -19,16 +19,19 @@
   <developer id="io.github.sigma_team_cs">
     <name>SIGMA Team CS</name>
   </developer>
+  <developer_name>SIGMA Team CS</developer_name>
 
   <url type="homepage">https://github.com/SIGMA-Team-CS/GENO</url>
+  <url type="vcs-browser">https://github.com/SIGMA-Team-CS/GENO</url>
   <url type="bugtracker">https://github.com/SIGMA-Team-CS/GENO/issues</url>
+  <url type="contact">https://github.com/SIGMA-Team-CS</url>
 
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="0.0.1" date="2026-11-26">
+    <release version="0.1.0" date="2026-12-04">
       <description>
-        <p>Initial production package layout with ReAct agent, voice pipeline, and desktop GUI.</p>
+        <p>GENO 0.1.0 by SIGMA Team CS: bilingual voice assistant with Agent Team, File Manager, Vision/OCR, Reminders, and Membership/Local/Cloud support.</p>
       </description>
     </release>
   </releases>

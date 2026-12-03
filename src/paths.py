@@ -95,51 +95,106 @@ def get_app_icon_path() -> Path:
     """Resolve the GENO application icon PNG across dev, installed, and Flatpak layouts."""
     candidates = [
         PROJECT_ROOT / "data" / "icons" / "hicolor" / "256x256" / "apps" / f"{APP_ID}.png",
-        SRC_ROOT / "gui" / "icons" / "logo.png",
+        SRC_ROOT / "assets" / "icons" / "logo.png",
         Path("/app/share/icons/hicolor/256x256/apps") / f"{APP_ID}.png",
         Path("/usr/share/icons/hicolor/256x256/apps") / f"{APP_ID}.png",
     ]
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    return SRC_ROOT / "gui" / "icons" / "logo.png"
+    return SRC_ROOT / "assets" / "icons" / "logo.png"
+
+
+def _install_resized_icon(src_icon: Path, dest_icon: Path, size: int = 256) -> bool:
+    """Copy `src_icon` to `dest_icon` resized to exact `size x size` RGBA PNG for GNOME hicolor."""
+    if not src_icon.is_file():
+        return False
+    try:
+        dest_icon.parent.mkdir(parents=True, exist_ok=True)
+        from PIL import Image
+
+        with Image.open(src_icon) as img:
+            rgba = img.convert("RGBA")
+            if rgba.size != (size, size):
+                rgba = rgba.resize((size, size), getattr(Image, "Resampling", Image).LANCZOS)
+            rgba.save(dest_icon, format="PNG")
+        return True
+    except Exception:
+        try:
+            shutil.copy2(src_icon, dest_icon)
+            return True
+        except OSError:
+            return False
 
 
 def ensure_desktop_entry(app_python: Optional[str] = None) -> Optional[Path]:
     """Install/update user `.desktop` entry & hicolor icon so Ubuntu/GNOME Dock shows GENO's logo.
 
     On GNOME Shell Wayland, the Dock matches running XWayland windows by
-    `StartupWMClass` against `~/.local/share/applications/*.desktop`; without a
-    matching `.desktop` file, GNOME displays a generic gear icon instead of the
-    app logo. Inside Flatpak, the host already installs the packaged desktop file.
+    `StartupWMClass` against `~/.local/share/applications/*.desktop` (which
+    overrides `/usr/share/applications/*.desktop`!).
     """
     if sys.platform != "linux" or Path("/.flatpak-info").exists():
         return None
-    # If installed system-wide via .deb, the system .desktop entry & hicolor icon already exist.
-    if Path(f"/usr/share/applications/{APP_ID}.desktop").is_file() and str(PROJECT_ROOT).startswith("/opt/"):
-        return Path(f"/usr/share/applications/{APP_ID}.desktop")
+
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    apps_dir = xdg_data / "applications"
+    user_desktop = apps_dir / f"{APP_ID}.desktop"
+    sys_desktop = Path(f"/usr/share/applications/{APP_ID}.desktop")
+
+    # If installed system-wide via .deb, remove any stale shadowing user .desktop file
+    # (e.g. from an earlier dev/AppImage run on an unmounted external drive) so GNOME
+    # ALWAYS uses the valid system desktop entry & hicolor icon after reboot!
+    if sys_desktop.is_file() and str(PROJECT_ROOT).startswith("/opt/"):
+        if user_desktop.is_file():
+            try:
+                user_desktop.unlink()
+                subprocess.Popen(
+                    ["update-desktop-database", str(apps_dir)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+            except OSError:
+                pass
+        return sys_desktop
 
     try:
-        xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
-        apps_dir = xdg_data / "applications"
-        icons_dir = xdg_data / "icons" / "hicolor" / "256x256" / "apps"
+        icons_root = xdg_data / "icons" / "hicolor"
+        icons_dir = icons_root / "256x256" / "apps"
         apps_dir.mkdir(parents=True, exist_ok=True)
         icons_dir.mkdir(parents=True, exist_ok=True)
 
         src_icon = get_app_icon_path()
         installed_icon = icons_dir / f"{APP_ID}.png"
-        icon_value = str(src_icon)
+        icon_value = APP_ID
+        icon_updated = False
         if src_icon.is_file():
-            if not installed_icon.is_file() or installed_icon.stat().st_size != src_icon.stat().st_size:
-                shutil.copy2(src_icon, installed_icon)
-            icon_value = str(installed_icon)
+            if not installed_icon.is_file():
+                icon_updated = _install_resized_icon(src_icon, installed_icon, 256)
+            else:
+                # Re-export if a legacy 500x500 PNG was placed inside 256x256/apps
+                try:
+                    from PIL import Image
+                    with Image.open(installed_icon) as existing:
+                        if existing.size != (256, 256):
+                            icon_updated = _install_resized_icon(src_icon, installed_icon, 256)
+                except Exception:
+                    pass
+            if installed_icon.is_file():
+                icon_value = str(installed_icon)
 
-        py_exec = app_python or sys.executable
-        main_script = PROJECT_ROOT / "main.py"
-        if main_script.is_file():
-            exec_cmd = f'"{py_exec}" "{main_script}"'
+        appimage_path = (os.environ.get("APPIMAGE") or "").strip()
+        if appimage_path and Path(appimage_path).is_file():
+            exec_cmd = f'"{appimage_path}"'
         else:
-            exec_cmd = "geno"
+            py_exec = app_python or sys.executable
+            main_script = PROJECT_ROOT / "main.py"
+            if main_script.is_file():
+                exec_cmd = f'"{py_exec}" "{main_script}"'
+            else:
+                exec_cmd = "geno"
 
         desktop_content = (
             "[Desktop Entry]\n"
@@ -153,19 +208,19 @@ def ensure_desktop_entry(app_python: Optional[str] = None) -> Optional[Path]:
             "Categories=Utility;Accessibility;AudioVideo;\n"
             "Keywords=AI;Voice;Assistant;Automation;Geno;\n"
             "StartupWMClass=Geno\n"
+            "StartupNotify=true\n"
         )
 
-        desktop_path = apps_dir / f"{APP_ID}.desktop"
         changed = True
-        if desktop_path.is_file():
+        if user_desktop.is_file():
             try:
-                if desktop_path.read_text(encoding="utf-8") == desktop_content:
+                if user_desktop.read_text(encoding="utf-8") == desktop_content:
                     changed = False
             except OSError:
                 pass
 
         if changed:
-            desktop_path.write_text(desktop_content, encoding="utf-8")
+            user_desktop.write_text(desktop_content, encoding="utf-8")
             try:
                 subprocess.Popen(
                     ["update-desktop-database", str(apps_dir)],
@@ -176,19 +231,49 @@ def ensure_desktop_entry(app_python: Optional[str] = None) -> Optional[Path]:
                 )
             except OSError:
                 pass
+        if icon_updated:
+            try:
+                subprocess.Popen(
+                    ["gtk-update-icon-cache", "-q", "-t", "-f", str(icons_root)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+            except OSError:
+                pass
 
-        return desktop_path
+        return user_desktop
     except OSError:
         return None
 
 
-def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> dict[str, object]:
-    """Enable or disable automatic startup of GENO Background Service on Linux boot/login.
+def _is_user_linger_enabled(user_name: str) -> bool:
+    if not user_name:
+        return False
+    try:
+        proc = subprocess.run(
+            ["loginctl", "show-user", user_name, "-p", "Linger", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "yes"
+    except (OSError, subprocess.SubprocessError):
+        return False
 
-    Configures both:
-      1. XDG Autostart (`~/.config/autostart/io.github.sigma_team_cs.Geno.desktop`)
-      2. systemd user service (`~/.config/systemd/user/geno-daemon.service`) + optional linger
-         so the daemon can start automatically on boot even before desktop login.
+
+def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> dict[str, object]:
+    """Enable or disable automatic startup of GENO Background Service at device boot.
+
+    Configures:
+      1. `systemd --user` service (`~/.config/systemd/user/geno-daemon.service`) +
+         `loginctl enable-linger` so the daemon boots automatically with the PC
+         (before graphical sign-in) and retries cleanly while audio initializes.
+      2. XDG Autostart (`~/.config/autostart/io.github.sigma_team_cs.Geno.desktop`)
+         as a lightweight fallback for non-systemd sessions (single-instance lock
+         prevents duplicates).
     """
     result: dict[str, object] = {
         "enabled": bool(enabled),
@@ -199,12 +284,25 @@ def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> 
     if sys.platform != "linux" or Path("/.flatpak-info").exists():
         return result
 
-    py_exec = app_python or sys.executable
-    main_script = PROJECT_ROOT / "main.py"
-    if main_script.is_file():
-        exec_cmd = f'"{py_exec}" "{main_script}" --daemon'
+    appimage_path = (os.environ.get("APPIMAGE") or "").strip()
+    is_deb_install = Path("/usr/bin/geno").is_file() and (
+        str(PROJECT_ROOT).startswith("/opt/") or Path("/opt/geno/main.py").is_file()
+    )
+    if appimage_path and Path(appimage_path).is_file():
+        gui_exec_cmd = f'"{appimage_path}"'
+        daemon_exec_cmd = f'"{appimage_path}" --daemon'
+    elif is_deb_install:
+        gui_exec_cmd = "/usr/bin/geno"
+        daemon_exec_cmd = "/usr/bin/geno-daemon"
     else:
-        exec_cmd = "geno-daemon"
+        py_exec = app_python or sys.executable
+        main_script = PROJECT_ROOT / "main.py"
+        if main_script.is_file():
+            gui_exec_cmd = f'"{py_exec}" "{main_script}"'
+            daemon_exec_cmd = f'"{py_exec}" "{main_script}" --daemon'
+        else:
+            gui_exec_cmd = "geno"
+            daemon_exec_cmd = "geno-daemon"
 
     xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
     autostart_dir = xdg_cfg / "autostart"
@@ -212,23 +310,30 @@ def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> 
     systemd_dir = xdg_cfg / "systemd" / "user"
     service_path = systemd_dir / "geno-daemon.service"
 
-    # 1. XDG Autostart entry
+    # 1. XDG Autostart entry: opens GENO automatically when the user logs into their desktop
+    #    (which ensures the background daemon + top-bar tray icon + GUI window all start cleanly!).
     try:
         if enabled:
             autostart_dir.mkdir(parents=True, exist_ok=True)
-            icon_val = str(get_app_icon_path())
             autostart_content = (
                 "[Desktop Entry]\n"
                 "Type=Application\n"
-                "Name=GENO Background Service\n"
-                "Comment=Start GENO voice & AI background daemon automatically\n"
-                f"Exec={exec_cmd}\n"
-                f"Icon={icon_val}\n"
+                "Name=GENO\n"
+                "GenericName=AI Desktop Voice Assistant\n"
+                "Comment=Launch GENO automatically at system startup\n"
+                f"Exec={gui_exec_cmd}\n"
+                f"Icon={APP_ID}\n"
                 "Terminal=false\n"
+                "Hidden=false\n"
                 "X-GNOME-Autostart-enabled=true\n"
-                "NoDisplay=true\n"
+                "X-GNOME-Autostart-Delay=3\n"
+                "StartupWMClass=Geno\n"
             )
             autostart_path.write_text(autostart_content, encoding="utf-8")
+            try:
+                os.chmod(autostart_path, 0o644)
+            except OSError:
+                pass
         else:
             if autostart_path.exists():
                 autostart_path.unlink()
@@ -236,20 +341,24 @@ def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> 
     except OSError:
         pass
 
-    # 2. systemd --user service (+ linger so it boots with the device)
+    # 2. systemd --user boot service (+ linger so background voice & reminders boot with the device)
     try:
         if enabled:
             systemd_dir.mkdir(parents=True, exist_ok=True)
+            work_dir = "/opt/geno" if is_deb_install else str(PROJECT_ROOT)
             service_content = (
                 "[Unit]\n"
                 "Description=GENO Background Voice & AI Agent Service\n"
-                "After=network-online.target sound.target\n\n"
+                "After=sound.target pipewire-pulse.service pulseaudio.service\n"
+                "Wants=pipewire-pulse.service\n"
+                "StartLimitIntervalSec=0\n\n"
                 "[Service]\n"
                 "Type=simple\n"
-                f"WorkingDirectory={PROJECT_ROOT}\n"
-                f"ExecStart={exec_cmd}\n"
+                f"WorkingDirectory={work_dir}\n"
+                "Environment=PYTHONUNBUFFERED=1\n"
+                f"ExecStart={daemon_exec_cmd}\n"
                 "Restart=on-failure\n"
-                "RestartSec=3\n\n"
+                "RestartSec=4\n\n"
                 "[Install]\n"
                 "WantedBy=default.target\n"
             )
@@ -270,28 +379,45 @@ def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> 
                 timeout=3,
                 check=False,
             )
-            result["systemd_ok"] = r.returncode == 0
-            # Enable user linger so systemd --user starts at boot before login
+            wants_dir = systemd_dir / "default.target.wants"
+            wants_link = wants_dir / "geno-daemon.service"
+            if not wants_link.exists():
+                try:
+                    wants_dir.mkdir(parents=True, exist_ok=True)
+                    wants_link.symlink_to(service_path)
+                except OSError:
+                    pass
+            result["systemd_ok"] = (r.returncode == 0) or wants_link.exists()
+            # Enable user linger so `systemd --user` starts at device boot before desktop sign-in
             user_name = os.environ.get("USER") or ""
             if user_name:
-                rl = subprocess.run(
-                    ["loginctl", "enable-linger", user_name],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3,
-                    check=False,
-                )
-                result["linger_ok"] = rl.returncode == 0
+                if _is_user_linger_enabled(user_name):
+                    result["linger_ok"] = True
+                else:
+                    rl = subprocess.run(
+                        ["loginctl", "enable-linger", user_name],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4,
+                        check=False,
+                    )
+                    result["linger_ok"] = (rl.returncode == 0) or _is_user_linger_enabled(user_name)
         else:
             subprocess.run(
-                ["systemctl", "--user", "disable", "geno-daemon.service"],
+                ["systemctl", "--user", "disable", "--now", "geno-daemon.service"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=3,
+                timeout=4,
                 check=False,
             )
+            wants_link = systemd_dir / "default.target.wants" / "geno-daemon.service"
+            if wants_link.is_symlink() or wants_link.exists():
+                try:
+                    wants_link.unlink()
+                except OSError:
+                    pass
             if service_path.exists():
                 service_path.unlink()
             subprocess.run(

@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
-# Build a self-contained (Option B) Debian/Ubuntu `.deb` package for GENO.
-# Bundles GENO source, wake-word models, desktop entry, hicolor icon, and a
-# cleanly relocated `/opt/geno/venv` (zero hardcoded dev paths, zero `.env` secrets).
+# Build a Universal, self-contained Debian/Ubuntu `.deb` package for GENO.
+#
+# Bundles:
+# - Portable Python 3.14 (`python-build-standalone`, includes Tkinter/Tcl/Tk/OpenSSL/SQLite)
+# - `libportaudio.so.2` (for microphone recording out-of-the-box)
+# - GENO source, wake-word models, desktop entry, hicolor icon, and relocated `/opt/geno/venv`
+#
+# Result: Installs and runs cleanly across Ubuntu 22.04, 24.04, 26.04, Debian, and Linux Mint
+# without requiring system Python 3.14 or internet access during installation.
 #
 # Usage:
 #   ./packaging/deb/build_deb.sh [version]
-# Example:
-#   ./packaging/deb/build_deb.sh 0.1.0
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+CACHE_DIR="${PROJECT_ROOT}/packaging/cache"
 
 PKG_NAME="geno"
 VERSION="${1:-0.1.0}"
@@ -19,14 +24,21 @@ ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 APP_ID="io.github.sigma_team_cs.Geno"
 
 VENV_SRC="${PROJECT_ROOT}/venv"
+PY_TARBALL="${CACHE_DIR}/cpython-3.14-x86_64-linux.tar.gz"
+TK_XFT_TARBALL="${CACHE_DIR}/tk86-xft-x86_64-linux.tar.gz"
+
 if [[ ! -d "${VENV_SRC}" ]]; then
     echo "Error: Virtual environment not found at ${VENV_SRC}" >&2
     exit 1
 fi
+if [[ ! -f "${PY_TARBALL}" ]] || [[ ! -f "${TK_XFT_TARBALL}" ]]; then
+    echo "Error: Standalone Python or Xft Tk archive not found in ${CACHE_DIR}." >&2
+    echo "Run: ./venv/bin/python packaging/fetch_runtime_assets.py" >&2
+    exit 1
+fi
 
 PY_VER="$("${VENV_SRC}/bin/python3" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-PY_FULL="$("${VENV_SRC}/bin/python3" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
-PY_NEXT="$("${VENV_SRC}/bin/python3" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor + 1}")')"
+TKINTER_SO="$("${VENV_SRC}/bin/python3" -c 'import _tkinter; print(_tkinter.__file__)')"
 
 DIST_DIR="${PROJECT_ROOT}/dist"
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/geno-deb-stage.XXXXXX")"
@@ -35,14 +47,36 @@ trap 'rm -rf "${STAGE_ROOT}"' EXIT
 PKG_DIR="${STAGE_ROOT}/${PKG_NAME}_${VERSION}_${ARCH}"
 OPT_DIR="${PKG_DIR}/opt/geno"
 
-echo "==> Building ${PKG_NAME} ${VERSION} (${ARCH}) for Python ${PY_VER}..."
+echo "==> Building Universal ${PKG_NAME} ${VERSION} (${ARCH})..."
 mkdir -p \
     "${PKG_DIR}/DEBIAN" \
-    "${OPT_DIR}" \
+    "${OPT_DIR}/lib" \
     "${PKG_DIR}/usr/bin" \
     "${PKG_DIR}/usr/share/applications" \
+    "${PKG_DIR}/usr/share/metainfo" \
     "${PKG_DIR}/usr/share/icons/hicolor/256x256/apps" \
     "${DIST_DIR}"
+
+echo "==> Extracting portable Python ${PY_VER} runtime into /opt/geno/python..."
+tar -xzf "${PY_TARBALL}" -C "${OPT_DIR}"
+# Replace python-build-standalone's non-Xft Tk 9.0 with Xft/Fontconfig-enabled Tcl/Tk 8.6.13
+# (GLIBC 2.15) so CustomTkinter anti-aliased fonts, Arabic glyphs, and rounded shapes render cleanly!
+rm -rf "${OPT_DIR}/python/lib/tcl9"* "${OPT_DIR}/python/lib/tk9"* "${OPT_DIR}/python/lib/libtcl9"* \
+       "${OPT_DIR}/python/lib/itcl4"* "${OPT_DIR}/python/lib/thread3"*
+tar -xzf "${TK_XFT_TARBALL}" -C "${OPT_DIR}/python"
+cp -L "${TKINTER_SO}" "${OPT_DIR}/python/lib/python${PY_VER}/lib-dynload/$(basename "${TKINTER_SO}")"
+# Archive extracts into ${OPT_DIR}/python
+PY_FULL="$("${OPT_DIR}/python/bin/python3" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
+
+# Bundle libportaudio.so.2 (+ its non-default deps) as a fallback when host lacks libportaudio2
+for soname in libportaudio.so.2 libjack.so.0 libdb-5.3.so; do
+    for dir in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
+        if [[ -f "${dir}/${soname}" ]]; then
+            cp -L "${dir}/${soname}" "${OPT_DIR}/lib/${soname}"
+            break
+        fi
+    done
+done
 
 echo "==> Staging application files (excluding .env, .git, tests, caches)..."
 cp "${PROJECT_ROOT}/main.py" "${OPT_DIR}/"
@@ -60,12 +94,11 @@ rsync -a \
 if [[ -d "${PROJECT_ROOT}/models" ]]; then
     rsync -a --exclude='__pycache__' "${PROJECT_ROOT}/models" "${OPT_DIR}/"
 fi
-
 if [[ -d "${PROJECT_ROOT}/data" ]]; then
     rsync -a "${PROJECT_ROOT}/data" "${OPT_DIR}/"
 fi
 
-echo "==> Staging and relocating bundled Python virtualenv (/opt/geno/venv)..."
+echo "==> Staging and relocating bundled virtualenv (/opt/geno/venv)..."
 rsync -a \
     --exclude='__pycache__' \
     --exclude='*.pyc' \
@@ -83,26 +116,23 @@ rsync -a \
     --exclude='bin/geno-daemon' \
     "${VENV_SRC}/" "${OPT_DIR}/venv/"
 
-# Ensure python symlinks point cleanly to system python3.X
-ln -sf "/usr/bin/python${PY_VER}" "${OPT_DIR}/venv/bin/python"
-ln -sf "/usr/bin/python${PY_VER}" "${OPT_DIR}/venv/bin/python3"
-ln -sf "/usr/bin/python${PY_VER}" "${OPT_DIR}/venv/bin/python${PY_VER}"
+# Point venv interpreters to our bundled portable Python (NOT host /usr/bin/python3.14!)
+ln -sf "/opt/geno/python/bin/python${PY_VER}" "${OPT_DIR}/venv/bin/python"
+ln -sf "/opt/geno/python/bin/python${PY_VER}" "${OPT_DIR}/venv/bin/python3"
+ln -sf "/opt/geno/python/bin/python${PY_VER}" "${OPT_DIR}/venv/bin/python${PY_VER}"
 
-# Clean pyvenv.cfg with system-site-packages enabled (required for python3-gi & python3-pyatspi)
 cat > "${OPT_DIR}/venv/pyvenv.cfg" <<EOF
-home = /usr/bin
-include-system-site-packages = true
+home = /opt/geno/python/bin
+include-system-site-packages = false
 version = ${PY_FULL}
-executable = /usr/bin/python${PY_VER}
+executable = /opt/geno/python/bin/python${PY_VER}
 EOF
 
-# Register /opt/geno/src cleanly via .pth file (zero hardcoded dev workspace paths)
 SITE_PKGS="${OPT_DIR}/venv/lib/python${PY_VER}/site-packages"
 printf '/opt/geno/src\n' > "${SITE_PKGS}/geno_opt.pth"
 
-# Rewrite any hardcoded developer workspace shebangs inside /opt/geno/venv/bin/*
 python3 - "${OPT_DIR}/venv/bin" "${PROJECT_ROOT}" <<'PY'
-import os, sys
+import sys
 from pathlib import Path
 
 bin_dir = Path(sys.argv[1])
@@ -126,7 +156,6 @@ for entry in bin_dir.iterdir():
         entry.write_bytes(new_shebang + data[first_nl + 1:])
 PY
 
-# Remove activate scripts containing hardcoded dev paths
 rm -f "${OPT_DIR}/venv/bin/activate" \
       "${OPT_DIR}/venv/bin/activate.csh" \
       "${OPT_DIR}/venv/bin/activate.fish" \
@@ -137,12 +166,34 @@ rm -f "${OPT_DIR}/venv/bin/activate" \
 echo "==> Creating /usr/bin wrappers, desktop entry, and icon..."
 cat > "${PKG_DIR}/usr/bin/geno" <<'EOF'
 #!/bin/sh
+_geno_ld="/opt/geno/python/lib"
+if ! ldconfig -p 2>/dev/null | grep -q 'libportaudio\.so\.2'; then
+    _geno_ld="/opt/geno/lib:${_geno_ld}"
+fi
+export LD_LIBRARY_PATH="${_geno_ld}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+for _d in /opt/geno/python/lib/tcl[0-9]*.[0-9]*; do
+    [ -d "$_d" ] && export TCL_LIBRARY="$_d" && break
+done
+for _d in /opt/geno/python/lib/tk[0-9]*.[0-9]*; do
+    [ -d "$_d" ] && export TK_LIBRARY="$_d" && break
+done
 exec /opt/geno/venv/bin/python3 /opt/geno/main.py "$@"
 EOF
 chmod 0755 "${PKG_DIR}/usr/bin/geno"
 
 cat > "${PKG_DIR}/usr/bin/geno-daemon" <<'EOF'
 #!/bin/sh
+_geno_ld="/opt/geno/python/lib"
+if ! ldconfig -p 2>/dev/null | grep -q 'libportaudio\.so\.2'; then
+    _geno_ld="/opt/geno/lib:${_geno_ld}"
+fi
+export LD_LIBRARY_PATH="${_geno_ld}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+for _d in /opt/geno/python/lib/tcl[0-9]*.[0-9]*; do
+    [ -d "$_d" ] && export TCL_LIBRARY="$_d" && break
+done
+for _d in /opt/geno/python/lib/tk[0-9]*.[0-9]*; do
+    [ -d "$_d" ] && export TK_LIBRARY="$_d" && break
+done
 exec /opt/geno/venv/bin/python3 /opt/geno/main.py --daemon "$@"
 EOF
 chmod 0755 "${PKG_DIR}/usr/bin/geno-daemon"
@@ -153,23 +204,76 @@ Type=Application
 Name=GENO
 GenericName=AI Desktop Voice Assistant
 Comment=Bilingual (Arabic & English) AI desktop voice assistant for Linux
+TryExec=/usr/bin/geno
 Exec=/usr/bin/geno
 Icon=${APP_ID}
 Terminal=false
 Categories=Utility;Accessibility;AudioVideo;
 Keywords=AI;Voice;Assistant;Automation;Geno;
 StartupWMClass=Geno
+StartupNotify=true
 EOF
 chmod 0644 "${PKG_DIR}/usr/share/applications/${APP_ID}.desktop"
 
-ICON_SRC="${PROJECT_ROOT}/src/gui/icons/logo.png"
+# Install AppStream metainfo so Software Center / App Center / GNOME Software show SIGMA Team CS & GitHub links
+if [[ -f "${PROJECT_ROOT}/data/${APP_ID}.metainfo.xml" ]]; then
+    cp "${PROJECT_ROOT}/data/${APP_ID}.metainfo.xml" "${PKG_DIR}/usr/share/metainfo/${APP_ID}.metainfo.xml"
+    chmod 0644 "${PKG_DIR}/usr/share/metainfo/${APP_ID}.metainfo.xml"
+fi
+
+# Install system-level systemd user service template for device-boot startup
+mkdir -p "${PKG_DIR}/usr/lib/systemd/user"
+cat > "${PKG_DIR}/usr/lib/systemd/user/geno-daemon.service" <<'EOF'
+[Unit]
+Description=GENO Background Voice & AI Agent Service
+After=sound.target pipewire-pulse.service pulseaudio.service
+Wants=pipewire-pulse.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/geno
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/geno-daemon
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=default.target
+EOF
+chmod 0644 "${PKG_DIR}/usr/lib/systemd/user/geno-daemon.service"
+
+# Export properly sized hicolor PNG icons (48, 64, 128, 256, 512) + /usr/share/pixmaps fallback
+ICON_SRC="${PROJECT_ROOT}/src/assets/icons/logo.png"
 if [[ -f "${ICON_SRC}" ]]; then
-    cp "${ICON_SRC}" "${PKG_DIR}/usr/share/icons/hicolor/256x256/apps/${APP_ID}.png"
-    chmod 0644 "${PKG_DIR}/usr/share/icons/hicolor/256x256/apps/${APP_ID}.png"
+    mkdir -p "${PKG_DIR}/usr/share/pixmaps"
+    "${VENV_SRC}/bin/python3" - "${ICON_SRC}" "${PKG_DIR}" "${APP_ID}" <<'PY'
+import sys
+from pathlib import Path
+from PIL import Image
+
+src = Path(sys.argv[1])
+pkg = Path(sys.argv[2])
+app_id = sys.argv[3]
+resample = getattr(Image, "Resampling", Image).LANCZOS
+with Image.open(src) as im:
+    rgba = im.convert("RGBA")
+    for sz in (48, 64, 128, 256, 512):
+        out_dir = pkg / "usr" / "share" / "icons" / "hicolor" / f"{sz}x{sz}" / "apps"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"{app_id}.png"
+        rgba.resize((sz, sz), resample).save(out_path, format="PNG")
+    rgba.resize((256, 256), resample).save(pkg / "usr" / "share" / "pixmaps" / f"{app_id}.png", format="PNG")
+PY
+    find "${PKG_DIR}/usr/share/icons/hicolor" -type f -name '*.png' -exec chmod 0644 {} +
+    chmod 0644 "${PKG_DIR}/usr/share/pixmaps/${APP_ID}.png"
 fi
 
 INSTALLED_KB="$(du -sk "${PKG_DIR}" | awk '{print $1}')"
 
+# Notice: ONLY `libc6` is a hard Depends, and optional Linux helpers go in `Suggests:` (NOT `Recommends:`)
+# so offline `apt install ./geno.deb` / Software Center installs complete in ~3 seconds with ZERO network
+# stalls! Optional utilities remain 1-click installable inside GENO Settings when the user is online.
 cat > "${PKG_DIR}/DEBIAN/control" <<EOF
 Package: ${PKG_NAME}
 Version: ${VERSION}
@@ -177,25 +281,46 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Maintainer: Sigma Team CS <team@geno.local>
-Depends: python3 (>= ${PY_VER}), python3 (<< ${PY_NEXT}), python3-tk, python3-gi, python3-pyatspi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1 | gir1.2-appindicator3-0.1, libportaudio2, playerctl, brightnessctl, wl-clipboard, tesseract-ocr, tesseract-ocr-ara, gnome-screenshot, libnotify-bin, libglib2.0-bin, xdg-desktop-portal, xdg-utils
-Recommends: ydotool, gnome-ponytail-daemon, firefox | chromium-browser | google-chrome-stable
-Description: GENO — Bilingual Linux Desktop Voice Assistant
+Maintainer: SIGMA Team CS <sigma-team-cs@users.noreply.github.com>
+Homepage: https://github.com/SIGMA-Team-CS/GENO
+Depends: libc6
+Suggests: libxft2, libportaudio2, python3-gi, python3-pyatspi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1 | gir1.2-appindicator3-0.1, playerctl, brightnessctl, wl-clipboard, xclip, tesseract-ocr, tesseract-ocr-ara, gnome-screenshot, libnotify-bin, xdg-desktop-portal, xdg-utils, ydotool
+Description: GENO — Bilingual Linux Desktop Voice Assistant (Universal)
  GENO is an AI-powered bilingual (Arabic & English) desktop voice assistant
- for Ubuntu/Linux featuring wake-word activation, LangChain tool automation
+ for Linux featuring wake-word activation, LangChain tool automation
  (AT-SPI2, Playwright, Wayland OCR + RemoteDesktop control), and local or
  cloud AI providers.
  .
- This self-contained package bundles GENO's Python runtime under /opt/geno/venv
- for Python ${PY_VER}.
+ Self-contained package bundling portable Python ${PY_VER}, Tkinter, PortAudio,
+ and all Python dependencies under /opt/geno — works across Ubuntu 22.04+,
+ Debian, and Linux Mint without requiring host Python ${PY_VER}.
 EOF
 
 cat > "${PKG_DIR}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+APP_ID="io.github.sigma_team_cs.Geno"
 if [ "$1" = "configure" ]; then
-    # Pre-compile GENO source bytecode for instant startup
     /opt/geno/venv/bin/python3 -m compileall -q /opt/geno/src >/dev/null 2>&1 || true
+
+    # Remove stale shadowing user .desktop files (e.g. from earlier dev/AppImage runs on external drives)
+    # so GNOME Show Apps & Dock always resolve /usr/share/applications/${APP_ID}.desktop after reboot!
+    for home_dir in /home/*; do
+        [ -d "$home_dir" ] || continue
+        shadow="$home_dir/.local/share/applications/${APP_ID}.desktop"
+        if [ -f "$shadow" ]; then
+            rm -f "$shadow" >/dev/null 2>&1 || true
+            if command -v update-desktop-database >/dev/null 2>&1; then
+                update-desktop-database -q "$home_dir/.local/share/applications" >/dev/null 2>&1 || true
+            fi
+        fi
+    done
+
+    # Enable systemd user linger for the installing user so Launch-at-Startup boots with the device
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ] && command -v loginctl >/dev/null 2>&1; then
+        loginctl enable-linger "${SUDO_USER}" >/dev/null 2>&1 || true
+    fi
+
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
     fi
@@ -210,17 +335,58 @@ chmod 0755 "${PKG_DIR}/DEBIAN/postinst"
 cat > "${PKG_DIR}/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
+APP_ID="io.github.sigma_team_cs.Geno"
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    # 1. Stop any running GENO daemon, GUI, and tray processes so no "ghost" process survives uninstall
+    if [ -x /usr/bin/geno ]; then
+        /usr/bin/geno --stop >/dev/null 2>&1 || true
+    fi
+    pkill -TERM -f '/opt/geno/' >/dev/null 2>&1 || true
+    sleep 0.5
+    pkill -KILL -f '/opt/geno/' >/dev/null 2>&1 || true
+
+    # 2. Clean per-user autostart, systemd user unit, and shadowing desktop launchers pointing to /opt/geno or /usr/bin/geno
+    for home_dir in /home/* /root; do
+        [ -d "$home_dir" ] || continue
+        rm -f "$home_dir/.config/autostart/${APP_ID}.desktop" >/dev/null 2>&1 || true
+        rm -f "$home_dir/.config/systemd/user/geno-daemon.service" >/dev/null 2>&1 || true
+        rm -f "$home_dir/.config/systemd/user/default.target.wants/geno-daemon.service" >/dev/null 2>&1 || true
+        user_desk="$home_dir/.local/share/applications/${APP_ID}.desktop"
+        if [ -f "$user_desk" ] && grep -qE '/opt/geno|/usr/bin/geno' "$user_desk" 2>/dev/null; then
+            rm -f "$user_desk" >/dev/null 2>&1 || true
+        fi
+    done
+
     find /opt/geno/src -type d -name '__pycache__' -exec rm -rf {} + >/dev/null 2>&1 || true
 fi
 exit 0
 EOF
 chmod 0755 "${PKG_DIR}/DEBIAN/prerm"
 
-chmod 0755 "${PKG_DIR}" "${PKG_DIR}/DEBIAN" "${PKG_DIR}/opt" "${OPT_DIR}" "${PKG_DIR}/usr" "${PKG_DIR}/usr/bin" \
-    "${PKG_DIR}/usr/share" "${PKG_DIR}/usr/share/applications" \
-    "${PKG_DIR}/usr/share/icons" "${PKG_DIR}/usr/share/icons/hicolor" \
-    "${PKG_DIR}/usr/share/icons/hicolor/256x256" "${PKG_DIR}/usr/share/icons/hicolor/256x256/apps"
+cat > "${PKG_DIR}/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    # Clean any stale runtime sockets/PIDs and leftover /opt/geno directory
+    rm -rf /run/user/*/geno /tmp/geno-* >/dev/null 2>&1 || true
+    rm -rf /opt/geno >/dev/null 2>&1 || true
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+    fi
+fi
+exit 0
+EOF
+chmod 0755 "${PKG_DIR}/DEBIAN/postrm"
+
+chmod 0755 "${PKG_DIR}" "${PKG_DIR}/DEBIAN" "${PKG_DIR}/opt" "${OPT_DIR}" "${OPT_DIR}/lib" \
+    "${PKG_DIR}/usr" "${PKG_DIR}/usr/bin" "${PKG_DIR}/usr/lib" "${PKG_DIR}/usr/lib/systemd" \
+    "${PKG_DIR}/usr/lib/systemd/user" "${PKG_DIR}/usr/share" \
+    "${PKG_DIR}/usr/share/applications" "${PKG_DIR}/usr/share/metainfo" "${PKG_DIR}/usr/share/icons" \
+    "${PKG_DIR}/usr/share/icons/hicolor" "${PKG_DIR}/usr/share/pixmaps"
+find "${PKG_DIR}/usr/share/icons/hicolor" -type d -exec chmod 0755 {} +
 chmod 0644 "${PKG_DIR}/DEBIAN/control"
 
 OUT_DEB="${DIST_DIR}/${PKG_NAME}_${VERSION}_${ARCH}.deb"

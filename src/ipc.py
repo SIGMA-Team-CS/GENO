@@ -300,6 +300,9 @@ class GenoIPCClient:
     def toggle_recording(self, *, timeout: float = 1.0) -> Optional[Dict[str, Any]]:
         return self.request({"cmd": "toggle_recording"}, timeout=timeout)
 
+    def interrupt(self, *, timeout: float = 1.0) -> Optional[Dict[str, Any]]:
+        return self.request({"cmd": "interrupt"}, timeout=timeout)
+
     def shutdown_daemon(self, *, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
         return self.request({"cmd": "shutdown"}, timeout=timeout)
 

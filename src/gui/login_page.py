@@ -5,6 +5,7 @@ import tkinter as tk
 import customtkinter as ctk
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageTk
+from gui.rtl import ArabicAwareEntryMixin, fix_arabic, has_arabic
 
 # ==============================================================================
 #  PALETTE & FONTS (Matched to GENO Dark Crimson Login Theme)
@@ -584,7 +585,15 @@ class LoginRenderer:
 
         f_font = _font("body", 11.5 * s)
         if self.error_text:
-            err_disp = self.error_text
+            err_raw = self.error_text
+            if has_arabic(err_raw):
+                try:
+                    f_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", max(9, int(round(11.5 * s))))
+                except OSError:
+                    pass
+                err_disp = fix_arabic(err_raw)
+            else:
+                err_disp = err_raw
             max_err_w = self.form_w - 4 * s
             while len(err_disp) > 8 and d.textlength(err_disp, font=f_font) > max_err_w:
                 err_disp = err_disp[:-4].rstrip() + "..."
@@ -682,7 +691,7 @@ class LoginRenderer:
 # ==============================================================================
 #  SEAMLESS PLACEHOLDER ENTRY (Sits cleanly inside glowing rounded boxes)
 # ==============================================================================
-class _CleanEntry(tk.Entry):
+class _CleanEntry(ArabicAwareEntryMixin, tk.Entry):
     def __init__(self, master, placeholder: str, is_password=False, on_focus_change=None, on_submit=None):
         super().__init__(
             master,
@@ -697,6 +706,7 @@ class _CleanEntry(tk.Entry):
         )
         self.placeholder = placeholder
         self.is_password = is_password
+        self._ar_active_fg = INPUT_FG_HEX
         self.on_focus_change = on_focus_change
         self.on_submit = on_submit
         self.showing_placeholder = True
@@ -704,8 +714,8 @@ class _CleanEntry(tk.Entry):
         self.insert(0, placeholder)
         self.bind("<FocusIn>", self._on_focus_in)
         self.bind("<FocusOut>", self._on_focus_out)
-        self.bind("<KeyPress>", self._on_key_press)
-        self.bind("<KeyRelease>", self._on_key_release)
+        self._init_arabic_entry(is_password=is_password)
+        self.bind("<KeyRelease>", self._on_key_release, add="+")
         self.bind("<Return>", lambda _e: self.on_submit() if self.on_submit else None)
 
     def _on_focus_in(self, _e=None):
@@ -715,32 +725,26 @@ class _CleanEntry(tk.Entry):
             self.on_focus_change(True)
 
     def _on_focus_out(self, _e=None):
-        if not self.get():
+        if not self.get_value():
             self._restore_placeholder()
         if self.on_focus_change:
             self.on_focus_change(False)
 
-    def _on_key_press(self, event):
-        if event.keysym in ("Tab", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Escape", "Return"):
-            return
-        if self.showing_placeholder:
-            self.showing_placeholder = False
-            self.delete(0, "end")
-            self.configure(fg=INPUT_FG_HEX, show="•" if self.is_password else "")
-
     def _on_key_release(self, _event=None):
-        if not self.showing_placeholder and self.get() == "":
+        if not self.showing_placeholder and not self.get_logical_value() and self.get() == "":
             self._restore_placeholder()
             self.icursor(0)
 
     def _restore_placeholder(self):
         self.showing_placeholder = True
+        self._logical_text = ""
+        self._ar_mode = False
         self.delete(0, "end")
-        self.configure(fg=INPUT_PH_HEX, show="")
+        self.configure(fg=INPUT_PH_HEX, show="", justify="left")
         self.insert(0, self.placeholder)
 
     def get_value(self) -> str:
-        return "" if self.showing_placeholder else self.get().strip()
+        return self.get_logical_value()
 
 
 # ==============================================================================

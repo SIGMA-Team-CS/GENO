@@ -25,6 +25,10 @@ BG_FAILED         = "#1D1012"
 BORDER_FAILED     = "#521E23"
 TEXT_FAILED       = "#FF5A5F"
 
+BG_THINKING       = "#1C170D"
+BORDER_THINKING   = "#5C4315"
+TEXT_THINKING     = "#F59E0B"
+
 BORDER_SUBTLE     = "#242429"
 BORDER_ACTIVE     = "#FF5252"
 
@@ -269,18 +273,31 @@ class HistoryBackend:
                     group_order.append(group_key)
 
                 tools_used = row.get("tools_used") or []
+                raw_reply = (row.get("ai_response") or "").strip()
+                user_req = row.get("user_request") or ""
+                is_pending = (not raw_reply) and (not tools_used)
                 any_failed = any(
                     isinstance(t, dict) and str(t.get("status", "")).lower() in ("failed", "error")
                     for t in tools_used
                 )
+                if is_pending:
+                    msg_status = "THINKING"
+                    display_reply = (
+                        "جاري التفكير وتنفيذ الطلب..."
+                        if has_arabic(user_req)
+                        else "Thinking and working on your request..."
+                    )
+                else:
+                    msg_status = "FAILED" if any_failed else "DONE"
+                    display_reply = raw_reply
                 grouped[group_key]["messages"].append(
                     {
                         "id": row.get("id"),
-                        "you_said": row.get("user_request") or "",
+                        "you_said": user_req,
                         "time": time_str,
-                        "status": "FAILED" if any_failed else "DONE",
+                        "status": msg_status,
                         "model": "GENO",
-                        "reply": row.get("ai_response") or "",
+                        "reply": display_reply,
                         "how_it_was_done": _format_tools_steps(tools_used),
                     }
                 )
@@ -1285,11 +1302,26 @@ class HistoryPage(ctk.CTkFrame):
         geno_row = tk.Frame(pair_wrap, bg=BG_PANEL, bd=0, highlightthickness=0)
         geno_row.pack(fill="x")
 
-        is_done = msg.get("status", "DONE").upper() == "DONE"
-        card_bg = BG_DONE if is_done else BG_FAILED
-        card_border = BORDER_DONE if is_done else BORDER_FAILED
-        badge_color = TEXT_DONE if is_done else TEXT_FAILED
-        status_word = "D O N E" if is_done else "F A I L E D"
+        st_upper = str(msg.get("status", "DONE") or "DONE").upper()
+        is_done = st_upper == "DONE"
+        if st_upper == "THINKING":
+            card_bg = BG_THINKING
+            card_border = BORDER_THINKING
+            badge_color = TEXT_THINKING
+            status_word = "T H I N K I N G"
+            btn_bg, btn_hover, btn_border = "#231D12", "#2F2617", "#4D3B18"
+        elif is_done:
+            card_bg = BG_DONE
+            card_border = BORDER_DONE
+            badge_color = TEXT_DONE
+            status_word = "D O N E"
+            btn_bg, btn_hover, btn_border = "#141816", "#1D2621", "#2A3E33"
+        else:
+            card_bg = BG_FAILED
+            card_border = BORDER_FAILED
+            badge_color = TEXT_FAILED
+            status_word = "F A I L E D"
+            btn_bg, btn_hover, btn_border = "#1E1416", "#2C1B1E", "#48262A"
         model_spaced = " ".join(list(msg.get("model", "GROK-4").upper()))
 
         geno_card = ctk.CTkFrame(
@@ -1377,10 +1409,10 @@ class HistoryPage(ctk.CTkFrame):
             width=126,
             height=32,
             corner_radius=16,
-            fg_color="#141816" if is_done else "#1E1416",
-            hover_color="#1D2621" if is_done else "#2C1B1E",
+            fg_color=btn_bg,
+            hover_color=btn_hover,
             border_width=1,
-            border_color="#2A3E33" if is_done else "#48262A",
+            border_color=btn_border,
             text_color=TEXT_PRIMARY,
             font=(FONT_FAMILY, 11, "bold"),
             command=_toggle_inline,
@@ -1393,10 +1425,10 @@ class HistoryPage(ctk.CTkFrame):
             width=92,
             height=32,
             corner_radius=16,
-            fg_color="#141816" if is_done else "#1E1416",
-            hover_color="#1D2621" if is_done else "#2C1B1E",
+            fg_color=btn_bg,
+            hover_color=btn_hover,
             border_width=1,
-            border_color="#2A3E33" if is_done else "#48262A",
+            border_color=btn_border,
             text_color=TEXT_PRIMARY,
             font=(FONT_FAMILY, 11, "bold"),
             command=lambda cmd=msg["you_said"]: self._handle_run_again(cmd),

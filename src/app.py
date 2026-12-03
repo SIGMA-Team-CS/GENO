@@ -333,6 +333,12 @@ def _run_config_cli(argv: list[str]) -> int:
 
     sub.add_parser("sync-url", help="Fetch the latest GAS production_url and update local database if changed")
 
+    p_deps = sub.add_parser("check-deps", help="Check optional Linux helper tools and optionally install missing ones")
+    p_deps.add_argument("--install", action="store_true", help="Install missing system tools via sudo/pkexec")
+
+    p_am = sub.add_parser("agent-mode", help="Get or set agent orchestration mode (solo | team)")
+    p_am.add_argument("mode", nargs="?", choices=["solo", "team"], help="solo (single agent) or team (LangGraph Parent 120B + 20B sub-agents)")
+
     args = parser.parse_args(argv)
     if not args.action:
         parser.print_help()
@@ -772,6 +778,41 @@ def _run_config_cli(argv: list[str]) -> int:
             else:
                 print(f"Backend URL is already up to date: {active_url}")
             return 0
+
+        if args.action == "check-deps":
+            from system_deps import get_system_deps_status, install_missing_system_deps
+
+            st = get_system_deps_status()
+            for item in st["installed"]:
+                print(f"  [OK]      {item['label']:<18} — {item['feature']}")
+            for item in st["missing"]:
+                print(f"  [MISSING] {item['label']:<18} — {item['feature']} ({item['packages']})")
+            if not st["missing"]:
+                print("All Linux system tools are installed.")
+                return 0
+            if args.install:
+                ok, msg = install_missing_system_deps(use_pkexec=False)
+                print(msg, file=sys.stdout if ok else sys.stderr)
+                return 0 if ok else 1
+            print("\nRun `geno config check-deps --install` to install missing tools.")
+            return 1
+
+        if args.action == "agent-mode":
+            if not args.mode:
+                cur = (UserPreferenceManager.get_value("agent_mode", "solo") or "solo").strip().lower()
+                desc = "Agent Team (Auto: 120B Parent + 20B Specialists)" if cur == "team" else "Solo Agent"
+                print(f"Agent mode: {cur} — {desc}")
+                return 0
+            UserPreferenceManager.set_preference("agent_mode", args.mode)
+            try:
+                from ipc import GenoIPCClient
+
+                GenoIPCClient().reload_settings({"agent_mode": args.mode})
+            except Exception:
+                pass
+            desc = "Agent Team (Auto: 120B Parent + 20B Specialists)" if args.mode == "team" else "Solo Agent"
+            print(f"Updated agent mode -> {args.mode} ({desc})")
+            return 0
     finally:
         if DatabaseManager.is_connected():
             DatabaseManager.close()
@@ -816,8 +857,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     mode.add_argument(
         "--stop-daemon",
+        "--stop",
+        dest="stop_daemon",
         action="store_true",
-        help="Stop the running Background Services Process cleanly",
+        help="Stop the running Background Services Process cleanly (with fallback kill if unresponsive)",
     )
     arg_parser.add_argument(
         "--no-daemon",
@@ -863,10 +906,88 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
 
     if args.stop_daemon:
+        import signal as _sig
+        from paths import get_daemon_pid_path, get_ipc_socket_path
+
+        stopped_any = False
         client = GenoIPCClient()
-        reply = client.shutdown_daemon()
+        reply = client.shutdown_daemon(timeout=1.5)
         if reply and reply.get("ok"):
-            print("GENO Background Service shutdown requested.")
+            stopped_any = True
+
+        # Wait up to 2.5s for graceful exit, then verify PID file + lingering daemon/tray processes
+        pid_path = get_daemon_pid_path()
+        sock_path = get_ipc_socket_path()
+        deadline = time.monotonic() + (2.5 if stopped_any else 0.0)
+        while time.monotonic() < deadline:
+            if not client.is_daemon_running(timeout=0.15) and not pid_path.exists():
+                break
+            time.sleep(0.15)
+
+        target_pids: set[int] = set()
+        if pid_path.is_file():
+            try:
+                pid_val = int(pid_path.read_text(encoding="utf-8").strip())
+                if pid_val > 1 and pid_val != os.getpid():
+                    target_pids.add(pid_val)
+            except Exception:
+                pass
+
+        try:
+            import psutil
+
+            my_uid = os.getuid() if hasattr(os, "getuid") else None
+            for proc in psutil.process_iter(["pid", "uids", "cmdline"]):
+                try:
+                    pid = int(proc.info["pid"])
+                    if pid == os.getpid():
+                        continue
+                    if my_uid is not None and proc.info.get("uids") and proc.info["uids"].real != my_uid:
+                        continue
+                    cmd = " ".join(proc.info.get("cmdline") or [])
+                    if (
+                        "src/daemon.py" in cmd
+                        or "geno-daemon" in cmd
+                        or ("main.py" in cmd and "--daemon" in cmd)
+                        or "src/gui/tray.py" in cmd
+                    ):
+                        target_pids.add(pid)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+        except Exception:
+            pass
+
+        if target_pids:
+            stopped_any = True
+            for pid in list(target_pids):
+                try:
+                    os.kill(pid, _sig.SIGTERM)
+                except OSError:
+                    target_pids.discard(pid)
+            term_deadline = time.monotonic() + 1.5
+            while target_pids and time.monotonic() < term_deadline:
+                for pid in list(target_pids):
+                    try:
+                        os.kill(pid, 0)
+                    except OSError:
+                        target_pids.discard(pid)
+                if target_pids:
+                    time.sleep(0.1)
+            for pid in list(target_pids):
+                try:
+                    os.kill(pid, _sig.SIGKILL)
+                except OSError:
+                    pass
+
+        for stale in (pid_path, sock_path):
+            try:
+                if stale.exists():
+                    stale.unlink()
+            except OSError:
+                pass
+
+        if stopped_any:
+            print("GENO Background Service stopped.")
             return 0
         print("GENO Background Service is not running.")
         return 1
@@ -896,6 +1017,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Skip heavy config/logging imports here so the GUI opens as fast as possible.
     ensure_desktop_entry(sys.executable)
     os.environ["GENO_DESKTOP_READY"] = "1"
+    # Keep XDG autostart / systemd unit synced with saved `launch_at_startup` preference
+    # (e.g. if the user enabled startup earlier or upgraded from dev/AppImage to .deb).
+    def _sync_startup_bg():
+        try:
+            from database.db_manager import DatabaseManager
+            from database.user_preference import UserPreferenceManager
+            from paths import apply_launch_at_startup
+
+            if not DatabaseManager.is_connected():
+                DatabaseManager.connect()
+            if UserPreferenceManager.get_system_setting("launch_at_startup"):
+                apply_launch_at_startup(True, app_python=sys.executable)
+        except Exception:
+            pass
+
+    import threading as _th
+    _th.Thread(target=_sync_startup_bg, name="geno-sync-startup", daemon=True).start()
     if args.no_daemon:
         os.environ["GENO_NO_AUTO_DAEMON"] = "1"
     else:

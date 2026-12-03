@@ -1,0 +1,236 @@
+"""Cross-distro Linux system dependency checker & 1-click `pkexec` installer for GENO.
+
+Works seamlessly across `.deb`, `AppImage`, and source installs on:
+- Debian / Ubuntu / Linux Mint (`apt-get`)
+- Fedora / RHEL (`dnf`)
+- Arch / Manjaro (`pacman`)
+- openSUSE (`zypper`)
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import Dict, List, Tuple
+
+
+@dataclass(frozen=True)
+class SystemDepSpec:
+    binary: str
+    label: str
+    feature: str
+    apt_pkgs: Tuple[str, ...]
+    dnf_pkgs: Tuple[str, ...]
+    pacman_pkgs: Tuple[str, ...]
+    zypper_pkgs: Tuple[str, ...]
+    session_filter: str = ""  # "", "wayland", or "x11"
+
+
+_SPECS: Tuple[SystemDepSpec, ...] = (
+    SystemDepSpec(
+        binary="tesseract",
+        label="Tesseract OCR",
+        feature="Visual screen reading (AR/EN)",
+        apt_pkgs=("tesseract-ocr", "tesseract-ocr-ara"),
+        dnf_pkgs=("tesseract", "tesseract-langpack-ara"),
+        pacman_pkgs=("tesseract", "tesseract-data-ara", "tesseract-data-eng"),
+        zypper_pkgs=("tesseract-ocr", "tesseract-ocr-traineddata-arabic"),
+    ),
+    SystemDepSpec(
+        binary="wl-copy",
+        label="wl-clipboard",
+        feature="Arabic/Unicode typing on Wayland",
+        apt_pkgs=("wl-clipboard",),
+        dnf_pkgs=("wl-clipboard",),
+        pacman_pkgs=("wl-clipboard",),
+        zypper_pkgs=("wl-clipboard",),
+        session_filter="wayland",
+    ),
+    SystemDepSpec(
+        binary="xclip",
+        label="xclip",
+        feature="Arabic/Unicode typing on X11",
+        apt_pkgs=("xclip",),
+        dnf_pkgs=("xclip",),
+        pacman_pkgs=("xclip",),
+        zypper_pkgs=("xclip",),
+        session_filter="x11",
+    ),
+    SystemDepSpec(
+        binary="playerctl",
+        label="playerctl",
+        feature="Media playback control",
+        apt_pkgs=("playerctl",),
+        dnf_pkgs=("playerctl",),
+        pacman_pkgs=("playerctl",),
+        zypper_pkgs=("playerctl",),
+    ),
+    SystemDepSpec(
+        binary="brightnessctl",
+        label="brightnessctl",
+        feature="Screen brightness control",
+        apt_pkgs=("brightnessctl",),
+        dnf_pkgs=("brightnessctl",),
+        pacman_pkgs=("brightnessctl",),
+        zypper_pkgs=("brightnessctl",),
+    ),
+    SystemDepSpec(
+        binary="notify-send",
+        label="libnotify",
+        feature="Desktop reminder notifications",
+        apt_pkgs=("libnotify-bin",),
+        dnf_pkgs=("libnotify",),
+        pacman_pkgs=("libnotify",),
+        zypper_pkgs=("libnotify-tools",),
+    ),
+    SystemDepSpec(
+        binary="gnome-screenshot",
+        label="gnome-screenshot",
+        feature="Screenshot fallback",
+        apt_pkgs=("gnome-screenshot",),
+        dnf_pkgs=("gnome-screenshot",),
+        pacman_pkgs=("gnome-screenshot",),
+        zypper_pkgs=("gnome-screenshot",),
+    ),
+)
+
+
+def _session_type() -> str:
+    st = (os.environ.get("XDG_SESSION_TYPE") or "").strip().lower()
+    if st in ("wayland", "x11"):
+        return st
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return "wayland"
+    if os.environ.get("DISPLAY"):
+        return "x11"
+    return ""
+
+
+def detect_package_manager() -> str:
+    if shutil.which("apt-get"):
+        return "apt"
+    if shutil.which("dnf"):
+        return "dnf"
+    if shutil.which("pacman"):
+        return "pacman"
+    if shutil.which("zypper"):
+        return "zypper"
+    return ""
+
+
+def _pkgs_for_pm(spec: SystemDepSpec, pm: str) -> Tuple[str, ...]:
+    if pm == "apt":
+        return spec.apt_pkgs
+    if pm == "dnf":
+        return spec.dnf_pkgs
+    if pm == "pacman":
+        return spec.pacman_pkgs
+    if pm == "zypper":
+        return spec.zypper_pkgs
+    return spec.apt_pkgs
+
+
+def get_system_deps_status() -> Dict[str, object]:
+    """Return `{installed, missing, pkg_manager, packages, install_shell_cmd}` on Linux."""
+    if sys.platform != "linux":
+        return {
+            "installed": [],
+            "missing": [],
+            "pkg_manager": "",
+            "packages": [],
+            "install_shell_cmd": "",
+        }
+
+    stype = _session_type()
+    pm = detect_package_manager()
+    installed: List[Dict[str, str]] = []
+    missing: List[Dict[str, str]] = []
+    packages: List[str] = []
+
+    for spec in _SPECS:
+        if spec.session_filter and stype and spec.session_filter != stype:
+            continue
+        if shutil.which(spec.binary):
+            installed.append({"binary": spec.binary, "label": spec.label, "feature": spec.feature})
+        else:
+            pkgs = _pkgs_for_pm(spec, pm)
+            missing.append(
+                {
+                    "binary": spec.binary,
+                    "label": spec.label,
+                    "feature": spec.feature,
+                    "packages": ", ".join(pkgs),
+                }
+            )
+            for p in pkgs:
+                if p not in packages:
+                    packages.append(p)
+
+    install_shell_cmd = ""
+    if packages:
+        pkg_str = " ".join(packages)
+        if pm == "apt":
+            install_shell_cmd = (
+                "if command -v add-apt-repository >/dev/null 2>&1; then "
+                "add-apt-repository -y universe >/dev/null 2>&1 || true; fi; "
+                f"apt-get update && apt-get install -y {pkg_str}"
+            )
+        elif pm == "dnf":
+            install_shell_cmd = f"dnf install -y {pkg_str}"
+        elif pm == "pacman":
+            install_shell_cmd = f"pacman -Sy --noconfirm {pkg_str}"
+        elif pm == "zypper":
+            install_shell_cmd = f"zypper --non-interactive install {pkg_str}"
+
+    return {
+        "installed": installed,
+        "missing": missing,
+        "pkg_manager": pm,
+        "packages": packages,
+        "install_shell_cmd": install_shell_cmd,
+    }
+
+
+def install_missing_system_deps(*, use_pkexec: bool = True, timeout: float = 300.0) -> Tuple[bool, str]:
+    """Install missing Linux helper tools using `pkexec` (GUI prompt) or `sudo` (CLI)."""
+    status = get_system_deps_status()
+    missing = status["missing"]
+    if not missing:
+        return True, "All optional Linux system tools are already installed."
+
+    shell_cmd = str(status.get("install_shell_cmd") or "").strip()
+    if not shell_cmd:
+        return False, "Unsupported Linux package manager. Please install missing tools manually."
+
+    if os.geteuid() == 0:
+        cmd = ["sh", "-c", shell_cmd]
+    elif use_pkexec and shutil.which("pkexec"):
+        cmd = ["pkexec", "sh", "-c", shell_cmd]
+    elif shutil.which("sudo"):
+        cmd = ["sudo", "sh", "-c", shell_cmd]
+    else:
+        return False, f"No pkexec/sudo available. Run manually as root: {shell_cmd}"
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, "Installation timed out. Please check your internet connection."
+    except Exception as exc:
+        return False, str(exc)
+
+    if proc.returncode == 126 or proc.returncode == 127:
+        return False, "Authentication was cancelled."
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        if "temporary failure resolving" in err.lower() or "could not resolve" in err.lower():
+            return False, "No internet connection — connect to the internet and try again."
+        return False, (err[-220:] if err else f"Installer exited with code {proc.returncode}.")
+
+    after = get_system_deps_status()
+    rem = len(after["missing"])
+    if rem == 0:
+        return True, "All missing Linux system tools installed successfully!"
+    return True, f"Installed tools ({rem} optional item(s) still unavailable in repo)."

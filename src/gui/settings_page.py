@@ -92,9 +92,12 @@ class GenoBackend:
         "speak_responses",
         "confirmation_sounds",
         "process_offline",
+        "stt_mode",
         "stt_language",
         "whisper_offline_installed",
         "launch_at_startup",
+        "agent_mode",
+        "subagent_model",
         "ai_mode",
         "plan",
         "subscription_ends_at",
@@ -115,7 +118,9 @@ class GenoBackend:
 
     def __init__(self):
         self._debounce_timers: dict[str, threading.Timer] = {}
+        self._pending_debounced: dict[str, object] = {}
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self.state = self.load_settings()
 
     def load_settings(self) -> dict:
@@ -140,10 +145,13 @@ class GenoBackend:
             "speak_responses": True,        # Enable/disable TTS playback
             "confirmation_sounds": True,    # Start/stop listening chimes
             "process_offline": False,
+            "stt_mode": "subscription",     # subscription (Membership) | cloud | local
             "stt_language": "auto",         # auto | en | ar
             "whisper_offline_installed": False,
-            "launch_at_startup": False,     # Auto-start GENO daemon on boot/login
-            "ai_mode": "provider",          # provider | subscription | local
+            "launch_at_startup": False,     # Auto-start GENO on boot/login
+            "agent_mode": "solo",           # solo | team (LangGraph Parent 120B + 20B sub-agents)
+            "subagent_model": "",           # Optional override (defaults to openai/gpt-oss-20b on Groq)
+            "ai_mode": "subscription",      # subscription (Membership) | provider | local
             "plan": "free_plan",            # free_plan | echo_plan
             "subscription_ends_at": "",
             "selected_provider": default_provider.name,
@@ -241,8 +249,24 @@ class GenoBackend:
             default_state["selected_provider"] = default_provider.name
         if default_state.get("stt_provider") not in STT_PROVIDER_BY_NAME:
             default_state["stt_provider"] = default_stt_provider.name
+        raw_vs = str(default_state.get("voice_style") or "Calm").strip().title()
+        default_state["voice_style"] = raw_vs if raw_vs in ("Calm", "Clear", "Warm") else "Calm"
+        try:
+            default_state["speaking_speed"] = max(0, min(100, int(round(float(default_state.get("speaking_speed", 45))))))
+        except (TypeError, ValueError):
+            default_state["speaking_speed"] = 45
+        try:
+            default_state["volume"] = max(0, min(100, int(round(float(default_state.get("volume", 70))))))
+        except (TypeError, ValueError):
+            default_state["volume"] = 70
         if default_state.get("ai_mode") not in ("provider", "subscription", "local"):
-            default_state["ai_mode"] = "provider"
+            default_state["ai_mode"] = "subscription"
+        if default_state.get("stt_mode") not in ("subscription", "cloud", "local"):
+            default_state["stt_mode"] = (
+                "local"
+                if (default_state.get("process_offline") and default_state.get("whisper_offline_installed"))
+                else "subscription"
+            )
 
         # 3. Hydrate API keys strictly from OS Keyring into in-memory state only
         for p in PROVIDERS:
@@ -267,71 +291,126 @@ class GenoBackend:
 
     def _persist_json(self):
         """Write ONLY non-secret UI preferences to JSON (never API keys!)."""
-        try:
-            from secrets_store import scrub_provider_configs_dict
+        with self._io_lock:
+            try:
+                from secrets_store import scrub_provider_configs_dict
 
-            os.makedirs(os.path.dirname(self.CONFIG_FILE), exist_ok=True)
-            safe_state = {
-                k: v for k, v in self.state.items()
-                if k not in ("llm_api_key", "stt_api_key", "mcp_api_key", "provider_configs", "stt_provider_configs")
-            }
-            safe_state["provider_configs"] = scrub_provider_configs_dict(
-                self.state.get("provider_configs", {})
-            )
-            safe_state["stt_provider_configs"] = scrub_provider_configs_dict(
-                self.state.get("stt_provider_configs", {})
-            )
-            with open(self.CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(safe_state, f, indent=2)
-        except Exception:
-            pass
+                os.makedirs(os.path.dirname(self.CONFIG_FILE), exist_ok=True)
+                safe_state = {
+                    k: v for k, v in dict(self.state).items()
+                    if k not in ("llm_api_key", "stt_api_key", "mcp_api_key", "provider_configs", "stt_provider_configs")
+                }
+                safe_state["provider_configs"] = scrub_provider_configs_dict(
+                    self.state.get("provider_configs", {})
+                )
+                safe_state["stt_provider_configs"] = scrub_provider_configs_dict(
+                    self.state.get("stt_provider_configs", {})
+                )
+                tmp_path = f"{self.CONFIG_FILE}.tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(safe_state, f, indent=2)
+                os.replace(tmp_path, self.CONFIG_FILE)
+            except Exception:
+                pass
 
-    def _commit_setting_worker(self, key: str, value) -> None:
-        """Persist validated system setting to SQLite `preferences`, apply OS hook, and notify daemon."""
-        try:
-            from database.db_manager import DatabaseManager
-            from database.user_preference import UserPreferenceManager
+    def _commit_settings_batch_worker(self, updates: dict) -> None:
+        """Persist one or more validated system settings cleanly to SQLite, JSON, and daemon IPC."""
+        if not updates:
+            return
+        with self._io_lock:
+            try:
+                from database.db_manager import DatabaseManager
+                from database.user_preference import UserPreferenceManager
 
-            if not DatabaseManager.is_connected():
-                DatabaseManager.connect()
-            UserPreferenceManager.update_preference(key, value)
-            if key == "plan":
-                plan_display = "Echo" if value == "echo_plan" else "Free"
-                UserPreferenceManager.update_preference("subscription_plan", plan_display)
-        except Exception:
-            pass
+                if not DatabaseManager.is_connected():
+                    DatabaseManager.connect()
+                for key, value in updates.items():
+                    UserPreferenceManager.update_preference(key, value)
+                    if key == "plan":
+                        plan_display = "Echo" if value == "echo_plan" else "Free"
+                        UserPreferenceManager.update_preference("subscription_plan", plan_display)
+            except Exception:
+                pass
 
-        if key == "launch_at_startup":
+        if "launch_at_startup" in updates:
             try:
                 from paths import apply_launch_at_startup
-                apply_launch_at_startup(bool(value), app_python=sys.executable)
+                apply_launch_at_startup(bool(updates["launch_at_startup"]), app_python=sys.executable)
             except Exception:
                 pass
 
         try:
             from ipc import GenoIPCClient
-            GenoIPCClient().reload_settings({key: value})
+            GenoIPCClient().reload_settings(dict(updates))
         except Exception:
             pass
 
         self._persist_json()
 
-    def update_setting(self, key: str, value):
+    def _commit_setting_worker(self, key: str, value) -> None:
+        """Persist validated system setting to SQLite `preferences`, apply OS hook, and notify daemon."""
+        with self._lock:
+            self._pending_debounced.pop(key, None)
+        self._commit_settings_batch_worker({key: value})
+
+    def update_settings_batch(self, updates: dict, *, sync: bool = False) -> None:
+        """Update and persist multiple related settings together (zero concurrent DB lock races)."""
+        normalized: dict = {}
+        for k, v in (updates or {}).items():
+            ck = "launch_at_startup" if k == "launch_at_login" else k
+            self.state[ck] = v
+            normalized[ck] = v
+        if not normalized:
+            return
+        with self._lock:
+            for ck in normalized:
+                old = self._debounce_timers.pop(ck, None)
+                if old is not None:
+                    old.cancel()
+                self._pending_debounced.pop(ck, None)
+        if sync:
+            self._commit_settings_batch_worker(normalized)
+        else:
+            threading.Thread(
+                target=self._commit_settings_batch_worker,
+                args=(normalized,),
+                name="geno-settings-batch",
+                daemon=True,
+            ).start()
+
+    def flush_pending(self) -> None:
+        """Synchronously commit any pending debounced slider values (e.g. on page close/exit)."""
+        with self._lock:
+            for t in self._debounce_timers.values():
+                t.cancel()
+            self._debounce_timers.clear()
+            pending = dict(self._pending_debounced)
+            self._pending_debounced.clear()
+        if pending:
+            self._commit_settings_batch_worker(pending)
+
+    def update_setting(self, key: str, value, *, immediate: bool = False):
         if key == "launch_at_login":
             key = "launch_at_startup"
         self.state[key] = value
 
-        # Debounce rapid slider drags so SQLite & IPC aren't flooded
-        if key in ("speaking_speed", "volume"):
+        # Debounce rapid slider drags so SQLite & IPC aren't flooded (flushed on mouse release & close)
+        if key in ("speaking_speed", "volume") and not immediate:
             with self._lock:
                 old = self._debounce_timers.get(key)
                 if old is not None:
                     old.cancel()
+                self._pending_debounced[key] = value
                 t = threading.Timer(0.15, self._commit_setting_worker, args=(key, value))
                 t.daemon = True
                 self._debounce_timers[key] = t
                 t.start()
         else:
+            with self._lock:
+                old = self._debounce_timers.pop(key, None)
+                if old is not None:
+                    old.cancel()
+                self._pending_debounced.pop(key, None)
             threading.Thread(
                 target=self._commit_setting_worker,
                 args=(key, value),
@@ -454,6 +533,8 @@ class GenoBackend:
 
         if "stt_provider_configs" not in self.state or not isinstance(self.state["stt_provider_configs"], dict):
             self.state["stt_provider_configs"] = {}
+        self.state["stt_mode"] = "cloud"
+        self.state["process_offline"] = False
         self.state["stt_provider"] = spec.name
         self.state["stt_model"] = clean_model
         self.state["stt_api_key"] = clean_key
@@ -476,6 +557,8 @@ class GenoBackend:
 
                 if not DatabaseManager.is_connected():
                     DatabaseManager.connect()
+                UserPreferenceManager.update_preference("stt_mode", "cloud")
+                UserPreferenceManager.update_preference("process_offline", False)
                 UserPreferenceManager.update_preference("stt_provider", spec.name)
                 UserPreferenceManager.update_preference("stt_model", clean_model)
                 UserPreferenceManager.update_preference("stt_api_key", key_marker)
@@ -487,6 +570,8 @@ class GenoBackend:
 
                 GenoIPCClient().reload_settings(
                     {
+                        "stt_mode": "cloud",
+                        "process_offline": False,
                         "stt_provider": spec.name,
                         "stt_model": clean_model,
                     }
@@ -644,8 +729,23 @@ def load_geno_logo_frames(path="pic2a", base_size=90, steps=20, min_scale=0.92, 
     ]
 
     img_path = None
+    try:
+        from paths import get_asset_path as _get_asset_path
+    except Exception:
+        _get_asset_path = None
+
     for name in candidates:
-        full = name if os.path.isabs(name) else os.path.join(_CURRENT_DIR, name)
+        if os.path.isabs(name):
+            if os.path.exists(name):
+                img_path = name
+                break
+            continue
+        if _get_asset_path is not None:
+            asset_cand = str(_get_asset_path(name))
+            if os.path.exists(asset_cand):
+                img_path = asset_cand
+                break
+        full = os.path.join(_CURRENT_DIR, name)
         if os.path.exists(full):
             img_path = full
             break
@@ -980,8 +1080,8 @@ class GenoOrbCanvas(tk.Canvas):
     def __init__(self, master, plan_text="free_plan", on_click=None, logo_path="icons/logo.png"):
         super().__init__(
             master,
-            width=218,
-            height=300,
+            width=236,
+            height=312,
             bg=BG_MAIN,
             highlightthickness=0,
             bd=0,
@@ -998,14 +1098,14 @@ class GenoOrbCanvas(tk.Canvas):
         self._alive = True
         self._anim_job = None
 
-        self.cx, self.cy = 90, 150
-        self.r_outer = 74
-        self.r_inner = 65
-        self.node_x = 206
-        self.node_ys = [52, 150, 248]
+        self.cx, self.cy = 104, 156
+        self.r_outer = 88
+        self.r_inner = 78
+        self.node_x = 224
+        self.node_ys = [54, 156, 258]
 
         self.logo_frames = load_geno_logo_frames(
-            logo_path, base_size=82, steps=20, min_scale=0.92, max_scale=1.07, master=self
+            logo_path, base_size=96, steps=20, min_scale=0.92, max_scale=1.07, master=self
         )
 
         self.bind("<Motion>", self._on_motion)
@@ -1153,21 +1253,21 @@ class GenoOrbCanvas(tk.Canvas):
         # 4) Center Pulsing GENO Logo
         breathe = 0.5 + 0.5 * math.sin(self.breathe_t)
         if self.logo_frames:
-            glow_r = 32 + breathe * 10
+            glow_r = 38 + breathe * 11
             self.create_oval(
-                cx - glow_r, (cy - 12) - glow_r,
-                cx + glow_r, (cy - 12) + glow_r,
+                cx - glow_r, (cy - 14) - glow_r,
+                cx + glow_r, (cy - 14) + glow_r,
                 fill="#220B0C", outline="",
             )
             idx = int(round(breathe * (len(self.logo_frames) - 1)))
-            self.create_image(cx, cy - 12, image=self.logo_frames[idx])
+            self.create_image(cx, cy - 14, image=self.logo_frames[idx])
         else:
             self._draw_fallback_logo()
 
         # 5) Plan Pill Badge inside Orb ("free_plan" / "echo_plan")
-        self._draw_rounded_pill(cx - 43, cy + 35, cx + 43, cy + 57, 9, fill="#2A1213")
+        self._draw_rounded_pill(cx - 46, cy + 43, cx + 46, cy + 65, 9, fill="#2A1213")
         self.create_text(
-            cx, cy + 46,
+            cx, cy + 54,
             text=self.plan_text,
             fill="#FF5E5E",
             font=(FONT_MONO, 9, "bold"),
@@ -1180,12 +1280,14 @@ class GenoOrbCanvas(tk.Canvas):
         self.create_oval(ox - 6,  oy - 6,  ox + 6,  oy + 6,  fill="#A83232", outline="")
         self.create_oval(ox - 3.5, oy - 3.5, ox + 3.5, oy + 3.5, fill="#FF6666", outline="")
 
-        # Advance counters
-        self.angle = (self.angle + 0.038) % (2 * math.pi)
-        self.pulse_t = (self.pulse_t + 0.018) % 1.0
-        self.breathe_t = (self.breathe_t + (0.11 if self.hovering else 0.065)) % (2 * math.pi)
+        # Advance counters (20 FPS active / 12.5 FPS idle to keep XWayland & GNOME Shell light)
+        dt_ms = 50 if (self.hovering or self.expanded) else 80
+        scale = dt_ms / 25.0
+        self.angle = (self.angle + 0.038 * scale) % (2 * math.pi)
+        self.pulse_t = (self.pulse_t + 0.018 * scale) % 1.0
+        self.breathe_t = (self.breathe_t + (0.11 if self.hovering else 0.065) * scale) % (2 * math.pi)
 
-        self._anim_job = self.after(25, self._animate)
+        self._anim_job = self.after(dt_ms, self._animate)
 
 
 # ==============================================================================
@@ -1195,14 +1297,14 @@ class BezierConnectorCanvas(tk.Canvas):
     def __init__(self, master):
         super().__init__(
             master,
-            width=36,
-            height=300,
+            width=30,
+            height=312,
             bg=BG_MAIN,
             highlightthickness=0,
             bd=0,
         )
-        self.source_ys = [52, 150, 248]
-        self.target_y = 150
+        self.source_ys = [54, 156, 258]
+        self.target_y = 156
         self.active_idx = None
         self.progress = 0.0
         self._job = None
@@ -1236,9 +1338,9 @@ class BezierConnectorCanvas(tk.Canvas):
         y0 = self.source_ys[self.active_idx]
         y1 = self.target_y
         p0 = (0, y0)
-        p1 = (16, y0)
-        p2 = (20, y1)
-        p3 = (36, y1)
+        p1 = (13, y0)
+        p2 = (17, y1)
+        p3 = (30, y1)
 
         steps = max(2, int(28 * self.progress))
         coords = []
@@ -1303,6 +1405,7 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._llm_cancel_event = None
         self._local_watchdog_job = None
         self._local_refresh_inflight = False
+        self._last_local_refresh_ts = 0.0
         self._last_whisper_ui_sig = None
         self._last_llm_ui_sig = None
         self.upgrade_overlay = None
@@ -1312,6 +1415,27 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._toggle_wrap_labels = []
         self.mcp_inner_entries = set()
         self._mcp_click_bound = False
+        self._hub_in_use_badges = {}
+        self._speech_editing = False
+        self._speech_cards_refs = None
+        self._speech_detail_slot = None
+        self._speech_detail_sig = None
+        self._subagent_tracks_model = True
+        init_stt_mode = str(self.backend.state.get("stt_mode") or "subscription").strip().lower()
+        if init_stt_mode not in ("subscription", "cloud", "local"):
+            init_stt_mode = (
+                "local"
+                if (
+                    self.backend.state.get("process_offline", False)
+                    and self.backend.state.get("whisper_offline_installed", False)
+                )
+                else "subscription"
+            )
+        self._speech_mode = init_stt_mode
+        self._wiz_step = 0
+        cur_p = self.backend.state.get("selected_provider", PROVIDER_NAMES[0])
+        has_saved_llm = bool((self.backend.state.get("provider_configs", {}).get(cur_p) or {}).get("api_key"))
+        self._wiz_view = "summary" if has_saved_llm else "steps"
 
         # Responsive Scrollable Area
         self.scroll = ctk.CTkScrollableFrame(
@@ -1325,13 +1449,15 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._bind_linux_scroll()
 
         self.content = ctk.CTkFrame(self.scroll, fg_color="transparent")
-        self.content.pack(fill="both", expand=True, padx=24, pady=20)
+        self.content.pack(fill="both", expand=True, padx=20, pady=18)
 
         self._build_header()
+        self._build_speech_processing_card()
         self._build_top_cards()
         self._build_interactive_hub()
         self._build_mcp_section()
-        self._refresh_local_status_async(force_redraw=True)
+        self._last_whisper_ui_sig = self._current_whisper_ui_sig()
+        self._refresh_local_status_async(force_redraw=False)
         self._schedule_local_status_watchdog()
         self.bind("<Map>", lambda _e: self._refresh_local_status_async(), add="+")
         try:
@@ -1408,8 +1534,16 @@ class GenoSettingsPage(ctk.CTkFrame):
                 self.membership_upgrade_btn.pack_forget()
             elif not self.membership_upgrade_btn.winfo_ismapped():
                 self.membership_upgrade_btn.pack(side="left")
+        if hasattr(self, "_speech_detail_slot"):
+            self._render_offline_voice_row(force=True)
 
     def destroy(self):
+        # Flush any pending debounced voice slider saves immediately before closing
+        try:
+            if hasattr(self, "backend") and hasattr(self.backend, "flush_pending"):
+                self.backend.flush_pending()
+        except Exception:
+            pass
         # Signal any active local model download to pause cleanly (resumable on next launch)
         if getattr(self, "_whisper_cancel_event", None) is not None:
             self._whisper_cancel_event.set()
@@ -1477,40 +1611,265 @@ class GenoSettingsPage(ctk.CTkFrame):
             text_color=TEXT_SECONDARY,
         ).pack(anchor="w")
 
+    # ==========================================================================
+    #  REUSABLE RADIO CHOICE CARD (matches `.choice` / `.choice.on` design)
+    # ==========================================================================
+    def _make_choice_card(self, parent, *, icon_char: str, title: str, desc: str, hint: str, selected: bool, on_click):
+        card = ctk.CTkFrame(
+            parent,
+            fg_color="#1A0F0F" if selected else "#0D0E10",
+            border_width=1.2 if selected else 1,
+            border_color=ACCENT_RED if selected else BORDER_SUBTLE,
+            corner_radius=12,
+            cursor="hand2",
+        )
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=14, pady=12)
+        inner.grid_columnconfigure(0, weight=0)
+        inner.grid_columnconfigure(1, weight=1)
+        inner.grid_columnconfigure(2, weight=0)
+
+        ico_lbl = ctk.CTkLabel(
+            inner,
+            text=icon_char,
+            font=(FONT_FAMILY, 16),
+            text_color="#FF6A63" if selected else TEXT_SECONDARY,
+            width=26,
+        )
+        ico_lbl.grid(row=0, column=0, sticky="nw", padx=(0, 10), pady=(1, 0))
+
+        txt = ctk.CTkFrame(inner, fg_color="transparent")
+        txt.grid(row=0, column=1, sticky="ew")
+        t_lbl = ctk.CTkLabel(
+            txt,
+            text=title,
+            font=(FONT_FAMILY, 13, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        )
+        t_lbl.pack(anchor="w")
+        d_lbl = ctk.CTkLabel(
+            txt,
+            text=desc,
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            justify="left",
+            wraplength=170,
+        )
+        d_lbl.pack(anchor="w", pady=(2, 4))
+        h_lbl = ctk.CTkLabel(
+            txt,
+            text=hint,
+            font=(FONT_FAMILY, 10),
+            text_color="#777780",
+            anchor="w",
+            justify="left",
+            wraplength=170,
+        )
+        h_lbl.pack(anchor="w")
+
+        dot = ctk.CTkFrame(
+            inner,
+            width=20,
+            height=20,
+            corner_radius=10,
+            fg_color="#102117" if selected else "transparent",
+            border_width=1.5,
+            border_color=TEXT_GREEN if selected else "#5A5B62",
+        )
+        dot.grid(row=0, column=2, sticky="ne", padx=(10, 0), pady=(2, 0))
+        dot.pack_propagate(False)
+        dot_lbl = ctk.CTkLabel(
+            dot,
+            text="✓" if selected else "",
+            font=(FONT_FAMILY, 10, "bold"),
+            text_color=TEXT_GREEN,
+        )
+        dot_lbl.place(relx=0.5, rely=0.5, anchor="center")
+
+        state = {"selected": bool(selected)}
+
+        def _set_selected(is_sel: bool):
+            state["selected"] = bool(is_sel)
+            try:
+                card.configure(
+                    fg_color="#1A0F0F" if state["selected"] else "#0D0E10",
+                    border_width=1.2 if state["selected"] else 1,
+                    border_color=ACCENT_RED if state["selected"] else BORDER_SUBTLE,
+                )
+                ico_lbl.configure(text_color="#FF6A63" if state["selected"] else TEXT_SECONDARY)
+                dot.configure(
+                    fg_color="#102117" if state["selected"] else "transparent",
+                    border_color=TEXT_GREEN if state["selected"] else "#5A5B62",
+                )
+                dot_lbl.configure(text="✓" if state["selected"] else "")
+            except Exception:
+                pass
+
+        card.set_selected = _set_selected
+
+        _last_wrap = {"w": 0}
+
+        def _sync_wrap(ev, dl=d_lbl, hl=h_lbl):
+            w = max(140, ev.width - 102)
+            # Guard against <Configure> -> wraplength -> <Configure> infinite geometry storm!
+            if abs(w - _last_wrap["w"]) < 8:
+                return
+            _last_wrap["w"] = w
+            try:
+                dl.configure(wraplength=w)
+                hl.configure(wraplength=w)
+            except Exception:
+                pass
+
+        card.bind("<Configure>", _sync_wrap, add="+")
+
+        def _handle_click(_e=None):
+            on_click()
+
+        def _on_enter(_e=None):
+            if not state["selected"]:
+                card.configure(border_color="#5A3A39")
+
+        def _on_leave(_e=None):
+            if not state["selected"]:
+                card.configure(border_color=BORDER_SUBTLE)
+
+        for w in (card, inner, ico_lbl, txt, t_lbl, d_lbl, h_lbl, dot, dot_lbl):
+            w.bind("<Button-1>", _handle_click)
+            w.bind("<Enter>", _on_enter)
+            w.bind("<Leave>", _on_leave)
+
+        return card
+
+    # ==========================================================================
+    #  SECTION 1A: VOICE PROCESSING CARD (Membership vs Cloud vs On this device)
+    # ==========================================================================
+    def _build_speech_processing_card(self):
+        self._speech_card = self._make_card(self.content)
+        self._speech_card.pack(fill="x", pady=(0, 16))
+        self._card_section_label(self._speech_card, "V O I C E   P R O C E S S I N G")
+
+        ctk.CTkLabel(
+            self._speech_card,
+            text="How would you like to process your voice?",
+            font=(FONT_FAMILY, 12),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        ).pack(anchor="w", padx=18, pady=(0, 10))
+
+        self._offline_voice_slot = ctk.CTkFrame(self._speech_card, fg_color="transparent")
+        self._offline_voice_slot.pack(fill="x", padx=16, pady=(0, 16))
+
+        # Build the 3 persistent radio choice cards ONCE (updated in-place, never destroyed on click!)
+        choices = ctk.CTkFrame(self._offline_voice_slot, fg_color="transparent")
+        choices.pack(fill="x")
+        choices.grid_columnconfigure(0, weight=1, uniform="speech_ch")
+        choices.grid_columnconfigure(1, weight=1, uniform="speech_ch")
+        choices.grid_columnconfigure(2, weight=1, uniform="speech_ch")
+
+        cur_mode = self._speech_mode
+        c_member = self._make_choice_card(
+            choices,
+            icon_char="👑",
+            title="Membership",
+            desc="Use your GENO plan for accurate cloud speech recognition.",
+            hint="Included with GENO Free & Echo. No API key needed.",
+            selected=(cur_mode == "subscription"),
+            on_click=lambda: self._select_speech_mode("subscription"),
+        )
+        c_member.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+
+        c_cloud = self._make_choice_card(
+            choices,
+            icon_char="☁",
+            title="In the cloud",
+            desc="Connect your own speech provider (Groq, OpenAI, Deepgram).",
+            hint="Fast and accurate. Needs internet and an API key.",
+            selected=(cur_mode == "cloud"),
+            on_click=lambda: self._select_speech_mode("cloud"),
+        )
+        c_cloud.grid(row=0, column=1, sticky="nsew", padx=6)
+
+        c_local = self._make_choice_card(
+            choices,
+            icon_char="🔒",
+            title="On this device",
+            desc="Your voice becomes text locally. Nothing leaves this device.",
+            hint="Private and works without internet.",
+            selected=(cur_mode == "local"),
+            on_click=lambda: self._select_speech_mode("local"),
+        )
+        c_local.grid(row=0, column=2, sticky="nsew", padx=(6, 0))
+        self._speech_cards_refs = {
+            "subscription": c_member,
+            "cloud": c_cloud,
+            "local": c_local,
+        }
+
+        tk.Frame(self._offline_voice_slot, height=1, bg="#2A2A30", bd=0, highlightthickness=0).pack(
+            fill="x", pady=(12, 10)
+        )
+        self._speech_detail_slot = ctk.CTkFrame(self._offline_voice_slot, fg_color="transparent")
+        self._speech_detail_slot.pack(fill="x")
+        self._speech_detail_sig = None
+        self._render_offline_voice_row(force=True)
+
+    def _select_speech_mode(self, mode: str):
+        clean = (mode or "subscription").strip().lower()
+        if clean not in ("subscription", "cloud", "local"):
+            clean = "subscription"
+        if clean == self._speech_mode and self.backend.state.get("stt_mode") == clean:
+            return
+        self._speech_mode = clean
+        whisper_ok = bool(self.backend.state.get("whisper_offline_installed", False))
+        self.backend.update_setting("stt_mode", clean)
+        if clean == "local":
+            if whisper_ok:
+                self.backend.update_setting("process_offline", True)
+                self.show_toast("Voice processing: On this device (Whisper Turbo)", accent=TEXT_GREEN, duration_ms=2200)
+            else:
+                self.backend.update_setting("process_offline", False)
+        elif clean == "subscription":
+            self.backend.update_setting("process_offline", False)
+            plan_lbl = "GENO Echo" if self.backend.state.get("plan") == "echo_plan" else "GENO Free"
+            self.show_toast(f"Voice processing: Membership ({plan_lbl})", accent=TEXT_GREEN, duration_ms=2200)
+        else:
+            self.backend.update_setting("process_offline", False)
+            self.show_toast("Voice processing: In the cloud", accent=TEXT_GREEN, duration_ms=2200)
+        self._render_offline_voice_row(force=True)
+
     def _build_top_cards(self):
-        row = ctk.CTkFrame(self.content, fg_color="transparent")
-        row.pack(fill="x", pady=(0, 32))
+        # 3-column balanced row: VOICE | LISTENING | SYSTEM (zero wasted vertical space)
+        grid = ctk.CTkFrame(self.content, fg_color="transparent")
+        grid.pack(fill="x", pady=(0, 20))
         for col in range(3):
-            row.grid_columnconfigure(col, weight=1, uniform="top_cards")
+            grid.grid_columnconfigure(col, weight=1, uniform="top3")
 
         # --- CARD 1: VOICE ---
-        voice_card = self._make_card(row)
-        voice_card.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        voice_card = self._make_card(grid)
+        voice_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         self._card_section_label(voice_card, "V O I C E")
 
-        cur_style = self.backend.state["voice_style"]
-        preset_chk = VOICE_STYLE_PRESETS.get(cur_style)
-        if preset_chk and (
-            int(self.backend.state["speaking_speed"]) != preset_chk["speaking_speed"]
-            or int(self.backend.state["volume"]) != preset_chk["volume"]
-        ):
-            initial_seg = None
-        else:
-            initial_seg = cur_style
+        cur_style = str(self.backend.state.get("voice_style") or "Calm").strip().title()
+        if cur_style not in ("Calm", "Clear", "Warm"):
+            cur_style = "Calm"
 
         self.voice_seg = VoiceSegmentedControl(
             voice_card,
             values=["Calm", "Clear", "Warm"],
-            initial=initial_seg,
+            initial=cur_style,
             command=self._on_voice_style_selected,
         )
-        self.voice_seg.pack(fill="x", padx=16, pady=(10, 18))
+        self.voice_seg.pack(fill="x", padx=14, pady=(10, 18))
 
         self._make_slider_row(
             voice_card,
             label="Speaking speed",
             key="speaking_speed",
             initial=self.backend.state["speaking_speed"],
+            bottom_pad=18,
         )
         self._make_slider_row(
             voice_card,
@@ -1521,13 +1880,13 @@ class GenoSettingsPage(ctk.CTkFrame):
         )
 
         # --- CARD 2: LISTENING ---
-        listen_card = self._make_card(row)
+        listen_card = self._make_card(grid)
         listen_card.grid(row=0, column=1, sticky="nsew", padx=6)
         self._card_section_label(listen_card, "L I S T E N I N G")
 
         self._make_toggle_row(
             listen_card,
-            title='Open on wake word “GENO”',
+            title='Wake word “GENO”',
             subtitle="Off: record directly as soon as you speak",
             key="wake_word",
             divider=True,
@@ -1548,14 +1907,9 @@ class GenoSettingsPage(ctk.CTkFrame):
         )
 
         # --- CARD 3: SYSTEM ---
-        sys_card = self._make_card(row)
-        sys_card.grid(row=0, column=2, sticky="nsew", padx=(10, 0))
+        sys_card = self._make_card(grid)
+        sys_card.grid(row=0, column=2, sticky="nsew", padx=(6, 0))
         self._card_section_label(sys_card, "S Y S T E M")
-
-        self._offline_voice_slot = ctk.CTkFrame(sys_card, fg_color="transparent")
-        self._offline_voice_slot.pack(fill="x")
-        self._render_offline_voice_row()
-        tk.Frame(sys_card, height=1, bg="#2A2A30", bd=0, highlightthickness=0).pack(fill="x", padx=16, pady=2)
 
         self._make_toggle_row(
             sys_card,
@@ -1565,7 +1919,7 @@ class GenoSettingsPage(ctk.CTkFrame):
             divider=True,
         )
 
-        # Voice recognition language switch: Auto (AR & EN) | EN | AR
+        # Voice recognition language switch: Auto | EN | AR with live dynamic hint
         lang_hdr = ctk.CTkFrame(sys_card, fg_color="transparent")
         lang_hdr.pack(fill="x", padx=16, pady=(10, 4))
         ctk.CTkLabel(
@@ -1575,24 +1929,32 @@ class GenoSettingsPage(ctk.CTkFrame):
             text_color=TEXT_PRIMARY,
             anchor="w",
         ).pack(anchor="w")
-        ctk.CTkLabel(
-            lang_hdr,
-            text="Auto detects Arabic & English",
-            font=(FONT_FAMILY, 10.5),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-        ).pack(anchor="w", pady=(1, 4))
 
         _lang_to_label = {"auto": "Auto", "en": "EN", "ar": "AR"}
         _label_to_lang = {"Auto": "auto", "EN": "en", "AR": "ar"}
+        _lang_hints = {
+            "Auto": "Auto detects Arabic & English",
+            "EN": "Listens for English",
+            "AR": "Listens for Arabic",
+        }
         cur_stt_lang = str(self.backend.state.get("stt_language") or "auto").strip().lower()
         init_lang_lbl = _lang_to_label.get(cur_stt_lang, "Auto")
+
+        self._lang_hint_lbl = ctk.CTkLabel(
+            lang_hdr,
+            text=_lang_hints.get(init_lang_lbl, "Auto detects Arabic & English"),
+            font=(FONT_FAMILY, 10.5),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self._lang_hint_lbl.pack(anchor="w", pady=(1, 4))
 
         def _on_stt_lang_change(lbl_val: str):
             code = _label_to_lang.get(lbl_val, "auto")
             self.backend.update_setting("stt_language", code)
-            desc_map = {"auto": "Auto (Arabic & English)", "en": "English only", "ar": "Arabic only"}
-            self.show_toast(f"Voice language: {desc_map.get(code, code)}", accent=TEXT_GREEN, duration_ms=2200)
+            if self._lang_hint_lbl.winfo_exists():
+                self._lang_hint_lbl.configure(text=_lang_hints.get(lbl_val, ""))
+            self.show_toast(f"Voice language: {_lang_hints.get(lbl_val, lbl_val)}", accent=TEXT_GREEN, duration_ms=2200)
 
         self.stt_lang_seg = VoiceSegmentedControl(
             sys_card,
@@ -1600,7 +1962,103 @@ class GenoSettingsPage(ctk.CTkFrame):
             initial=init_lang_lbl,
             command=_on_stt_lang_change,
         )
-        self.stt_lang_seg.pack(fill="x", padx=16, pady=(4, 16))
+        self.stt_lang_seg.pack(fill="x", padx=14, pady=(4, 14))
+
+        self._sys_deps_slot = ctk.CTkFrame(sys_card, fg_color="transparent", height=0)
+        self._sys_deps_installing = False
+        self._render_system_deps_row()
+
+    def _render_system_deps_row(self):
+        """Show a compact 1-click `Install` row in Card 3 ONLY when Linux helper tools are missing."""
+        slot = getattr(self, "_sys_deps_slot", None)
+        if slot is None or not slot.winfo_exists():
+            return
+        for w in slot.winfo_children():
+            w.destroy()
+        try:
+            from system_deps import get_system_deps_status
+
+            st = get_system_deps_status()
+            missing = st.get("missing") or []
+        except Exception:
+            missing = []
+        if not missing:
+            # Unpack completely so an empty CTkFrame never reserves its 200px default height!
+            slot.pack_forget()
+            return
+        if not slot.winfo_manager():
+            slot.pack(fill="x")
+
+        tk.Frame(slot, height=1, bg="#2A2A30", bd=0, highlightthickness=0).pack(fill="x", padx=16, pady=2)
+        row = ctk.CTkFrame(slot, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(10, 14))
+        row.grid_columnconfigure(0, weight=1)
+        row.grid_columnconfigure(1, weight=0)
+
+        names = ", ".join(m["label"] for m in missing[:3])
+        if len(missing) > 3:
+            names += f" +{len(missing) - 3}"
+
+        txt = ctk.CTkFrame(row, fg_color="transparent")
+        txt.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ctk.CTkLabel(
+            txt,
+            text=f"System tools ({len(missing)} missing)",
+            font=(FONT_FAMILY, 11.5, "bold"),
+            text_color="#F59E0B",
+            anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            txt,
+            text=names,
+            font=(FONT_FAMILY, 10),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            wraplength=150,
+            justify="left",
+        ).pack(anchor="w", pady=(1, 0))
+
+        btn_txt = "Installing..." if self._sys_deps_installing else "Install"
+        btn = ctk.CTkButton(
+            row,
+            text=btn_txt,
+            width=76,
+            height=30,
+            corner_radius=12,
+            fg_color="#2A1F0D" if not self._sys_deps_installing else "#26262C",
+            hover_color="#3B2B11",
+            border_width=1,
+            border_color="#F59E0B",
+            text_color="#FBBF24",
+            font=(FONT_FAMILY, 11, "bold"),
+            state="disabled" if self._sys_deps_installing else "normal",
+            command=self._install_missing_sys_deps,
+        )
+        btn.grid(row=0, column=1, sticky="e")
+
+    def _install_missing_sys_deps(self):
+        if self._sys_deps_installing:
+            return
+        self._sys_deps_installing = True
+        self._render_system_deps_row()
+        self.show_toast("Installing missing Linux tools (enter password if prompted)...", accent="#F59E0B", duration_ms=6000)
+
+        def _worker():
+            from system_deps import install_missing_system_deps
+
+            ok, msg = install_missing_system_deps(use_pkexec=True)
+
+            def _done():
+                self._sys_deps_installing = False
+                if not self.winfo_exists():
+                    return
+                self._render_system_deps_row()
+                self.show_toast(msg, accent=TEXT_GREEN if ok else ACCENT_RED, duration_ms=5500)
+
+            if self.winfo_exists():
+                self.after(0, _done)
+
+        threading.Thread(target=_worker, name="geno-install-sysdeps", daemon=True).start()
 
     def _make_card(self, master):
         return ctk.CTkFrame(
@@ -1620,21 +2078,22 @@ class GenoSettingsPage(ctk.CTkFrame):
         ).pack(anchor="w", padx=18, pady=(16, 4))
 
     def _on_voice_style_selected(self, style: str):
-        """Selecting Calm / Clear / Warm updates tone + preset speaking speed & volume sliders."""
-        self.backend.update_setting("voice_style", style)
+        """Selecting Calm / Clear / Warm persists tone + applies its preset speed & volume atomically."""
+        updates = {"voice_style": style}
         preset = VOICE_STYLE_PRESETS.get(style)
         if preset:
             for key in ("speaking_speed", "volume"):
-                val = preset[key]
+                val = int(preset[key])
                 ctrl = self.slider_controls.get(key)
                 if ctrl is not None:
                     slider, val_lbl = ctrl
                     try:
                         slider.set(val)
-                        val_lbl.configure(text=f"{int(val)}%")
+                        val_lbl.configure(text=f"{val}%")
                     except Exception:
                         pass
-                self.backend.update_setting(key, val)
+                updates[key] = val
+        self.backend.update_settings_batch(updates)
 
     def _make_slider_row(self, card, label, key, initial, bottom_pad=12):
         hdr = ctk.CTkFrame(card, fg_color="transparent")
@@ -1646,12 +2105,16 @@ class GenoSettingsPage(ctk.CTkFrame):
         def on_slide(v):
             iv = int(round(v))
             val_lbl.configure(text=f"{iv}%")
+            # Keep the user's chosen Calm/Clear/Warm tone active while saving custom speed/volume!
             self.backend.update_setting(key, iv)
-            # Clear active highlight on Calm/Clear/Warm when user manually customizes speed/volume
-            if hasattr(self, "voice_seg") and self.voice_seg.selected is not None:
-                preset = VOICE_STYLE_PRESETS.get(self.voice_seg.selected)
-                if not preset or preset.get(key) != iv:
-                    self.voice_seg.select(None, trigger=False)
+
+        def on_release(_e=None):
+            try:
+                iv = int(round(slider.get()))
+                val_lbl.configure(text=f"{iv}%")
+                self.backend.update_setting(key, iv, immediate=True)
+            except Exception:
+                pass
 
         slider = ctk.CTkSlider(
             card,
@@ -1666,130 +2129,367 @@ class GenoSettingsPage(ctk.CTkFrame):
             command=on_slide,
         )
         slider.set(initial)
+        slider.bind("<ButtonRelease-1>", on_release, add="+")
         slider.pack(fill="x", padx=14, pady=(0, bottom_pad))
         self.slider_controls[key] = (slider, val_lbl)
 
-    def _render_offline_voice_row(self):
-        """Render `Process voice offline` in Card 3:
-        - Shows a Download / Resume / Cancel button + live progress bar when Whisper Turbo is NOT installed.
-        - Swaps automatically to the real CTkSwitch once Whisper Turbo is installed and ready.
+    def _render_offline_voice_row(self, force: bool = False):
+        """Update the Voice Processing card in-place without flickering the three radio cards.
+
+        - Choice cards (`Membership` / `In the cloud` / `On this device`) stay mounted and update styling in-place.
+        - Only the contextual bottom bar (`_speech_detail_slot`) re-renders when its state actually changes.
         """
-        slot = getattr(self, "_offline_voice_slot", None)
-        if slot is None or not slot.winfo_exists():
+        detail_slot = getattr(self, "_speech_detail_slot", None)
+        if detail_slot is None or not detail_slot.winfo_exists():
             return
-        for w in slot.winfo_children():
-            w.destroy()
 
         whisper_ok = bool(self.backend.state.get("whisper_offline_installed", False))
         w_dl = self.backend.state.get("whisper_download") or {}
         w_interrupted = (not whisper_ok) and (w_dl.get("status") == "interrupted")
 
-        row = ctk.CTkFrame(slot, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=(12, 6 if (not whisper_ok and (w_interrupted or self.whisper_downloading)) else 12))
-        row.grid_columnconfigure(0, weight=1)
-        row.grid_columnconfigure(1, weight=0)
+        if self.whisper_downloading:
+            self._speech_mode = "local"
+        elif whisper_ok and bool(self.backend.state.get("process_offline", False)) and self.backend.state.get("stt_mode") == "local":
+            self._speech_mode = "local"
 
-        txt = ctk.CTkFrame(row, fg_color="transparent")
-        txt.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        t_lbl = ctk.CTkLabel(
-            txt,
-            text="Process voice offline",
-            font=(FONT_FAMILY, 12, "bold"),
-            text_color=TEXT_PRIMARY,
-            justify="left",
-            anchor="w",
-            wraplength=150,
+        active_mode = self._speech_mode if self._speech_mode in ("subscription", "cloud", "local") else "subscription"
+
+        # Keep the watchdog signature synced so user clicks never trigger a delayed redundant redraw
+        self._last_whisper_ui_sig = self._current_whisper_ui_sig()
+
+        # 1) Update the 3 persistent choice cards in-place (zero destroy/rebuild flicker!)
+        refs = getattr(self, "_speech_cards_refs", None)
+        if isinstance(refs, dict):
+            for mode_key, card_ref in refs.items():
+                if hasattr(card_ref, "set_selected"):
+                    card_ref.set_selected(mode_key == active_mode)
+
+        cur_stt = self.backend.state.get("stt_provider", STT_PROVIDER_NAMES[0])
+        if cur_stt not in STT_PROVIDER_BY_NAME:
+            cur_stt = STT_PROVIDER_NAMES[0]
+        stt_spec = get_stt_provider(cur_stt)
+        stt_cfg = self.backend.state.get("stt_provider_configs", {}).get(
+            cur_stt, {"model_name": stt_spec.default_model, "api_key": ""}
         )
-        t_lbl.pack(anchor="w", fill="x")
+        saved_stt_model = (stt_cfg.get("model_name") or stt_spec.default_model).strip()
+        has_saved_key = bool((stt_cfg.get("api_key") or "").strip())
 
-        if whisper_ok:
-            sub_txt = "Audio never leaves this device"
-            sub_col = TEXT_SECONDARY
-        elif self.whisper_downloading:
-            sub_txt = "Downloading voice model..."
-            sub_col = TEXT_PRIMARY
-        elif w_interrupted:
-            w_pct = float(w_dl.get("percent") or 0.0)
-            sub_txt = f"Interrupted at {w_pct:.0f}% — click Resume"
-            sub_col = "#F59E0B"
-        else:
-            sub_txt = "Download Whisper Turbo to enable"
-            sub_col = TEXT_SECONDARY
-
-        self.whisper_status_lbl = ctk.CTkLabel(
-            txt,
-            text=sub_txt,
-            font=(FONT_FAMILY, 10.5),
-            text_color=sub_col,
-            justify="left",
-            anchor="w",
-            wraplength=150,
-        )
-        self.whisper_status_lbl.pack(anchor="w", fill="x", pady=(2, 0))
-
-        def _sync_wrap(ev, tl=t_lbl, sl=self.whisper_status_lbl):
-            w = max(100, ev.width - 108)
+        signed_in = False
+        if active_mode == "subscription":
             try:
-                tl.configure(wraplength=w)
-                sl.configure(wraplength=w)
+                from backend_client import get_auth_session
+
+                signed_in = bool(get_auth_session())
+            except Exception:
+                signed_in = False
+        plan_id = str(self.backend.state.get("plan") or "free_plan")
+
+        detail_sig = (
+            active_mode,
+            plan_id,
+            signed_in,
+            whisper_ok,
+            bool(self.whisper_downloading),
+            w_interrupted,
+            round(float(w_dl.get("percent") or 0.0), 0),
+            cur_stt,
+            saved_stt_model,
+            has_saved_key,
+            bool(self._speech_editing),
+        )
+        if not force and detail_sig == self._speech_detail_sig:
+            return
+        self._speech_detail_sig = detail_sig
+
+        for w in list(detail_slot.winfo_children()):
+            try:
+                w.destroy()
             except Exception:
                 pass
 
-        row.bind("<Configure>", _sync_wrap, add="+")
+        self.whisper_status_lbl = None
+        self.whisper_dl_btn = None
+        self.whisper_progress = None
 
-        if whisper_ok:
-            # Model is downloaded & ready -> show the normal toggle switch
-            is_on = bool(self.backend.state.get("process_offline", False))
-            var = ctk.BooleanVar(value=is_on)
-            self.toggle_vars["process_offline"] = var
-            sw = ctk.CTkSwitch(
-                row,
-                text="",
-                width=44,
-                switch_width=42,
-                switch_height=22,
-                fg_color="#2D2D33",
-                progress_color=ACCENT_RED,
-                button_color="#FFFFFF",
-                button_hover_color="#F0F0F5",
-                variable=var,
-                command=lambda v=var: self._on_process_offline_toggled(v.get()),
+        if active_mode == "subscription":
+            bar = ctk.CTkFrame(
+                detail_slot,
+                fg_color="#0D0E10",
+                border_width=1,
+                border_color="#2A5B3E" if signed_in else BORDER_SUBTLE,
+                corner_radius=10,
             )
-            self.toggle_switches["process_offline"] = sw
-            if is_on:
-                sw.select()
-            else:
-                sw.deselect()
-            sw.grid(row=0, column=1, sticky="e")
-            self.whisper_dl_btn = None
-            self.whisper_progress = None
-        else:
-            # Model not installed yet -> show Download / Resume / Cancel button in place of switch
-            btn_label = "Cancel" if self.whisper_downloading else ("Resume" if w_interrupted else "Download")
-            self.whisper_dl_btn = ctk.CTkButton(
+            bar.pack(fill="x")
+            row = ctk.CTkFrame(bar, fg_color="transparent")
+            row.pack(fill="x", padx=14, pady=10)
+            left = ctk.CTkFrame(row, fg_color="transparent")
+            left.pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(
+                left,
+                text="GENO MEMBERSHIP VOICE",
+                font=(FONT_FAMILY, 9, "bold"),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+            ).pack(anchor="w")
+            plan_name = "GENO Echo" if plan_id == "echo_plan" else "GENO Free"
+            status_txt = "Active ✓" if signed_in else "Sign in under Account to activate"
+            status_col = TEXT_GREEN if signed_in else "#F59E0B"
+            info_line = ctk.CTkFrame(left, fg_color="transparent")
+            info_line.pack(anchor="w", pady=(2, 0))
+            ctk.CTkLabel(
+                info_line,
+                text=f"{plan_name}  ·  Managed Speech-to-Text",
+                font=(FONT_FAMILY, 12.5, "bold"),
+                text_color=TEXT_PRIMARY,
+            ).pack(side="left")
+            ctk.CTkLabel(
+                info_line,
+                text=f"  {status_txt}",
+                font=(FONT_FAMILY, 10.5, "bold"),
+                text_color=status_col,
+            ).pack(side="left", padx=(6, 0))
+
+            ctk.CTkButton(
                 row,
-                text=btn_label,
-                width=84,
-                height=30,
-                corner_radius=15,
-                fg_color="#2A1718" if self.whisper_downloading else ACCENT_RED,
-                hover_color="#3B1D1F" if self.whisper_downloading else ACCENT_RED_HOV,
-                text_color=ACCENT_RED if self.whisper_downloading else TEXT_DARK,
+                text="Manage Plan",
+                width=98,
+                height=32,
+                corner_radius=16,
+                fg_color="transparent",
+                hover_color="#23232A",
+                border_width=1,
+                border_color=BORDER_INPUT,
+                text_color=TEXT_PRIMARY,
                 font=(FONT_FAMILY, 11, "bold"),
-                command=self._trigger_whisper_download,
+                command=self._open_upgrade_modal,
+            ).pack(side="right")
+        elif active_mode == "local":
+            box = ctk.CTkFrame(
+                detail_slot,
+                fg_color="#0D0E10",
+                border_width=1,
+                border_color="#2A5B3E" if whisper_ok else BORDER_SUBTLE,
+                corner_radius=10,
             )
-            self.whisper_dl_btn.grid(row=0, column=1, sticky="e")
+            box.pack(fill="x")
+            top_row = ctk.CTkFrame(box, fg_color="transparent")
+            top_row.pack(fill="x", padx=14, pady=10)
+            top_row.grid_columnconfigure(0, weight=1)
+            top_row.grid_columnconfigure(1, weight=0)
 
-            self.whisper_progress = ctk.CTkProgressBar(
-                slot,
-                height=5,
-                corner_radius=3,
-                fg_color="#2D2D33",
-                progress_color=ACCENT_RED,
+            txt = ctk.CTkFrame(top_row, fg_color="transparent")
+            txt.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+
+            if whisper_ok:
+                st_title = "Whisper Turbo ready on this device"
+                st_sub = "Voice stays private and works offline."
+                st_col = TEXT_GREEN
+            elif self.whisper_downloading:
+                st_title = "Downloading Whisper Turbo..."
+                st_sub = "Preparing local speech model..."
+                st_col = TEXT_PRIMARY
+            elif w_interrupted:
+                w_pct = float(w_dl.get("percent") or 0.0)
+                st_title = f"Download paused at {w_pct:.0f}%"
+                st_sub = "Click Resume to finish installing Whisper Turbo."
+                st_col = "#F59E0B"
+            else:
+                st_title = "Whisper Turbo not downloaded yet"
+                st_sub = "Download once (~500 MB) to transcribe voice 100% locally."
+                st_col = TEXT_PRIMARY
+
+            ctk.CTkLabel(
+                txt,
+                text=st_title,
+                font=(FONT_FAMILY, 12, "bold"),
+                text_color=st_col,
+                anchor="w",
+            ).pack(anchor="w")
+            self.whisper_status_lbl = ctk.CTkLabel(
+                txt,
+                text=st_sub,
+                font=(FONT_FAMILY, 10.5),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
             )
-            self.whisper_progress.set((float(w_dl.get("percent") or 0.0) / 100.0) if w_interrupted else 0.0)
-            if w_interrupted or self.whisper_downloading:
-                self.whisper_progress.pack(fill="x", padx=16, pady=(0, 10))
+            self.whisper_status_lbl.pack(anchor="w", pady=(1, 0))
+
+            if not whisper_ok:
+                btn_label = "Cancel" if self.whisper_downloading else ("Resume" if w_interrupted else "Download")
+                self.whisper_dl_btn = ctk.CTkButton(
+                    top_row,
+                    text=btn_label,
+                    width=92,
+                    height=32,
+                    corner_radius=16,
+                    fg_color="#2A1718" if self.whisper_downloading else ACCENT_RED,
+                    hover_color="#3B1D1F" if self.whisper_downloading else ACCENT_RED_HOV,
+                    text_color=ACCENT_RED if self.whisper_downloading else TEXT_DARK,
+                    font=(FONT_FAMILY, 11, "bold"),
+                    command=self._trigger_whisper_download,
+                )
+                self.whisper_dl_btn.grid(row=0, column=1, sticky="e")
+
+                self.whisper_progress = ctk.CTkProgressBar(
+                    box,
+                    height=5,
+                    corner_radius=3,
+                    fg_color="#2D2D33",
+                    progress_color=ACCENT_RED,
+                )
+                self.whisper_progress.set((float(w_dl.get("percent") or 0.0) / 100.0) if w_interrupted else 0.0)
+                if w_interrupted or self.whisper_downloading:
+                    self.whisper_progress.pack(fill="x", padx=14, pady=(0, 10))
+            else:
+                pill = ctk.CTkFrame(top_row, fg_color="#102117", border_width=1, border_color="#2A5B3E", corner_radius=12)
+                pill.grid(row=0, column=1, sticky="e")
+                ctk.CTkLabel(pill, text="Active ✓", font=(FONT_FAMILY, 10.5, "bold"), text_color=TEXT_GREEN).pack(padx=10, pady=4)
+        else:
+            # Cloud Speech-to-Text setup (saved summary view OR inline 4-column form)
+            if has_saved_key and not self._speech_editing:
+                bar = ctk.CTkFrame(
+                    detail_slot,
+                    fg_color="#0D0E10",
+                    border_width=1,
+                    border_color=BORDER_SUBTLE,
+                    corner_radius=10,
+                )
+                bar.pack(fill="x")
+                row = ctk.CTkFrame(bar, fg_color="transparent")
+                row.pack(fill="x", padx=14, pady=10)
+                left = ctk.CTkFrame(row, fg_color="transparent")
+                left.pack(side="left", fill="x", expand=True)
+                ctk.CTkLabel(
+                    left,
+                    text="SPEECH TO TEXT",
+                    font=(FONT_FAMILY, 9, "bold"),
+                    text_color=TEXT_SECONDARY,
+                    anchor="w",
+                ).pack(anchor="w")
+                info_line = ctk.CTkFrame(left, fg_color="transparent")
+                info_line.pack(anchor="w", pady=(2, 0))
+                ctk.CTkLabel(
+                    info_line,
+                    text=f"{cur_stt}  ·  {saved_stt_model}",
+                    font=(FONT_FAMILY, 12.5, "bold"),
+                    text_color=TEXT_PRIMARY,
+                ).pack(side="left")
+                ctk.CTkLabel(
+                    info_line,
+                    text="  key saved",
+                    font=(FONT_FAMILY, 10.5, "bold"),
+                    text_color=TEXT_GREEN,
+                ).pack(side="left", padx=(6, 0))
+
+                def _open_edit():
+                    self._speech_editing = True
+                    self._render_offline_voice_row(force=True)
+
+                ctk.CTkButton(
+                    row,
+                    text="Edit",
+                    width=68,
+                    height=32,
+                    corner_radius=16,
+                    fg_color="transparent",
+                    hover_color="#23232A",
+                    border_width=1,
+                    border_color=BORDER_INPUT,
+                    text_color=TEXT_PRIMARY,
+                    font=(FONT_FAMILY, 11, "bold"),
+                    command=_open_edit,
+                ).pack(side="right")
+            else:
+                form = ctk.CTkFrame(detail_slot, fg_color="transparent")
+                form.pack(fill="x")
+                form.grid_columnconfigure(0, weight=1, uniform="sttf")
+                form.grid_columnconfigure(1, weight=1, uniform="sttf")
+                form.grid_columnconfigure(2, weight=2)
+                form.grid_columnconfigure(3, weight=0)
+
+                # Col 0: Provider dropdown
+                f0 = ctk.CTkFrame(form, fg_color="transparent")
+                f0.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+                ctk.CTkLabel(f0, text="SELECT PROVIDER", font=(FONT_FAMILY, 8.5, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 4))
+                self.stt_provider_dd = ModernDropdown(
+                    f0,
+                    root_window=self.winfo_toplevel(),
+                    options=list(STT_PROVIDER_NAMES),
+                    initial=cur_stt,
+                    on_change=self._on_stt_provider_changed,
+                    height=36,
+                    font_size=11,
+                )
+                self.stt_provider_dd.pack(fill="x")
+
+                # Col 1: Model name
+                f1 = ctk.CTkFrame(form, fg_color="transparent")
+                f1.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+                ctk.CTkLabel(f1, text="MODEL NAME", font=(FONT_FAMILY, 8.5, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 4))
+                self.stt_model_entry = ctk.CTkEntry(
+                    f1,
+                    height=36,
+                    corner_radius=10,
+                    fg_color=BG_INPUT,
+                    border_width=1,
+                    border_color=BORDER_INPUT,
+                    text_color=TEXT_PRIMARY,
+                    placeholder_text=stt_spec.default_model,
+                    placeholder_text_color="#6E6E74",
+                    font=(FONT_MONO, 10.5),
+                )
+                self.stt_model_entry.insert(0, saved_stt_model)
+                self.stt_model_entry.pack(fill="x")
+                self.stt_model_entry.bind("<FocusIn>", lambda _e: self.stt_model_entry.configure(border_color=ACCENT_RED))
+                self.stt_model_entry.bind("<FocusOut>", lambda _e: self.stt_model_entry.configure(border_color=BORDER_INPUT))
+
+                # Col 2: API key
+                f2 = ctk.CTkFrame(form, fg_color="transparent")
+                f2.grid(row=0, column=2, sticky="ew", padx=(0, 8))
+                ctk.CTkLabel(f2, text="API KEY", font=(FONT_FAMILY, 8.5, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 4))
+                self.stt_api_key_entry = ctk.CTkEntry(
+                    f2,
+                    height=36,
+                    corner_radius=10,
+                    fg_color=BG_INPUT,
+                    border_width=1,
+                    border_color=BORDER_INPUT,
+                    text_color=TEXT_PRIMARY,
+                    placeholder_text="Saved. Paste new key to replace" if has_saved_key else "Paste your API key",
+                    placeholder_text_color="#6E6E74",
+                    show="•",
+                    font=(FONT_FAMILY, 11),
+                )
+                if has_saved_key:
+                    self.stt_api_key_entry.insert(0, stt_cfg["api_key"])
+                    self.stt_api_key_entry._entry.configure(show="•")
+                self.stt_api_key_entry.pack(fill="x")
+
+                def _on_stt_in(_e):
+                    self.stt_api_key_entry._entry.configure(show="•")
+                    self._sync_save_stt_key_button()
+
+                self.stt_api_key_entry.bind("<FocusIn>", lambda _e: self.stt_api_key_entry.configure(border_color=ACCENT_RED), add="+")
+                self.stt_api_key_entry.bind("<FocusOut>", lambda _e: self.stt_api_key_entry.configure(border_color=BORDER_INPUT), add="+")
+                self.stt_api_key_entry.bind("<KeyPress>", lambda _e: self.stt_api_key_entry._entry.configure(show="•"), add="+")
+                self.stt_api_key_entry.bind("<KeyRelease>", _on_stt_in, add="+")
+                self.stt_api_key_entry._entry.bind("<<GenoAfterPaste>>", _on_stt_in, add="+")
+
+                # Col 3: Save button
+                f3 = ctk.CTkFrame(form, fg_color="transparent")
+                f3.grid(row=0, column=3, sticky="se")
+                self.save_stt_key_btn = ctk.CTkButton(
+                    f3,
+                    text="Save",
+                    width=74,
+                    height=36,
+                    corner_radius=18,
+                    font=(FONT_FAMILY, 11.5, "bold"),
+                    text_color=TEXT_DARK,
+                    command=self._save_stt_provider_key,
+                )
+                self.save_stt_key_btn.pack(pady=(18, 0))
+                self._sync_save_stt_key_button()
 
     def _make_toggle_row(self, card, title, subtitle, key, divider=True):
         row = ctk.CTkFrame(card, fg_color="transparent")
@@ -1820,8 +2520,14 @@ class GenoSettingsPage(ctk.CTkFrame):
         )
         s_lbl.pack(anchor="w", fill="x", pady=(2, 0))
 
+        _last_wrap = {"w": 0}
+
         def _sync_wrap(ev, tl=t_lbl, sl=s_lbl):
             w = max(110, ev.width - 70)
+            # Guard against <Configure> -> wraplength -> <Configure> infinite geometry storm!
+            if abs(w - _last_wrap["w"]) < 8:
+                return
+            _last_wrap["w"] = w
             try:
                 tl.configure(wraplength=w)
                 sl.configure(wraplength=w)
@@ -1845,7 +2551,16 @@ class GenoSettingsPage(ctk.CTkFrame):
                         sw_ref.deselect()
                     self._guide_to_whisper_download()
                     return
-            self.backend.update_setting(k, v.get())
+            val = v.get()
+            self.backend.update_setting(k, val)
+            if k == "launch_at_startup":
+                self.show_toast(
+                    "Launch at startup enabled — GENO will open when you log in"
+                    if val
+                    else "Launch at startup disabled",
+                    accent=TEXT_GREEN if val else TEXT_SECONDARY,
+                    duration_ms=2600,
+                )
 
         sw = ctk.CTkSwitch(
             row,
@@ -1888,19 +2603,20 @@ class GenoSettingsPage(ctk.CTkFrame):
         self.orb_canvas.grid(row=0, column=0, sticky="nw")
 
         # Col 1: 3 Staggered Hub Cards
-        self.cards_col = ctk.CTkFrame(self.hub_wrap, fg_color="transparent", width=236, height=300)
+        self.cards_col = ctk.CTkFrame(self.hub_wrap, fg_color="transparent", width=220, height=312)
         self.cards_col.grid(row=0, column=1, sticky="nw", padx=(2, 0))
         self.cards_col.grid_propagate(False)
 
         hub_specs = [
             ("👑", "Membership", "Upgrade your plan, manage billing\nand unlock features."),
-            ("☍", "AI Providers", "Connect external AI services\nusing your own API keys."),
+            ("☍", "AI Providers", "Choose Solo or Agent Team and\nconnect with your API key."),
             ("▦", "Local Models", "Download, manage and run AI\nmodels directly on your device."),
         ]
 
         for idx, (icon, title, desc) in enumerate(hub_specs):
             card = self._create_hub_card(self.cards_col, idx, icon, title, desc)
             self.hub_cards.append(card)
+        self._refresh_hub_in_use_badges()
 
         # Col 2: Animated Bezier Connector
         self.bezier_canvas = BezierConnectorCanvas(self.hub_wrap)
@@ -1913,8 +2629,8 @@ class GenoSettingsPage(ctk.CTkFrame):
     def _create_hub_card(self, parent, idx, icon_char, title, desc):
         card = ctk.CTkFrame(
             parent,
-            width=230,
-            height=90,
+            width=214,
+            height=92,
             fg_color=BG_CARD,
             border_width=1,
             border_color=BORDER_SUBTLE,
@@ -1934,8 +2650,23 @@ class GenoSettingsPage(ctk.CTkFrame):
 
         txt = ctk.CTkFrame(inner, fg_color="transparent")
         txt.pack(side="left", fill="both", expand=True)
-        t_lbl = ctk.CTkLabel(txt, text=title, font=(FONT_FAMILY, 12.5, "bold"), text_color=TEXT_PRIMARY, anchor="w")
-        t_lbl.pack(anchor="w")
+
+        title_row = ctk.CTkFrame(txt, fg_color="transparent")
+        title_row.pack(anchor="w", fill="x")
+        t_lbl = ctk.CTkLabel(title_row, text=title, font=(FONT_FAMILY, 12.5, "bold"), text_color=TEXT_PRIMARY, anchor="w")
+        t_lbl.pack(side="left")
+        badge = ctk.CTkLabel(
+            title_row,
+            text="in use",
+            font=(FONT_FAMILY, 9, "bold"),
+            fg_color="#102117",
+            text_color=TEXT_GREEN,
+            corner_radius=8,
+            padx=6,
+            pady=1,
+        )
+        self._hub_in_use_badges[idx] = badge
+
         d_lbl = ctk.CTkLabel(txt, text=desc, font=(FONT_FAMILY, 10), text_color=TEXT_SECONDARY, justify="left", anchor="w")
         d_lbl.pack(anchor="w", pady=(2, 0))
 
@@ -1950,18 +2681,33 @@ class GenoSettingsPage(ctk.CTkFrame):
             if self.active_hub_idx != idx:
                 card.configure(border_color=BORDER_SUBTLE)
 
-        for widget in (card, inner, icon_box, icon_lbl, txt, t_lbl, d_lbl):
+        for widget in (card, inner, icon_box, icon_lbl, txt, title_row, t_lbl, badge, d_lbl):
             widget.bind("<Button-1>", on_click)
             widget.bind("<Enter>", on_enter)
             widget.bind("<Leave>", on_leave)
 
         return card
 
+    def _refresh_hub_in_use_badges(self):
+        cur_mode = str(self.backend.state.get("ai_mode") or "subscription").strip().lower()
+        mode_to_idx = {"subscription": 0, "provider": 1, "local": 2}
+        active_idx = mode_to_idx.get(cur_mode, 0)
+        for idx, badge in self._hub_in_use_badges.items():
+            try:
+                if not badge.winfo_exists():
+                    continue
+                if idx == active_idx:
+                    badge.pack(side="left", padx=(6, 0))
+                else:
+                    badge.pack_forget()
+            except Exception:
+                pass
+
     def _toggle_hub_cards(self):
         self.hub_expanded = not self.hub_expanded
         if self.hub_expanded:
             self.orb_canvas.set_state(True, self.active_hub_idx)
-            y_positions = [7, 105, 203]
+            y_positions = [8, 110, 212]
             for i, card in enumerate(self.hub_cards):
                 self.after(i * 95, lambda c=card, y=y_positions[i]: self._slide_in_card(c, y))
         else:
@@ -2006,8 +2752,14 @@ class GenoSettingsPage(ctk.CTkFrame):
             self._render_local_models_panel()
 
     def _clear_detail_panel(self):
-        for w in self.detail_container.winfo_children():
-            w.destroy()
+        for w in list(self.detail_container.winfo_children()):
+            try:
+                w.destroy()
+            except Exception:
+                try:
+                    w.pack_forget()
+                except Exception:
+                    pass
 
     # --- DETAIL PANEL 0: MEMBERSHIP ---
     def _render_membership_panel(self):
@@ -2073,6 +2825,7 @@ class GenoSettingsPage(ctk.CTkFrame):
 
     def _activate_subscription_mode(self):
         self.backend.set_ai_mode("subscription")
+        self._refresh_hub_in_use_badges()
         if hasattr(self, "sub_mode_btn") and self.sub_mode_btn.winfo_exists():
             self.sub_mode_btn.configure(
                 text="Active ✓",
@@ -2168,182 +2921,92 @@ class GenoSettingsPage(ctk.CTkFrame):
         plan_title = "GENO Echo" if new_plan_id == "echo_plan" else "GENO Free"
         self.show_toast(f"Active plan updated to {plan_title}", accent=TEXT_GREEN)
 
-    # --- DETAIL PANEL 1: AI PROVIDERS (SPLIT: SPEECH TO TEXT | LANGUAGE MODEL) ---
+    # --- DETAIL PANEL 1: AI PROVIDERS — 2-STEP WIZARD (Tasks -> Model API -> Summary) ---
     def _on_process_offline_toggled(self, enabled: bool):
         self.backend.update_setting("process_offline", bool(enabled))
-        if self.active_hub_idx == 1 and hasattr(self, "detail_container") and self.detail_container.winfo_exists():
-            self._clear_detail_panel()
-            self._render_ai_providers_panel()
+        self._render_offline_voice_row(force=True)
+
+    def _get_subagent_model_value(self, coordinator_model: str) -> str:
+        saved = str(self.backend.state.get("subagent_model") or "").strip()
+        return saved if saved else (coordinator_model or "").strip()
 
     def _render_ai_providers_panel(self):
         panel = ctk.CTkFrame(
             self.detail_container,
             fg_color=BG_CARD,
             border_width=1.2,
-            border_color=BORDER_ACTIVE,
+            border_color="#5A2A28",
             corner_radius=16,
         )
         panel.pack(fill="x", pady=(6, 0))
 
         inner = ctk.CTkFrame(panel, fg_color="transparent")
-        inner.pack(fill="both", expand=True, padx=14, pady=15)
+        inner.pack(fill="both", expand=True, padx=18, pady=16)
 
-        use_local_stt = bool(
-            self.backend.state.get("process_offline", False)
-            and self.backend.state.get("whisper_offline_installed", False)
+        is_summary = (self._wiz_view == "summary")
+        step_idx = 0 if self._wiz_step <= 0 else 1
+
+        # 1) Interactive 2-step Stepper: (1) Tasks ---- (2) Model API
+        stepper = ctk.CTkFrame(inner, fg_color="transparent")
+        stepper.pack(fill="x", pady=(0, 14))
+        stepper.grid_columnconfigure(0, weight=0)
+        stepper.grid_columnconfigure(1, weight=1)
+        stepper.grid_columnconfigure(2, weight=0)
+
+        def _go_step(n: int):
+            self._wiz_view = "steps"
+            self._wiz_step = n
+            self._clear_detail_panel()
+            self._render_ai_providers_panel()
+
+        def _make_step_node(col_parent, num: int, label: str, state_kind: str, target_idx: int):
+            box = ctk.CTkFrame(col_parent, fg_color="transparent", cursor="hand2")
+            is_now = (state_kind == "now")
+            is_past = (state_kind == "past")
+            circle = ctk.CTkFrame(
+                box,
+                width=28,
+                height=28,
+                corner_radius=14,
+                fg_color=ACCENT_RED if is_now else "#121316",
+                border_width=1.5,
+                border_color=ACCENT_RED if (is_now or is_past) else "#4A4B52",
+            )
+            circle.pack()
+            circle.pack_propagate(False)
+            c_lbl = ctk.CTkLabel(
+                circle,
+                text="✓" if is_past else str(num),
+                font=(FONT_FAMILY, 11, "bold"),
+                text_color=TEXT_DARK if is_now else (ACCENT_RED if is_past else TEXT_SECONDARY),
+            )
+            c_lbl.place(relx=0.5, rely=0.5, anchor="center")
+            s_lbl = ctk.CTkLabel(
+                box,
+                text=label,
+                font=(FONT_FAMILY, 10, "bold" if is_now else "normal"),
+                text_color=TEXT_PRIMARY if is_now else TEXT_SECONDARY,
+            )
+            s_lbl.pack(pady=(4, 0))
+            for w in (box, circle, c_lbl, s_lbl):
+                w.bind("<Button-1>", lambda _e, t=target_idx: _go_step(t))
+            return box
+
+        s1_state = "past" if (is_summary or step_idx > 0) else "now"
+        s2_state = "past" if is_summary else ("now" if step_idx == 1 else "future")
+
+        n1 = _make_step_node(stepper, 1, "Tasks", s1_state, 0)
+        n1.grid(row=0, column=0, padx=(18, 8))
+
+        line_col = ACCENT_RED if (is_summary or step_idx >= 1) else "#2E2E34"
+        tk.Frame(stepper, height=2, bg=line_col, bd=0, highlightthickness=0).grid(
+            row=0, column=1, sticky="ew", pady=(0, 18)
         )
 
-        # When Cloud STT is active (offline Whisper OFF), split into 2 columns:
-        # Left = Speech to text (Cloud STT), Right = Language model (LLM).
-        # When Offline Whisper is ON, show a clean single Language model panel with an offline STT badge.
-        if not use_local_stt:
-            inner.grid_columnconfigure(0, weight=1, uniform="ai_split")
-            inner.grid_columnconfigure(1, weight=0)
-            inner.grid_columnconfigure(2, weight=1, uniform="ai_split")
+        n2 = _make_step_node(stepper, 2, "Model API", s2_state, 1)
+        n2.grid(row=0, column=2, padx=(8, 18))
 
-            stt_col = ctk.CTkFrame(inner, fg_color="transparent")
-            stt_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-
-            divider = tk.Frame(inner, width=1, bg="#26262C", bd=0, highlightthickness=0)
-            divider.grid(row=0, column=1, sticky="ns", pady=4)
-
-            llm_col = ctk.CTkFrame(inner, fg_color="transparent")
-            llm_col.grid(row=0, column=2, sticky="nsew", padx=(10, 0))
-
-            self._build_stt_column(stt_col)
-            self._build_llm_column(llm_col, show_offline_stt_badge=False)
-        else:
-            llm_col = ctk.CTkFrame(inner, fg_color="transparent")
-            llm_col.pack(fill="both", expand=True)
-            self._build_llm_column(llm_col, show_offline_stt_badge=True)
-
-    def _build_stt_column(self, parent):
-        cur_stt = self.backend.state.get("stt_provider", STT_PROVIDER_NAMES[0])
-        if cur_stt not in STT_PROVIDER_BY_NAME:
-            cur_stt = STT_PROVIDER_NAMES[0]
-        stt_spec = get_stt_provider(cur_stt)
-        stt_cfg = self.backend.state.get("stt_provider_configs", {}).get(
-            cur_stt, {"model_name": stt_spec.default_model, "api_key": ""}
-        )
-
-        ctk.CTkLabel(
-            parent,
-            text="Speech to text",
-            font=(FONT_FAMILY, 12, "bold"),
-            text_color=TEXT_PRIMARY,
-            anchor="w",
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            parent,
-            text="Voice to text online",
-            font=(FONT_FAMILY, 10),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-        ).pack(anchor="w", pady=(1, 12))
-
-        ctk.CTkLabel(
-            parent,
-            text="SELECT PROVIDER",
-            font=(FONT_FAMILY, 8.5, "bold"),
-            text_color=TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(0, 5))
-        self.stt_provider_dd = ModernDropdown(
-            parent,
-            root_window=self.winfo_toplevel(),
-            options=list(STT_PROVIDER_NAMES),
-            initial=cur_stt,
-            on_change=self._on_stt_provider_changed,
-            height=36,
-            font_size=11,
-        )
-        self.stt_provider_dd.pack(fill="x", pady=(0, 12))
-
-        ctk.CTkLabel(
-            parent,
-            text="MODEL NAME",
-            font=(FONT_FAMILY, 8.5, "bold"),
-            text_color=TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(0, 5))
-        saved_stt_model = (stt_cfg.get("model_name") or stt_spec.default_model).strip()
-        self.stt_model_entry = ctk.CTkEntry(
-            parent,
-            height=36,
-            corner_radius=10,
-            fg_color=BG_INPUT,
-            border_width=1,
-            border_color=BORDER_INPUT,
-            text_color=TEXT_PRIMARY,
-            placeholder_text=stt_spec.default_model,
-            placeholder_text_color="#6E6E74",
-            font=(FONT_MONO, 10.5),
-        )
-        self.stt_model_entry.insert(0, saved_stt_model)
-        self.stt_model_entry.pack(fill="x", pady=(0, 12))
-        self.stt_model_entry.bind("<FocusIn>", lambda _e: self.stt_model_entry.configure(border_color=ACCENT_RED))
-        self.stt_model_entry.bind("<FocusOut>", lambda _e: self.stt_model_entry.configure(border_color=BORDER_INPUT))
-
-        ctk.CTkLabel(
-            parent,
-            text="API KEY",
-            font=(FONT_FAMILY, 8.5, "bold"),
-            text_color=TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(0, 5))
-
-        key_row = ctk.CTkFrame(parent, fg_color="transparent")
-        key_row.pack(fill="x")
-        key_row.grid_columnconfigure(0, weight=1)
-        key_row.grid_columnconfigure(1, weight=0)
-
-        self.stt_api_key_entry = ctk.CTkEntry(
-            key_row,
-            height=36,
-            corner_radius=10,
-            fg_color=BG_INPUT,
-            border_width=1,
-            border_color=BORDER_INPUT,
-            text_color=TEXT_PRIMARY,
-            placeholder_text="Paste API key",
-            placeholder_text_color="#6E6E74",
-            show="•",
-            font=(FONT_FAMILY, 11),
-        )
-        if stt_cfg.get("api_key"):
-            self.stt_api_key_entry.insert(0, stt_cfg["api_key"])
-            self.stt_api_key_entry._entry.configure(show="•")
-        self.stt_api_key_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-
-        def _on_stt_key_focus_in(_e):
-            self.stt_api_key_entry.configure(border_color=ACCENT_RED)
-            self.stt_api_key_entry._entry.configure(show="•")
-
-        def _on_stt_key_focus_out(_e):
-            self.stt_api_key_entry.configure(border_color=BORDER_INPUT)
-            if self.stt_api_key_entry.get():
-                self.stt_api_key_entry._entry.configure(show="•")
-
-        def _on_stt_key_input(_e):
-            self.stt_api_key_entry._entry.configure(show="•")
-            self._sync_save_stt_key_button()
-
-        self.stt_api_key_entry.bind("<FocusIn>", _on_stt_key_focus_in, add="+")
-        self.stt_api_key_entry.bind("<FocusOut>", _on_stt_key_focus_out, add="+")
-        self.stt_api_key_entry.bind("<KeyPress>", lambda _e: self.stt_api_key_entry._entry.configure(show="•"), add="+")
-        self.stt_api_key_entry.bind("<KeyRelease>", _on_stt_key_input, add="+")
-
-        self.save_stt_key_btn = ctk.CTkButton(
-            key_row,
-            text="Save",
-            width=54,
-            height=36,
-            corner_radius=12,
-            font=(FONT_FAMILY, 11, "bold"),
-            text_color=TEXT_DARK,
-            command=self._save_stt_provider_key,
-        )
-        self.save_stt_key_btn.grid(row=0, column=1, sticky="e")
-        self._sync_save_stt_key_button()
-
-    def _build_llm_column(self, parent, *, show_offline_stt_badge: bool = False):
+        cur_mode = str(self.backend.state.get("agent_mode") or "solo").strip().lower()
         cur_prov = self.backend.state.get("selected_provider", PROVIDER_NAMES[0])
         if cur_prov not in PROVIDER_BY_NAME:
             cur_prov = PROVIDER_NAMES[0]
@@ -2351,51 +3014,208 @@ class GenoSettingsPage(ctk.CTkFrame):
         prov_cfg = self.backend.state.get("provider_configs", {}).get(
             cur_prov, {"model_name": spec.default_model, "api_key": ""}
         )
+        saved_model_id = (prov_cfg.get("model_name") or spec.default_model).strip()
+        has_llm_key = bool((prov_cfg.get("api_key") or "").strip())
+        sub_val = self._get_subagent_model_value(saved_model_id)
 
-        hdr = ctk.CTkFrame(parent, fg_color="transparent")
-        hdr.pack(fill="x", pady=(0, 12))
-        hdr_left = ctk.CTkFrame(hdr, fg_color="transparent")
-        hdr_left.pack(side="left", fill="x", expand=True)
+        # 2) WIZARD BODY
+        if is_summary:
+            # --- SUMMARY VIEW ---
+            is_in_use = (self.backend.state.get("ai_mode") == "provider")
+            shdr = ctk.CTkFrame(inner, fg_color="transparent")
+            shdr.pack(fill="x", pady=(0, 10))
+            ctk.CTkLabel(shdr, text="Your setup", font=(FONT_FAMILY, 14, "bold"), text_color=TEXT_PRIMARY).pack(side="left")
+            if is_in_use:
+                ctk.CTkLabel(
+                    shdr,
+                    text="in use",
+                    font=(FONT_FAMILY, 9.5, "bold"),
+                    fg_color="#102117",
+                    text_color=TEXT_GREEN,
+                    corner_radius=8,
+                    padx=8,
+                    pady=2,
+                ).pack(side="left", padx=(8, 0))
+
+            def _sum_row(label: str, val_txt: str, status_txt: str = "", ok_col: bool = True):
+                r = ctk.CTkFrame(inner, fg_color="#0D0E10", border_width=1, border_color=BORDER_SUBTLE, corner_radius=10)
+                r.pack(fill="x", pady=4)
+                r.grid_columnconfigure(0, weight=0)
+                r.grid_columnconfigure(1, weight=1)
+                r.grid_columnconfigure(2, weight=0)
+                ctk.CTkLabel(
+                    r,
+                    text=label.upper(),
+                    font=(FONT_FAMILY, 9.5, "bold"),
+                    text_color=TEXT_SECONDARY,
+                    width=92,
+                    anchor="w",
+                ).grid(row=0, column=0, padx=(12, 8), pady=9, sticky="w")
+                ctk.CTkLabel(
+                    r,
+                    text=val_txt,
+                    font=(FONT_FAMILY, 12, "bold"),
+                    text_color=TEXT_PRIMARY,
+                    anchor="w",
+                ).grid(row=0, column=1, pady=9, sticky="ew")
+                if status_txt:
+                    ctk.CTkLabel(
+                        r,
+                        text=status_txt,
+                        font=(FONT_FAMILY, 10.5, "bold"),
+                        text_color=TEXT_GREEN if ok_col else "#FF8A80",
+                    ).grid(row=0, column=2, padx=(8, 12), pady=9, sticky="e")
+
+            _sum_row("Tasks", "Agent Team" if cur_mode == "team" else "Solo")
+            _sum_row(
+                "Coordinator" if cur_mode == "team" else "Model",
+                f"{cur_prov}  ·  {saved_model_id}",
+                "key saved" if has_llm_key else "no key yet",
+                ok_col=has_llm_key,
+            )
+            if cur_mode == "team":
+                _sum_row("Subagents", sub_val, "auto routing", ok_col=True)
+
+            # Footer: Edit | Use this method / In use ✓
+            tk.Frame(inner, height=1, bg="#2A2A30", bd=0, highlightthickness=0).pack(fill="x", pady=(14, 10))
+            foot = ctk.CTkFrame(inner, fg_color="transparent")
+            foot.pack(fill="x")
+            ctk.CTkButton(
+                foot,
+                text="Edit",
+                width=74,
+                height=34,
+                corner_radius=17,
+                fg_color="transparent",
+                hover_color="#23232A",
+                border_width=1,
+                border_color=BORDER_INPUT,
+                text_color=TEXT_PRIMARY,
+                font=(FONT_FAMILY, 11.5, "bold"),
+                command=lambda: _go_step(0),
+            ).pack(side="left")
+
+            def _use_cloud_method():
+                self.backend.set_ai_mode("provider")
+                self._refresh_hub_in_use_badges()
+                self.show_toast(
+                    f"AI Providers active ({'Agent Team' if cur_mode == 'team' else 'Solo'} · {cur_prov})",
+                    accent=TEXT_GREEN,
+                )
+                self._clear_detail_panel()
+                self._render_ai_providers_panel()
+
+            ctk.CTkButton(
+                foot,
+                text="In use ✓" if is_in_use else "Use this method",
+                width=132,
+                height=34,
+                corner_radius=17,
+                fg_color=ACCENT_RED_DIM if is_in_use else ACCENT_RED,
+                hover_color=ACCENT_RED_DIM if is_in_use else ACCENT_RED_HOV,
+                text_color=TEXT_DARK,
+                font=(FONT_FAMILY, 11.5, "bold"),
+                state="disabled" if is_in_use else "normal",
+                command=_use_cloud_method,
+            ).pack(side="right")
+            return
+
+        if step_idx == 0:
+            # --- STEP 1: TASKS (Solo vs Agent Team) ---
+            ctk.CTkLabel(
+                inner,
+                text="How should GENO handle your tasks?",
+                font=(FONT_FAMILY, 14, "bold"),
+                text_color=TEXT_PRIMARY,
+                anchor="w",
+            ).pack(anchor="w", pady=(0, 10))
+
+            def _pick_mode(new_m: str):
+                self.backend.update_setting("agent_mode", new_m)
+                self._clear_detail_panel()
+                self._render_ai_providers_panel()
+
+            c_solo = self._make_choice_card(
+                inner,
+                icon_char="👤",
+                title="Solo",
+                desc="One agent handles your task from start to finish.",
+                hint="Best for simple tasks and quick responses.",
+                selected=(cur_mode == "solo"),
+                on_click=lambda: _pick_mode("solo"),
+            )
+            c_solo.pack(fill="x", pady=(0, 8))
+
+            c_team = self._make_choice_card(
+                inner,
+                icon_char="👥",
+                title="Agent Team",
+                desc="A coordinator delegates work to specialized agents and combines their results.",
+                hint="Best for complex tasks — simple tasks still run directly to save tokens.",
+                selected=(cur_mode == "team"),
+                on_click=lambda: _pick_mode("team"),
+            )
+            c_team.pack(fill="x")
+
+            tk.Frame(inner, height=1, bg="#2A2A30", bd=0, highlightthickness=0).pack(fill="x", pady=(14, 10))
+            foot = ctk.CTkFrame(inner, fg_color="transparent")
+            foot.pack(fill="x")
+            ctk.CTkButton(
+                foot,
+                text="Back",
+                width=64,
+                height=32,
+                fg_color="transparent",
+                hover_color=BG_CARD,
+                text_color="#4E4E56",
+                font=(FONT_FAMILY, 11.5),
+                state="disabled",
+            ).pack(side="left")
+            ctk.CTkButton(
+                foot,
+                text="Continue",
+                width=104,
+                height=34,
+                corner_radius=17,
+                fg_color=ACCENT_RED,
+                hover_color=ACCENT_RED_HOV,
+                text_color=TEXT_DARK,
+                font=(FONT_FAMILY, 11.5, "bold"),
+                command=lambda: _go_step(1),
+            ).pack(side="right")
+            return
+
+        # --- STEP 2: MODEL API (+ Subagent model pipe when Team) ---
         ctk.CTkLabel(
-            hdr_left,
-            text="Language model",
-            font=(FONT_FAMILY, 12, "bold"),
+            inner,
+            text="Connect the coordinator" if cur_mode == "team" else "Connect your model",
+            font=(FONT_FAMILY, 14, "bold"),
             text_color=TEXT_PRIMARY,
             anchor="w",
         ).pack(anchor="w")
         ctk.CTkLabel(
-            hdr_left,
-            text="Understands the task",
-            font=(FONT_FAMILY, 10),
+            inner,
+            text=(
+                "The coordinator plans complex work and hands it to fast subagents."
+                if cur_mode == "team"
+                else "One model handles each task from start to finish."
+            ),
+            font=(FONT_FAMILY, 11),
             text_color=TEXT_SECONDARY,
             anchor="w",
-        ).pack(anchor="w", pady=(1, 0))
+        ).pack(anchor="w", pady=(2, 12))
 
-        if show_offline_stt_badge:
-            badge = ctk.CTkFrame(
-                hdr,
-                fg_color="#102117",
-                border_width=1,
-                border_color="#2A5B3E",
-                corner_radius=12,
-            )
-            badge.pack(side="right", anchor="n")
-            ctk.CTkLabel(
-                badge,
-                text="Voice: Offline Whisper",
-                font=(FONT_FAMILY, 10, "bold"),
-                text_color=TEXT_GREEN,
-            ).pack(padx=10, pady=4)
+        # Provider + Model name side-by-side (`pf-row`)
+        pf_row = ctk.CTkFrame(inner, fg_color="transparent")
+        pf_row.pack(fill="x", pady=(0, 10))
+        pf_row.grid_columnconfigure(0, weight=1, uniform="pf2")
+        pf_row.grid_columnconfigure(1, weight=1, uniform="pf2")
 
-        # 1) SELECT PROVIDER
-        ctk.CTkLabel(
-            parent,
-            text="SELECT PROVIDER",
-            font=(FONT_FAMILY, 8.5, "bold"),
-            text_color=TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(0, 5))
+        p_col = ctk.CTkFrame(pf_row, fg_color="transparent")
+        p_col.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ctk.CTkLabel(p_col, text="PROVIDER", font=(FONT_FAMILY, 8.5, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 4))
         self.provider_dd = ModernDropdown(
-            parent,
+            p_col,
             root_window=self.winfo_toplevel(),
             options=list(PROVIDER_NAMES),
             initial=cur_prov,
@@ -2403,18 +3223,13 @@ class GenoSettingsPage(ctk.CTkFrame):
             height=36,
             font_size=11,
         )
-        self.provider_dd.pack(fill="x", pady=(0, 12))
+        self.provider_dd.pack(fill="x")
 
-        # 2) MODEL NAME
-        ctk.CTkLabel(
-            parent,
-            text="MODEL NAME",
-            font=(FONT_FAMILY, 8.5, "bold"),
-            text_color=TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(0, 5))
-        saved_model_id = (prov_cfg.get("model_name") or spec.default_model).strip()
+        m_col = ctk.CTkFrame(pf_row, fg_color="transparent")
+        m_col.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        ctk.CTkLabel(m_col, text="MODEL NAME", font=(FONT_FAMILY, 8.5, "bold"), text_color=TEXT_SECONDARY).pack(anchor="w", pady=(0, 4))
         self.model_entry = ctk.CTkEntry(
-            parent,
+            m_col,
             height=36,
             corner_radius=10,
             fg_color=BG_INPUT,
@@ -2426,19 +3241,33 @@ class GenoSettingsPage(ctk.CTkFrame):
             font=(FONT_MONO, 10.5),
         )
         self.model_entry.insert(0, saved_model_id)
-        self.model_entry.pack(fill="x", pady=(0, 12))
+        self.model_entry.pack(fill="x")
         self.model_entry.bind("<FocusIn>", lambda _e: self.model_entry.configure(border_color=ACCENT_RED))
         self.model_entry.bind("<FocusOut>", lambda _e: self.model_entry.configure(border_color=BORDER_INPUT))
 
-        # 3) API KEY + Inline Save button
-        ctk.CTkLabel(
-            parent,
-            text="API KEY",
-            font=(FONT_FAMILY, 8.5, "bold"),
-            text_color=TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(0, 5))
+        def _sync_subagent_from_model(_e=None):
+            if not getattr(self, "_subagent_tracks_model", False):
+                return
+            sub_e = getattr(self, "subagent_entry", None)
+            if sub_e is None or not sub_e.winfo_exists():
+                return
+            m_txt = (self.model_entry.get() or "").strip()
+            sub_e.delete(0, "end")
+            if m_txt:
+                sub_e.insert(0, m_txt)
+            sub_e.configure(placeholder_text=m_txt or spec.default_model)
 
-        key_row = ctk.CTkFrame(parent, fg_color="transparent")
+        self.model_entry.bind("<KeyRelease>", _sync_subagent_from_model, add="+")
+        self.model_entry._entry.bind("<<GenoAfterPaste>>", _sync_subagent_from_model, add="+")
+
+        # API Key row
+        k_hdr = ctk.CTkFrame(inner, fg_color="transparent")
+        k_hdr.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(k_hdr, text="API KEY", font=(FONT_FAMILY, 8.5, "bold"), text_color=TEXT_SECONDARY).pack(side="left")
+        if has_llm_key:
+            ctk.CTkLabel(k_hdr, text="saved", font=(FONT_FAMILY, 9.5, "bold"), text_color=TEXT_GREEN).pack(side="left", padx=(6, 0))
+
+        key_row = ctk.CTkFrame(inner, fg_color="transparent")
         key_row.pack(fill="x")
         key_row.grid_columnconfigure(0, weight=1)
         key_row.grid_columnconfigure(1, weight=0)
@@ -2451,7 +3280,7 @@ class GenoSettingsPage(ctk.CTkFrame):
             border_width=1,
             border_color=BORDER_INPUT,
             text_color=TEXT_PRIMARY,
-            placeholder_text="Paste API key",
+            placeholder_text="Paste your API key",
             placeholder_text_color="#6E6E74",
             show="•",
             font=(FONT_FAMILY, 11),
@@ -2461,36 +3290,154 @@ class GenoSettingsPage(ctk.CTkFrame):
             self.api_key_entry._entry.configure(show="•")
         self.api_key_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
-        def _on_key_focus_in(_e):
-            self.api_key_entry.configure(border_color=ACCENT_RED)
-            self.api_key_entry._entry.configure(show="•")
-
-        def _on_key_focus_out(_e):
-            self.api_key_entry.configure(border_color=BORDER_INPUT)
-            if self.api_key_entry.get():
-                self.api_key_entry._entry.configure(show="•")
-
         def _on_key_input(_e):
             self.api_key_entry._entry.configure(show="•")
             self._sync_save_key_button()
 
-        self.api_key_entry.bind("<FocusIn>", _on_key_focus_in, add="+")
-        self.api_key_entry.bind("<FocusOut>", _on_key_focus_out, add="+")
+        self.api_key_entry.bind("<FocusIn>", lambda _e: self.api_key_entry.configure(border_color=ACCENT_RED), add="+")
+        self.api_key_entry.bind("<FocusOut>", lambda _e: self.api_key_entry.configure(border_color=BORDER_INPUT), add="+")
         self.api_key_entry.bind("<KeyPress>", lambda _e: self.api_key_entry._entry.configure(show="•"), add="+")
         self.api_key_entry.bind("<KeyRelease>", _on_key_input, add="+")
+        self.api_key_entry._entry.bind("<<GenoAfterPaste>>", _on_key_input, add="+")
 
         self.save_key_btn = ctk.CTkButton(
             key_row,
             text="Save",
-            width=54,
+            width=64,
             height=36,
-            corner_radius=12,
+            corner_radius=18,
             font=(FONT_FAMILY, 11, "bold"),
             text_color=TEXT_DARK,
             command=self._save_provider_key,
         )
         self.save_key_btn.grid(row=0, column=1, sticky="e")
         self._sync_save_key_button()
+
+        # Subagent model section (`↓ DELEGATES` -> crimson sub-box) when Agent Team is selected
+        self.subagent_entry = None
+        self.subagent_hdr_lbl = None
+        if cur_mode == "team":
+            self._subagent_tracks_model = (sub_val == saved_model_id)
+            pipe = ctk.CTkFrame(inner, fg_color="transparent")
+            pipe.pack(fill="x", pady=(6, 4))
+            ctk.CTkLabel(
+                pipe,
+                text="│  ↓  D E L E G A T E S",
+                font=(FONT_FAMILY, 9.5, "bold"),
+                text_color=ACCENT_RED,
+            ).pack(anchor="center")
+
+            sub_box = ctk.CTkFrame(
+                inner,
+                fg_color="#140B0B",
+                border_width=1,
+                border_color="#4A2523",
+                corner_radius=12,
+            )
+            sub_box.pack(fill="x")
+            sub_in = ctk.CTkFrame(sub_box, fg_color="transparent")
+            sub_in.pack(fill="x", padx=12, pady=10)
+
+            self.subagent_hdr_lbl = ctk.CTkLabel(
+                sub_in,
+                text=f"SUBAGENT MODEL  ·  {cur_prov.upper()}",
+                font=(FONT_FAMILY, 8.5, "bold"),
+                text_color=TEXT_SECONDARY,
+            )
+            self.subagent_hdr_lbl.pack(anchor="w", pady=(0, 4))
+
+            self.subagent_entry = ctk.CTkEntry(
+                sub_in,
+                height=36,
+                corner_radius=10,
+                fg_color=BG_INPUT,
+                border_width=1,
+                border_color=BORDER_INPUT,
+                text_color=TEXT_PRIMARY,
+                placeholder_text=saved_model_id,
+                placeholder_text_color="#6E6E74",
+                font=(FONT_MONO, 10.5),
+            )
+            self.subagent_entry.insert(0, sub_val)
+            self.subagent_entry.pack(fill="x")
+
+            def _on_subagent_edit(_e=None):
+                s_txt = (self.subagent_entry.get() or "").strip()
+                m_txt = (self.model_entry.get() or "").strip()
+                self._subagent_tracks_model = (not s_txt) or (s_txt == m_txt)
+
+            self.subagent_entry.bind("<FocusIn>", lambda _e: self.subagent_entry.configure(border_color=ACCENT_RED), add="+")
+            self.subagent_entry.bind("<FocusOut>", lambda _e: self.subagent_entry.configure(border_color=BORDER_INPUT), add="+")
+            self.subagent_entry.bind("<KeyRelease>", _on_subagent_edit, add="+")
+            self.subagent_entry._entry.bind("<<GenoAfterPaste>>", _on_subagent_edit, add="+")
+
+            note_row = ctk.CTkFrame(sub_in, fg_color="transparent")
+            note_row.pack(fill="x", pady=(8, 0))
+            ctk.CTkLabel(
+                note_row,
+                text="auto",
+                font=(FONT_FAMILY, 9, "bold"),
+                fg_color="#102117",
+                text_color=TEXT_GREEN,
+                corner_radius=8,
+                padx=7,
+                pady=1,
+            ).pack(side="left", padx=(0, 6))
+            ctk.CTkLabel(
+                note_row,
+                text="Defaults to Model name. Type a faster model if you want cheaper subagents.",
+                font=(FONT_FAMILY, 10),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+            ).pack(side="left", fill="x", expand=True)
+
+        # Wizard Footer: Back | Finish
+        tk.Frame(inner, height=1, bg="#2A2A30", bd=0, highlightthickness=0).pack(fill="x", pady=(14, 10))
+        foot = ctk.CTkFrame(inner, fg_color="transparent")
+        foot.pack(fill="x")
+        ctk.CTkButton(
+            foot,
+            text="Back",
+            width=64,
+            height=32,
+            fg_color="transparent",
+            hover_color="#23232A",
+            text_color=TEXT_SECONDARY,
+            font=(FONT_FAMILY, 11.5),
+            command=lambda: _go_step(0),
+        ).pack(side="left")
+
+        def _finish_wizard():
+            # Persist edited model name & subagent model seamlessly even if key was already saved
+            prov_now = self.provider_dd.selected
+            spec_now = get_provider(prov_now)
+            m_now = (self.model_entry.get() or "").strip() or spec_now.default_model
+            k_now = (self.api_key_entry.get() or "").strip()
+            if k_now:
+                self.backend.save_api_key(spec_now.name, m_now, k_now)
+            else:
+                self.backend.update_setting("selected_provider", spec_now.name)
+                self.backend.update_setting("llm_model", m_now)
+            if cur_mode == "team" and self.subagent_entry is not None and self.subagent_entry.winfo_exists():
+                sub_now = (self.subagent_entry.get() or "").strip() or m_now
+                self.backend.update_setting("subagent_model", sub_now)
+            self._wiz_view = "summary"
+            self._refresh_hub_in_use_badges()
+            self._clear_detail_panel()
+            self._render_ai_providers_panel()
+
+        ctk.CTkButton(
+            foot,
+            text="Finish",
+            width=96,
+            height=34,
+            corner_radius=17,
+            fg_color=ACCENT_RED,
+            hover_color=ACCENT_RED_HOV,
+            text_color=TEXT_DARK,
+            font=(FONT_FAMILY, 11.5, "bold"),
+            command=_finish_wizard,
+        ).pack(side="right")
 
     def _on_stt_provider_changed(self, provider: str):
         spec = get_stt_provider(provider)
@@ -2528,17 +3475,33 @@ class GenoSettingsPage(ctk.CTkFrame):
         if not ok:
             self.show_toast("Could not save Speech-to-Text API key securely on this system.", accent=ACCENT_RED, duration_ms=5000)
             return
+        self._speech_mode = "cloud"
+        self._speech_editing = False
+        self._render_offline_voice_row(force=True)
         self.show_toast(f"Speech-to-Text saved: {spec.name} ({model_name})", accent=TEXT_GREEN)
 
     def _on_provider_changed(self, provider: str):
         spec = get_provider(provider)
+        self.backend.state["selected_provider"] = spec.name
         cfg = self.backend.state.get("provider_configs", {}).get(
             spec.name, {"model_name": spec.default_model, "api_key": ""}
         )
         saved_model_id = (cfg.get("model_name") or spec.default_model).strip()
+        # Reset subagent model override so it defaults to the new provider's Model name in-place
+        self.backend.state["subagent_model"] = ""
+        self._subagent_tracks_model = True
         self.model_entry.delete(0, "end")
         self.model_entry.configure(placeholder_text=spec.default_model)
         self.model_entry.insert(0, saved_model_id)
+
+        sub_e = getattr(self, "subagent_entry", None)
+        if sub_e is not None and sub_e.winfo_exists():
+            sub_e.delete(0, "end")
+            sub_e.configure(placeholder_text=saved_model_id)
+            sub_e.insert(0, saved_model_id)
+        sub_hdr = getattr(self, "subagent_hdr_lbl", None)
+        if sub_hdr is not None and sub_hdr.winfo_exists():
+            sub_hdr.configure(text=f"SUBAGENT MODEL  ·  {spec.name.upper()}")
 
         self.api_key_entry.delete(0, "end")
         if cfg.get("api_key"):
@@ -2564,6 +3527,11 @@ class GenoSettingsPage(ctk.CTkFrame):
         if not ok:
             self.show_toast("Could not save API key securely on this system.", accent=ACCENT_RED, duration_ms=5000)
             return
+        sub_e = getattr(self, "subagent_entry", None)
+        if sub_e is not None and sub_e.winfo_exists():
+            sub_now = (sub_e.get() or "").strip() or model_name
+            self.backend.update_setting("subagent_model", sub_now)
+        self._refresh_hub_in_use_badges()
         # If provider doesn't include Whisper STT (e.g. DeepSeek/Gemini) and user has no STT configured yet,
         # surface a helpful amber tip instead of letting the mic fail silently later.
         needs_stt_tip = False
@@ -2589,6 +3557,7 @@ class GenoSettingsPage(ctk.CTkFrame):
         return (
             bool(self.backend.state.get("whisper_offline_installed", False)),
             bool(self.backend.state.get("process_offline", False)),
+            str(self.backend.state.get("stt_mode") or "subscription"),
             str(w_dl.get("status") or ""),
             round(float(w_dl.get("percent") or 0.0), 1),
         )
@@ -2605,7 +3574,14 @@ class GenoSettingsPage(ctk.CTkFrame):
             round(float(l_dl.get("percent") or 0.0), 1),
         )
 
-    def _on_window_focus_refresh_local(self, _event=None):
+    def _on_window_focus_refresh_local(self, event=None):
+        # Ignore child-widget <FocusIn> events (Tk propagates <FocusIn> to the toplevel for every click!)
+        if event is not None:
+            try:
+                if event.widget is not self.winfo_toplevel():
+                    return
+            except Exception:
+                return
         if not self.winfo_exists() or not self.winfo_ismapped():
             return
         if self.whisper_downloading or self.llm_downloading:
@@ -2613,7 +3589,7 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._refresh_local_status_async()
 
     def _schedule_local_status_watchdog(self):
-        """Periodically verify Whisper & Ollama presence on disk so deletions flip UI back to Download."""
+        """Periodically verify Whisper & Ollama presence on disk without spamming refreshes."""
         if not self.winfo_exists():
             return
 
@@ -2625,12 +3601,16 @@ class GenoSettingsPage(ctk.CTkFrame):
                 self._refresh_local_status_async()
             self._schedule_local_status_watchdog()
 
-        self._local_watchdog_job = self.after(4000, _tick)
+        self._local_watchdog_job = self.after(20000, _tick)
 
     def _refresh_local_status_async(self, force_redraw: bool = False):
-        """Check real Whisper + Ollama installation status off the GUI thread."""
+        """Check real Whisper + Ollama installation status off the GUI thread (throttled)."""
         if self._local_refresh_inflight:
             return
+        now = time.monotonic()
+        if not force_redraw and (now - self._last_local_refresh_ts) < 10.0:
+            return
+        self._last_local_refresh_ts = now
         self._local_refresh_inflight = True
 
         def _worker():
@@ -2648,15 +3628,13 @@ class GenoSettingsPage(ctk.CTkFrame):
     def _apply_refreshed_local_ui(self, force_redraw: bool = False):
         if not self.winfo_exists():
             return
-        # Update Card 3 `Process voice offline` (Download button <-> Switch) only on real change
-        if not self.whisper_downloading:
+        # Update Voice Processing ONLY on real Whisper install/download state change,
+        # and NEVER clobber an active Cloud STT edit form.
+        if not self.whisper_downloading and not self._speech_editing:
             w_sig = self._current_whisper_ui_sig()
             if force_redraw or w_sig != self._last_whisper_ui_sig:
                 self._last_whisper_ui_sig = w_sig
-                self._render_offline_voice_row()
-                if self.active_hub_idx == 1 and hasattr(self, "detail_container") and self.detail_container.winfo_exists():
-                    self._clear_detail_panel()
-                    self._render_ai_providers_panel()
+                self._render_offline_voice_row(force=False)
 
         if (
             self.active_hub_idx == 2
@@ -2921,6 +3899,7 @@ class GenoSettingsPage(ctk.CTkFrame):
             self.show_toast("Local model or Ollama was removed — download it again first.", accent=ACCENT_RED)
             return
         self.backend.set_ai_mode("local")
+        self._refresh_hub_in_use_badges()
         if getattr(self, "local_mode_btn", None) is not None and self.local_mode_btn.winfo_exists():
             self.local_mode_btn.configure(
                 text="Active ✓",
@@ -3213,10 +4192,5 @@ if __name__ == "__main__":
     ctk.set_appearance_mode("dark")
     root = ctk.CTk()
     root.title("GENO — Preferences & Settings")
-    root.geometry("1180x760")
-    root.minsize(960, 620)
-    root.configure(fg_color=BG_MAIN)
-
-    page = GenoSettingsPage(root)
-    page.pack(fill="both", expand=True)
-    root.mainloop()
+    root.geometry("1020x660")
+    root

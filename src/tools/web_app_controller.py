@@ -336,14 +336,60 @@ def _locate_element(page: Page, element_name: str, *, for_input: bool = False):
         return page.locator(f'[data-geno-id="{gid}"]').first
 
     if target.startswith("css="):
-        return page.locator(target[4:]).first
+        raw_css = target[4:]
+        vis = page.locator(raw_css).locator("visible=true").first
+        try:
+            if vis.count() > 0:
+                return vis
+        except Exception:
+            pass
+        return page.locator(raw_css).first
 
     if _CSS_HINT_RE.search(target):
-        loc = page.locator(target).first
-        if loc.count() > 0:
-            return loc
+        try:
+            vis_loc = page.locator(target).locator("visible=true").first
+            if vis_loc.count() > 0:
+                return vis_loc
+        except Exception:
+            pass
+        try:
+            loc = page.locator(target).first
+            if loc.count() > 0:
+                return loc
+        except Exception:
+            pass
 
-    if for_input:
+    t_low = target.lower()
+    is_search_hint = any(k in t_low for k in ("search", "بحث", "combobox", "query", "input", "textbox", "textarea"))
+    is_explicit_input_hint = any(
+        k in t_low
+        for k in (
+            "input",
+            "search_query",
+            "combobox",
+            "textbox",
+            "textarea",
+            "searchbox",
+            "search box",
+            "search bar",
+            "مربع البحث",
+            "خانة البحث",
+        )
+    )
+
+    def _search_input_fallbacks() -> list:
+        return [
+            page.locator('input[name="search_query"]:visible').first,
+            page.locator('input[type="search"]:visible').first,
+            page.locator('input[name="q"]:visible, textarea[name="q"]:visible').first,
+            page.locator('input[role="combobox"]:visible').first,
+            page.locator(
+                'input[placeholder*="search" i]:visible, input[placeholder*="بحث"]:visible'
+            ).first,
+            page.locator('input[aria-label*="search" i]:visible, input[aria-label*="بحث"]:visible').first,
+        ]
+
+    if for_input or is_explicit_input_hint:
         safe_target = target.replace("\\", "\\\\").replace('"', '\\"')
         candidates_list = [
             page.get_by_placeholder(target, exact=False).first,
@@ -351,26 +397,15 @@ def _locate_element(page: Page, element_name: str, *, for_input: bool = False):
             page.get_by_role("textbox", name=target, exact=False).first,
             page.get_by_role("combobox", name=target, exact=False).first,
             page.locator(
-                f'input[aria-label*="{safe_target}" i], textarea[aria-label*="{safe_target}" i]'
+                f'input[aria-label*="{safe_target}" i]:visible, textarea[aria-label*="{safe_target}" i]:visible'
             ).first,
         ]
-        t_low = target.lower()
-        if any(k in t_low for k in ("search", "بحث", "combobox", "query", "input")):
-            candidates_list.extend(
-                [
-                    page.locator('input[name="search_query"]:visible').first,
-                    page.locator('input[type="search"]:visible').first,
-                    page.locator('input[name="q"]:visible, textarea[name="q"]:visible').first,
-                    page.locator('input[role="combobox"]:visible').first,
-                    page.locator(
-                        'input[placeholder*="search" i]:visible, input[placeholder*="بحث"]:visible'
-                    ).first,
-                ]
-            )
+        if is_search_hint:
+            candidates_list.extend(_search_input_fallbacks())
         candidates_list.append(page.get_by_label(target, exact=False).first)
         candidates = tuple(candidates_list)
     else:
-        candidates = (
+        candidates_list = [
             page.get_by_role("button", name=target, exact=False).first,
             page.get_by_role("checkbox", name=target, exact=False).first,
             page.get_by_role("link", name=target, exact=False).first,
@@ -379,7 +414,10 @@ def _locate_element(page: Page, element_name: str, *, for_input: bool = False):
             page.get_by_role("switch", name=target, exact=False).first,
             page.get_by_label(target, exact=False).first,
             page.get_by_text(target, exact=False).first,
-        )
+        ]
+        if is_search_hint:
+            candidates_list.extend(_search_input_fallbacks())
+        candidates = tuple(candidates_list)
 
     for loc in candidates:
         try:
@@ -435,13 +473,14 @@ def _explore_page(page: Page, max_elements: int) -> str:
     js = """(limit) => {
         const selector = [
             'a[href]', 'button', 'input', 'textarea', 'select',
-            'cr-button', 'cr-icon-button', 'cr-checkbox', 'cr-toggle',
+            'cr-button', 'cr-icon-button', 'cr-checkbox', 'cr-toggle', 'cr-link-row',
             '[role="button"]', '[role="link"]', '[role="textbox"]',
             '[role="searchbox"]', '[role="tab"]', '[role="menuitem"]',
-            '[role="checkbox"]', '[role="switch"]',
+            '[role="checkbox"]', '[role="switch"]', '[role="option"]',
             '[contenteditable="true"]'
         ].join(',');
         const out = [];
+        const seen = new Set();
         let seq = 0;
 
         const iconHint = (el) => {
@@ -470,6 +509,8 @@ def _explore_page(page: Page, max_elements: int) -> str:
             if (!root || out.length >= limit) return;
             for (const el of root.querySelectorAll(selector)) {
                 if (out.length >= limit) break;
+                if (seen.has(el)) continue;
+                seen.add(el);
                 const rect = el.getBoundingClientRect();
                 if (rect.width === 0 || rect.height === 0) continue;
                 const style = window.getComputedStyle(el);
@@ -479,6 +520,7 @@ def _explore_page(page: Page, max_elements: int) -> str:
                     el.getAttribute('aria-label') ||
                     el.getAttribute('placeholder') ||
                     el.getAttribute('title') ||
+                    el.getAttribute('label') ||
                     el.innerText ||
                     el.textContent ||
                     el.value ||
@@ -495,7 +537,14 @@ def _explore_page(page: Page, max_elements: int) -> str:
                 const gid = 'g' + seq;
                 try { el.setAttribute('data-geno-id', gid); } catch (_) {}
                 const ctx = rowContext(el);
-                out.push(`[${gid}] [${role}] ${label}${ctx}`);
+                let ytTag = '';
+                if (el.tagName === 'A') {
+                    const href = String(el.getAttribute('href') || '');
+                    if (href.includes('/playlist?list=')) ytTag = ' (playlist)';
+                    else if (href.includes('/watch?v=') && href.includes('list=')) ytTag = ' (playlist-video)';
+                    else if (href.includes('/watch?v=')) ytTag = ' (video)';
+                }
+                out.push(`[${gid}] [${role}] ${label}${ytTag}${ctx}`);
             }
             for (const el of root.querySelectorAll('*')) {
                 if (out.length >= limit) break;
@@ -503,6 +552,15 @@ def _explore_page(page: Page, max_elements: int) -> str:
             }
         };
 
+        // On chrome://settings pages, inspect main settings content BEFORE the left sidebar menu
+        const settingsUi = document.querySelector('settings-ui');
+        if (settingsUi && settingsUi.shadowRoot) {
+            const mainEl = settingsUi.shadowRoot.querySelector('settings-main');
+            if (mainEl && mainEl.shadowRoot) collect(mainEl.shadowRoot);
+        }
+        // On YouTube, inspect primary content (#primary / ytd-page-manager) BEFORE left navigation links
+        const ytPrimary = document.querySelector('ytd-page-manager #primary, ytd-page-manager');
+        if (ytPrimary) collect(ytPrimary);
         collect(document);
         return out;
     }"""
@@ -608,11 +666,13 @@ def _execute_action(
             except Exception:
                 pass
             loc.click(timeout=4500)
-            return True, f"Clicked '{element_name}'.", page
+            time.sleep(0.45)
+            return True, f"Clicked '{element_name}'. Current page: {page.title()} ({page.url})", page
         except Exception as first_exc:
             try:
                 loc.click(force=True, timeout=3000)
-                return True, f"Clicked '{element_name}' (force).", page
+                time.sleep(0.45)
+                return True, f"Clicked '{element_name}' (force). Current page: {page.title()} ({page.url})", page
             except Exception:
                 hint_buttons = ""
                 try:
@@ -728,6 +788,7 @@ def web_app_controller(
     action: str = "explore",
     element_name: str = "",
     text_data: str = "",
+    url: str = "",
     steps: Optional[list[dict[str, Any]] | str] = None,
     tab_index: Optional[int] = None,
     port: int = 9222,
@@ -737,6 +798,8 @@ def web_app_controller(
     max_elements: int = 80,
 ) -> str:
     action = action.strip().lower()
+    if not text_data and url:
+        text_data = url
     if action in {"open", "launch"} and steps:
         action = "sequence"
     if not app_name.strip():
@@ -766,6 +829,7 @@ def web_app_controller(
 
                     results: list[str] = []
                     total = len(steps)
+                    carry_input_element = ""
                     for idx, step in enumerate(steps, start=1):
                         if isinstance(step, dict) and not step.get("action") and len(step) == 1:
                             only_k, only_v = next(iter(step.items()))
@@ -788,30 +852,45 @@ def web_app_controller(
                             results.append(f"Step {idx}/{total}: Waited {secs}s.")
                             continue
 
+                        step_elem = _first_step_str(
+                            step,
+                            (
+                                "element_name",
+                                "element",
+                                "selector",
+                                "target",
+                                "name",
+                                "field",
+                                "label",
+                                "placeholder",
+                                "input",
+                            ),
+                        )
+                        if step_action in {"type", "fill"} and not step_elem and carry_input_element:
+                            step_elem = carry_input_element
+                        carry_input_element = ""
+
                         ok, msg, page = _execute_action(
                             browser,
                             page,
                             action=step_action,
-                            element_name=_first_step_str(
-                                step,
-                                (
-                                    "element_name",
-                                    "element",
-                                    "selector",
-                                    "target",
-                                    "name",
-                                    "field",
-                                    "label",
-                                    "placeholder",
-                                    "input",
-                                ),
-                            ),
+                            element_name=step_elem,
                             text_data=_first_step_str(
                                 step, ("text_data", "key", "keys", "shortcut", "text", "url", "value", "direction")
                             ),
                             tab_index=step.get("tab_index"),
                             max_elements=max_elements,
                         )
+                        if not ok and step_action == "click" and idx < total:
+                            next_step = steps[idx]
+                            next_act = str(next_step.get("action", "")).strip().lower() if isinstance(next_step, dict) else ""
+                            if next_act in {"type", "fill"}:
+                                # `type`/`fill` already locates, clicks, and focuses the input box with full input fallbacks.
+                                carry_input_element = step_elem or "search"
+                                results.append(
+                                    f"Step {idx}/{total}: Soft-skipped pre-click on '{step_elem}' (next '{next_act}' step will focus input directly)."
+                                )
+                                continue
                         results.append(f"Step {idx}/{total}: {msg}")
                         if not ok and stop_on_error:
                             break

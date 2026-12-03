@@ -5,6 +5,7 @@ import tkinter as tk
 import customtkinter as ctk
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageTk
+from gui.rtl import ArabicAwareEntryMixin, fix_arabic, has_arabic
 
 # ==============================================================================
 #  PALETTE & FONTS (Matched to GENO Dark Crimson Theme)
@@ -620,7 +621,15 @@ class SignUpRenderer:
         if self.error_text:
             d_err = ImageDraw.Draw(frame)
             e_font = _font("body", 11.5 * s)
-            err_disp = self.error_text
+            err_raw = self.error_text
+            if has_arabic(err_raw):
+                try:
+                    e_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", max(9, int(round(11.5 * s))))
+                except OSError:
+                    pass
+                err_disp = fix_arabic(err_raw)
+            else:
+                err_disp = err_raw
             max_err_w = self.form_w - 4 * s
             while len(err_disp) > 8 and d_err.textlength(err_disp, font=e_font) > max_err_w:
                 err_disp = err_disp[:-4].rstrip() + "..."
@@ -717,7 +726,7 @@ class SignUpRenderer:
 # ==============================================================================
 #  SEAMLESS DARK ENTRY (Clean input matching the video boxes)
 # ==============================================================================
-class _SignUpEntry(tk.Entry):
+class _SignUpEntry(ArabicAwareEntryMixin, tk.Entry):
     def __init__(self, master, is_password=False, on_focus_change=None, on_submit=None):
         super().__init__(
             master,
@@ -731,14 +740,16 @@ class _SignUpEntry(tk.Entry):
             highlightthickness=0,
             relief="flat",
         )
+        self._ar_active_fg = INPUT_FG_HEX
         self.on_focus_change = on_focus_change
         self.on_submit = on_submit
         self.bind("<FocusIn>", lambda _e: self.on_focus_change(True) if self.on_focus_change else None)
         self.bind("<FocusOut>", lambda _e: self.on_focus_change(False) if self.on_focus_change else None)
+        self._init_arabic_entry(is_password=is_password)
         self.bind("<Return>", lambda _e: self.on_submit() if self.on_submit else None)
 
     def get_value(self) -> str:
-        return self.get().strip()
+        return self.get_logical_value()
 
 
 # ==============================================================================

@@ -21,6 +21,7 @@ import math
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any, Dict, List, Optional, Sequence
@@ -78,7 +79,7 @@ Analyze the latest user interaction and executed tools, and extract ONLY genuine
 Rules:
 1. LONG-TERM MEMORY (`memory_type="long_term"`):
    - `preference`: User likes/dislikes, preferred apps, response style.
-   - `fact`: Personal facts, system setup, paths, names.
+   - `fact`: Personal facts, user's name (ALWAYS save when user says "my name is ..." or "أنا اسمي ..."), system setup, paths, names.
    - `project`: Ongoing projects, repositories, goals.
    - `rule`: Explicit instructions or constraints set by the user.
 
@@ -256,6 +257,22 @@ def get_shared_memory_manager() -> MemoryManager:
 # ------------------------------------------------------------------
 # 4. أدوات مساعدة للتطبيع واستخراج JSON ومعالجة السجل
 # ------------------------------------------------------------------
+
+class _RateLimitSkipError(RuntimeError):
+    """Internal signal to skip background memory extraction quietly on provider 429/TPD."""
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    low = str(exc or "").lower()
+    return (
+        "429" in low
+        or "rate limit" in low
+        or "rate_limit" in low
+        or "413" in low
+        or "quota" in low
+        or "tokens per day" in low
+    )
+
 
 def _normalize_text(text: str) -> str:
     cleaned = (text or "").strip().lower()
@@ -534,25 +551,52 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
         with self._llm_call_lock:
             try:
                 return self.model.invoke(msg_list)
-            except Exception:
+            except Exception as exc:
+                # Retry short TPM rate-limit cooldowns (e.g. Groq `Please try again in 380ms`)
+                low = str(exc or "").lower()
+                m = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s*(ms|s)\b", low) if ("429" in low or "rate limit" in low) else None
+                if m:
+                    wait_s = (float(m.group(1)) / 1000.0) if m.group(2) == "ms" else float(m.group(1))
+                    if wait_s <= 5.0:
+                        log.warning("Short 429 cooldown (%.2fs) in _invoke_model_locked; retrying once.", wait_s + 0.2)
+                        time.sleep(wait_s + 0.2)
+                        try:
+                            return self.model.invoke(msg_list)
+                        except Exception:
+                            pass
                 fb = getattr(self, "fallback_model", None)
                 if fb is not None:
-                    log.warning(
-                        "Primary model failed in _invoke_model_locked; using fallback model.",
-                        exc_info=True,
-                    )
+                    if "429" in low or "rate limit" in low or "quota" in low:
+                        log.warning(
+                            "Primary model hit rate/quota limit (%s); switching to fallback model.",
+                            str(exc).splitlines()[0][:180],
+                        )
+                    else:
+                        log.warning(
+                            "Primary model failed in _invoke_model_locked; using fallback model.",
+                            exc_info=True,
+                        )
                     return fb.invoke(msg_list)
                 raise
 
     def _invoke_extractor_model(self, messages: Sequence[BaseMessage]) -> Any:
         if self.extractor_llm is not None:
+            from agent.langchain_agent import (
+                get_model_name,
+                is_model_on_cooldown,
+                mark_model_rate_limited,
+            )
+
+            ext_name = get_model_name(self.extractor_llm)
+            if ext_name and is_model_on_cooldown(ext_name) > 0.0:
+                raise _RateLimitSkipError(f"Extractor model '{ext_name}' is on cooldown.")
             try:
                 return self.extractor_llm.invoke(list(messages))
             except Exception as exc:
-                low = str(exc or "").lower()
-                if "429" in low or "rate limit" in low or "413" in low or "quota" in low:
-                    log.info("Skipping background memory extraction due to provider rate limit.")
-                    raise
+                if _is_rate_limit_error(exc):
+                    if ext_name:
+                        mark_model_rate_limited(ext_name, exc)
+                    raise _RateLimitSkipError("Provider rate limit on background memory extraction.") from exc
                 log.warning(
                     "Extractor model failed; falling back to primary model: %s",
                     str(exc)[:180],
@@ -579,9 +623,11 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
             ordered.append(mem_msg)
 
         ordered.extend(history_snapshot)
+        infer_lang_fn = getattr(_agent_mod, "_infer_reply_language", None)
+        resolved_lang = infer_lang_fn(user_text, language) if callable(infer_lang_fn) else language
         build_lang_fn = getattr(_agent_mod, "_build_language_directive", None)
         if callable(build_lang_fn):
-            lang_msg = build_lang_fn(language)
+            lang_msg = build_lang_fn(resolved_lang)
             if lang_msg is not None:
                 ordered.append(lang_msg)
         ordered.append(HumanMessage(content=user_text))
@@ -821,11 +867,21 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
             return
 
         try:
-            HistoryManager.add_message(
-                user_request=clean_user,
-                tools_used=records_copy,
-                ai_response=clean_assistant,
-            )
+            pending_id = getattr(self, "_pending_history_msg_id", None)
+            self._pending_history_msg_id = None
+            updated_row = None
+            if pending_id is not None:
+                updated_row = HistoryManager.update_message(
+                    int(pending_id),
+                    tools_used=records_copy,
+                    ai_response=clean_assistant,
+                )
+            if updated_row is None:
+                HistoryManager.add_message(
+                    user_request=clean_user,
+                    tools_used=records_copy,
+                    ai_response=clean_assistant,
+                )
         except Exception:
             log.exception("Failed to save message to `messages` table.")
 
@@ -902,8 +958,13 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
                 assistant_text=assistant_text,
                 executed_records=executed_records,
             )
-        except Exception:
-            log.warning("Background memory extraction failed.", exc_info=True)
+        except _RateLimitSkipError as exc:
+            log.info("Skipping background memory extraction (%s).", exc)
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                log.info("Skipping background memory extraction due to provider rate limit.")
+            else:
+                log.warning("Background memory extraction failed.", exc_info=True)
 
     def _extract_and_store_memories(
         self,

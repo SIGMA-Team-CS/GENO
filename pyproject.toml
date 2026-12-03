@@ -8,7 +8,14 @@ version = "0.1.0"
 description = "GENO — Bilingual Linux Desktop Voice Assistant"
 readme = "README.md"
 license = { file = "LICENSE" }
+authors = [{ name = "SIGMA Team CS" }]
 requires-python = ">=3.10"
+
+[project.urls]
+Homepage = "https://github.com/SIGMA-Team-CS/GENO"
+Repository = "https://github.com/SIGMA-Team-CS/GENO"
+Issues = "https://github.com/SIGMA-Team-CS/GENO/issues"
+Team = "https://github.com/SIGMA-Team-CS"
 dependencies = [
     "playwright>=1.55.0",
     "psutil>=6.0.0",
@@ -25,6 +32,7 @@ ui = [
     "customtkinter>=5.2.0",
     "pillow>=10.0.0",
     "numpy>=1.26.0",
+    "opencv-python-headless>=4.10.0",
 ]
 agent = [
     "langchain>=1.0.0",
@@ -64,11 +72,13 @@ py-modules = [
     "backend_client",
     "config",
     "daemon",
+    "device_identity",
     "ipc",
     "llm_providers",
     "local_models",
     "paths",
     "secrets_store",
+    "system_deps",
 ]
 
 [tool.setuptools.packages.find]
@@ -86,5 +96,4 @@ include = [
 ]
 
 [tool.setuptools.package-data]
-assets = ["sounds/*.mp3"]
-gui = ["icons/*.png"]
+assets = ["sounds/*.mp3", "icons/*.png"]

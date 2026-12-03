@@ -200,10 +200,12 @@ class GenoController:
         for idx, rec in enumerate(executed_records, start=1):
             tname = rec.get("tool", "?")
             tstatus = rec.get("status", "?")
+            sub = rec.get("subagent") or ""
+            sub_tag = f" [{sub}]" if sub else ""
             targs = rec.get("arguments") or {}
             brief_args = ", ".join(f"{k}={str(v)[:32]!r}" for k, v in list(targs.items())[:3])
             brief_res = str(rec.get("result") or "").replace("\n", " ")[:120]
-            log.info("Tool %d/%d: %s(%s) [%s] -> %s", idx, len(executed_records), tname, brief_args, tstatus, brief_res)
+            log.info("Tool %d/%d%s: %s(%s) [%s] -> %s", idx, len(executed_records), sub_tag, tname, brief_args, tstatus, brief_res)
 
         log.info(
             "ReAct turn completed (%d tool call(s))",

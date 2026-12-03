@@ -25,6 +25,7 @@ Architecture (clean-room GENO design):
 
 from __future__ import annotations
 
+import ast
 import difflib
 import json
 import logging
@@ -131,10 +132,19 @@ class OCRBox:
     width: int
     height: int
     conf: float = 100.0
+    role: str = "TEXT"
+
+    @property
+    def cx(self) -> int:
+        return self.left + self.width // 2
+
+    @property
+    def cy(self) -> int:
+        return self.top + self.height // 2
 
     @property
     def center(self) -> Tuple[int, int]:
-        return (self.left + self.width // 2, self.top + self.height // 2)
+        return (self.cx, self.cy)
 
     @property
     def right(self) -> int:
@@ -485,6 +495,12 @@ def capture_screenshot(output_path: Optional[str] = None) -> Tuple[Path, Tuple[i
     attempts: List[Tuple[str, Any]] = []
 
     if stype == "wayland":
+        if shutil.which("gst-launch-1.0"):
+            def _cap_pipewire():
+                ok, err = _WAYLAND_RD.capture_frame(dest, timeout_sec=5.0)
+                if not ok:
+                    raise RuntimeError(err)
+            attempts.append(("pipewire_screencast", _cap_pipewire))
         def _cap_portal():
             ok, err = _capture_via_xdg_portal(dest, timeout_sec=12.0)
             if not ok:
@@ -710,48 +726,358 @@ def _scale_boxes_to_logical(
             width=max(1, int(round(b.width * sx))),
             height=max(1, int(round(b.height * sy))),
             conf=b.conf,
+            role=b.role,
         )
         for b in boxes
     ]
 
 
-def _preprocess_for_tesseract(image_path: Path) -> Tuple[Path, float, bool]:
-    """Improve Tesseract OCR accuracy on Dark Mode Linux UIs (invert dark screens + 2x upscale).
+def _preprocess_with_opencv(image_path: Path) -> Optional[Tuple[Path, float, bool]]:
+    """Fast CPU-only OpenCV preprocessing for mixed Dark+Light Linux UIs.
 
-    Returns `(processed_path, scale_factor, should_unlink)`.
+    Pipeline (~20-45 ms on 1080p CPU, no GPU required):
+    1. Estimate per-region background luminance via downsampled median blur
+       (ignores thin text strokes and finds each panel/button's true background).
+    2. Invert ONLY dark regions (`bg < 128`) so both dark sidebars/bars and
+       light web pages become dark-text-on-light-background simultaneously.
+    3. Apply CLAHE local contrast enhancement so faint gray/colored labels pop.
+    4. Upscale 2x (`INTER_CUBIC`) + light unsharp mask for crisp Arabic & English glyphs.
     """
     try:
-        from PIL import Image, ImageOps, ImageStat
+        import cv2  # type: ignore[import-not-found]
+        import numpy as np
+    except ImportError:
+        return None
+
+    gray = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+    if gray is None or gray.size == 0:
+        return None
+
+    h, w = gray.shape[:2]
+
+    # 1. Per-region background estimation (fast on 1/4th scale so even 28px-tall dark buttons
+    #    on light pages are detected accurately while 2-4px text strokes are ignored)
+    ds_w = max(32, w // 4)
+    ds_h = max(32, h // 4)
+    small = cv2.resize(gray, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+    bg_small = cv2.medianBlur(small, 5)
+    bg_map = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    # 2. Invert dark UI regions selectively so mixed dark+light screens both read cleanly
+    dark_mask = bg_map < 128
+    if np.any(dark_mask):
+        normalized = gray.copy()
+        normalized[dark_mask] = 255 - normalized[dark_mask]
+    else:
+        normalized = gray
+
+    # 3. Local contrast normalization (helps muted labels & colored buttons)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    enhanced = clahe.apply(normalized)
+
+    # 4. Upscale 2x for small UI fonts + subtle unsharp mask
+    scale = 2.0 if w <= 2560 else 1.0
+    if scale > 1.0:
+        out_img = cv2.resize(
+            enhanced,
+            (int(round(w * scale)), int(round(h * scale))),
+            interpolation=cv2.INTER_CUBIC,
+        )
+    else:
+        out_img = enhanced
+
+    blurred = cv2.GaussianBlur(out_img, (0, 0), 1.0)
+    sharp = cv2.addWeighted(out_img, 1.35, blurred, -0.35, 0)
+
+    fd, tmp_name = tempfile.mkstemp(prefix="geno_ocr_", suffix=".pgm")
+    os.close(fd)
+    proc_path = Path(tmp_name)
+    # Raw grayscale PGM skips PNG compression CPU cost (~5x faster write, native to Tesseract)
+    if not cv2.imwrite(str(proc_path), sharp):
+        try:
+            proc_path.unlink()
+        except OSError:
+            pass
+        return None
+    return proc_path, scale, True
+
+
+def _preprocess_for_tesseract(image_path: Path) -> Tuple[Path, float, bool, str]:
+    """Improve Tesseract OCR accuracy on Dark, Light, and Mixed Linux UIs.
+
+    Uses OpenCV (`cv2`) when installed (per-region dark/light normalization + CLAHE +
+    2x cubic upscale + unsharp mask), falling back to Pillow if OpenCV is unavailable.
+    Returns `(processed_path, scale_factor, should_unlink, prep_tag)`.
+    """
+    try:
+        cv_res = _preprocess_with_opencv(image_path)
+        if cv_res is not None:
+            proc_path, scale, should_unlink = cv_res
+            return proc_path, scale, should_unlink, "cv2"
+    except Exception:
+        pass
+
+    try:
+        from PIL import Image, ImageFilter, ImageOps
+        import numpy as np
+        from scipy.ndimage import median_filter
 
         with Image.open(image_path) as raw_img:
-            gray = raw_img.convert("L")
-            mean_luma = ImageStat.Stat(gray).mean[0]
-            if mean_luma < 130.0:
-                gray = ImageOps.invert(gray)
-            gray = ImageOps.autocontrast(gray, cutoff=1)
+            gray_img = raw_img.convert("L")
+            arr = np.asarray(gray_img, dtype=np.uint8)
+            h, w = arr.shape[:2]
+
+            # Per-region local background estimation (same mixed Dark+Light fix as OpenCV path)
+            small = arr[::8, ::8]
+            k = max(5, min(15, (min(small.shape) // 16) | 1))
+            bg_small = median_filter(small, size=k)
+            bg_map = np.asarray(
+                Image.fromarray(bg_small).resize((w, h), getattr(Image, "Resampling", Image).BILINEAR),
+                dtype=np.uint8,
+            )
+            dark_mask = bg_map < 128
+            if np.any(dark_mask):
+                norm = np.where(dark_mask, 255 - arr, arr).astype(np.uint8)
+            else:
+                norm = arr
+
+            gray = ImageOps.autocontrast(Image.fromarray(norm, mode="L"), cutoff=1)
 
             scale = 2.0 if gray.width <= 2560 else 1.0
             if scale > 1.0:
-                resampling = getattr(Image, "Resampling", Image).LANCZOS
+                resampling = getattr(Image, "Resampling", Image).BICUBIC
                 gray = gray.resize(
                     (int(round(gray.width * scale)), int(round(gray.height * scale))),
                     resampling,
                 )
+            gray = gray.filter(ImageFilter.UnsharpMask(radius=1.0, percent=120, threshold=2))
 
             fd, tmp_name = tempfile.mkstemp(prefix="geno_ocr_", suffix=".png")
             os.close(fd)
             proc_path = Path(tmp_name)
-            gray.save(proc_path, format="PNG")
-            return proc_path, scale, True
+            gray.save(proc_path, format="PNG", compress_level=1)
+            return proc_path, scale, True, "scipy"
     except Exception:
-        return image_path, 1.0, False
+        return image_path, 1.0, False, "raw"
+
+
+_INPUT_TEXT_HINTS = (
+    "search", "find", "type", "enter", "filter", "email", "e-mail",
+    "password", "username", "url", "address", "message", "ask",
+    "بحث", "ابحث", "اكتب", "أكتب", "أدخل", "كلمة المرور", "البريد",
+)
+
+
+def _looks_like_input_hint(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in _INPUT_TEXT_HINTS)
+
+
+def _annotate_ui_roles_with_opencv(image_path: Path, boxes: List[OCRBox]) -> None:
+    """Classify OCR line boxes as interactive controls vs read-only text/labels.
+
+    Mutates ``box.role`` in-place to one of:
+    - ``BUTTON``: tight bordered or solid-fill button/pill/dropdown control
+    - ``INPUT``: text entry / search field
+    - ``ROW``: clickable settings / list / sidebar row container
+    - ``LABEL``: static heading or field label adjacent to an interactive control
+    - ``TEXT``: plain static text (default)
+
+    Runs in ~10-20 ms on CPU and gracefully no-ops if OpenCV is unavailable.
+    """
+    if not boxes:
+        return
+    try:
+        import cv2  # type: ignore[import-untyped]
+        import numpy as np  # type: ignore[import-untyped]
+    except Exception:
+        return
+
+    img = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        return
+    img_h, img_w = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+    # 1. Detect rectangular widget containers (buttons, inputs, clickable rows)
+    # Low threshold (12, 36) catches subtle GNOME/Libadwaita dark-mode cards (e.g. #3d3d3d on #2c2c2c, Δ=17)
+    # as well as crisp 1px row dividers inside grouped AdwPreferencesGroup cards.
+    edges = cv2.Canny(gray, 12, 36)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+
+    # Deduplicate near-identical bounding rects (e.g. inner + outer 1px border)
+    widget_rects: List[Tuple[int, int, int, int]] = []
+    for cnt in contours:
+        x, y, w, h = cv2.boundingRect(cnt)
+        if w < 22 or h < 18:
+            continue
+        if h > 110 or w > int(img_w * 0.90):
+            continue
+        area = w * h
+        if area < 480:
+            continue
+        # Ensure contour outlines a box/rounded-row (cap epsilon at 10px so wide 576x54 rows
+        # never collapse their short vertical edges into 2-3 vertices!)
+        peri = cv2.arcLength(cnt, True)
+        if peri <= 0:
+            continue
+        approx = cv2.approxPolyDP(cnt, min(10.0, 0.03 * peri), True)
+        if len(approx) < 4 or len(approx) > 16:
+            continue
+        widget_rects.append((x, y, w, h))
+
+    # Sort smallest area first so we always find the tightest enclosing container
+    widget_rects.sort(key=lambda r: r[2] * r[3])
+
+    # Track which wide container (if any) enclosed each box for Pass 3
+    box_container: List[Optional[Tuple[int, int, int, int]]] = [None] * len(boxes)
+
+    def _median_border_bgr(l: int, t: int, r: int, b: int, pad_in: int, pad_out: int) -> Optional[Tuple["np.ndarray", float]]:
+        """Sample BGR pixels in a rectangular ring `[pad_in .. pad_out]` around `(l, t, r, b)`."""
+        x0 = max(0, l - pad_out)
+        y0 = max(0, t - pad_out)
+        x1 = min(img_w, r + pad_out)
+        y1 = min(img_h, b + pad_out)
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            return None
+        ix0 = max(x0, l - pad_in)
+        iy0 = max(y0, t - pad_in)
+        ix1 = min(x1, r + pad_in)
+        iy1 = min(y1, b + pad_in)
+        strips = []
+        if iy0 > y0:
+            strips.append(img[y0:iy0, x0:x1].reshape(-1, 3))
+        if y1 > iy1:
+            strips.append(img[iy1:y1, x0:x1].reshape(-1, 3))
+        if ix0 > x0 and iy1 > iy0:
+            strips.append(img[iy0:iy1, x0:ix0].reshape(-1, 3))
+        if x1 > ix1 and iy1 > iy0:
+            strips.append(img[iy0:iy1, ix1:x1].reshape(-1, 3))
+        if not strips:
+            return None
+        pts = np.concatenate(strips, axis=0)
+        if pts.shape[0] < 12:
+            return None
+        return np.median(pts, axis=0).astype(np.float32), float(np.std(pts))
+
+    # Pass 1 & 2: Contour-enclosed widgets + borderless solid-fill pills
+    for idx, box in enumerate(boxes):
+        cx, cy = box.cx, box.cy
+        bx0, by0 = box.left, box.top
+        bx1, by1 = box.left + box.width, box.top + box.height
+
+        best_rect: Optional[Tuple[int, int, int, int]] = None
+        for rx, ry, rw, rh in widget_rects:
+            # Must enclose the box center and be visibly larger than the text itself
+            if not (rx <= cx <= rx + rw and ry <= cy <= ry + rh):
+                continue
+            if rw < box.width + 6 or rh < box.height + 4:
+                continue
+            # Allow slight 2px OCR box overhang at edges
+            if rx > bx0 + 4 or ry > by0 + 4 or (rx + rw) < bx1 - 4 or (ry + rh) < by1 - 4:
+                continue
+            best_rect = (rx, ry, rw, rh)
+            break
+
+        if best_rect is not None:
+            rx, ry, rw, rh = best_rect
+            box_container[idx] = best_rect
+            is_hint = _looks_like_input_hint(box.text)
+
+            if rw <= 340 and rh <= 68 and rw <= max(int(box.width * 3.8), box.width + 120):
+                # Tight button/dropdown/input box
+                if is_hint and rw >= 140:
+                    box.role = "INPUT"
+                else:
+                    box.role = "BUTTON"
+            elif rw >= 160 and 22 <= rh <= 96:
+                # Wide input box or clickable settings/list row
+                if is_hint:
+                    box.role = "INPUT"
+                elif rh <= 44 and box.width < rw * 0.45 and (bx0 - rx) <= 64:
+                    # Slim left-aligned text field (typical 32-44px entry box) alone in container
+                    others_in_rect = sum(
+                        1
+                        for j, ob in enumerate(boxes)
+                        if j != idx and rx <= ob.cx <= rx + rw and ry <= ob.cy <= ry + rh
+                    )
+                    box.role = "INPUT" if others_in_rect == 0 else "ROW"
+                else:
+                    box.role = "ROW"
+            continue
+
+        # Pass 2: Borderless solid-fill button/pill (e.g. GTK4/Material accent buttons)
+        if box.width <= 320 and box.height <= 44:
+            inner_res = _median_border_bgr(bx0, by0, bx1, by1, pad_in=1, pad_out=5)
+            outer_res = _median_border_bgr(bx0, by0, bx1, by1, pad_in=16, pad_out=26)
+            if inner_res is not None and outer_res is not None:
+                in_col, in_std = inner_res
+                out_col, _ = outer_res
+                diff = float(np.linalg.norm(in_col - out_col))
+                if diff >= 24.0 and in_std <= 32.0:
+                    box.role = "INPUT" if _looks_like_input_hint(box.text) else "BUTTON"
+
+    # Pass 3: Adjacency / Label classification
+    # Plain text sitting beside or directly above an interactive control is a read-only LABEL.
+    # Also if a ROW box shares the same row with a tighter BUTTON/INPUT inside the same row,
+    # demote the label-side text to LABEL so the agent clicks the actual button/input.
+    interactive_indices = [
+        i for i, b in enumerate(boxes) if b.role in ("BUTTON", "INPUT")
+    ]
+    all_clickable_indices = [
+        i for i, b in enumerate(boxes) if b.role in ("BUTTON", "INPUT", "ROW")
+    ]
+
+    for idx, box in enumerate(boxes):
+        if box.role == "TEXT":
+            # Same-row neighbor to a BUTTON or INPUT (typical "Label   [Control]" layout)
+            same_row_ctrl = False
+            for j in interactive_indices:
+                other = boxes[j]
+                if abs(box.cy - other.cy) <= max(box.height, other.height, 26):
+                    # Horizontal gap between them should be reasonable (same form row)
+                    gap = max(other.left - (box.left + box.width), box.left - (other.left + other.width))
+                    if -4 <= gap <= int(img_w * 0.55):
+                        same_row_ctrl = True
+                        break
+            if same_row_ctrl:
+                box.role = "LABEL"
+                continue
+
+            # Section/field heading directly above a clickable control (within 52px vertically)
+            for j in all_clickable_indices:
+                other = boxes[j]
+                dy = other.top - (box.top + box.height)
+                if 2 <= dy <= 52:
+                    # Overlapping or left-aligned X coordinates
+                    x_overlap = min(box.left + box.width, other.left + other.width) - max(box.left, other.left)
+                    if x_overlap >= -24 or abs(box.left - other.left) <= 32:
+                        box.role = "LABEL"
+                        break
+
+        elif box.role == "ROW":
+            # If another element on this exact same row is a tighter BUTTON/INPUT,
+            # this side of the row is the static label ("Language" next to "[English v]")
+            for j in interactive_indices:
+                other = boxes[j]
+                if abs(box.cy - other.cy) <= max(box.height, other.height, 26):
+                    c_self = box_container[idx]
+                    if c_self is not None:
+                        rx, ry, rw, rh = c_self
+                        if rx <= other.cx <= rx + rw and ry <= other.cy <= ry + rh:
+                            box.role = "LABEL"
+                            break
 
 
 def run_ocr(image_path: Path) -> Tuple[List[OCRBox], List[OCRBox], str]:
     """Run local OCR on `image_path`; returns `(line_boxes, word_boxes, backend_name)`."""
     if shutil.which("tesseract"):
         lang = _pick_tesseract_lang()
-        ocr_img_path, scale, cleanup_tmp = _preprocess_for_tesseract(image_path)
+        ocr_img_path, scale, cleanup_tmp, prep_tag = _preprocess_for_tesseract(image_path)
         try:
             proc = subprocess.run(
                 ["tesseract", str(ocr_img_path), "stdout", "--psm", "11", "-l", lang, "tsv"],
@@ -771,6 +1097,7 @@ def run_ocr(image_path: Path) -> Tuple[List[OCRBox], List[OCRBox], str]:
                             width=max(1, int(round(b.width * inv))),
                             height=max(1, int(round(b.height * inv))),
                             conf=b.conf,
+                            role=b.role,
                         )
                         for b in lines
                     ]
@@ -782,10 +1109,19 @@ def run_ocr(image_path: Path) -> Tuple[List[OCRBox], List[OCRBox], str]:
                             width=max(1, int(round(b.width * inv))),
                             height=max(1, int(round(b.height * inv))),
                             conf=b.conf,
+                            role=b.role,
                         )
                         for b in words
                     ]
-                return lines, words, f"tesseract ({lang})"
+                _annotate_ui_roles_with_opencv(image_path, lines)
+                for wb in words:
+                    wcx, wcy = wb.cx, wb.cy
+                    for lb in lines:
+                        if lb.left - 4 <= wcx <= lb.right + 4 and lb.top - 4 <= wcy <= lb.bottom + 4:
+                            wb.role = lb.role
+                            break
+                backend_label = f"tesseract+{prep_tag} ({lang})" if prep_tag == "cv2" else f"tesseract ({lang})"
+                return lines, words, backend_label
             raise RuntimeError(f"tesseract failed: {(proc.stderr or '').strip()[:200]}")
         finally:
             if cleanup_tmp:
@@ -809,6 +1145,7 @@ def run_ocr(image_path: Path) -> Tuple[List[OCRBox], List[OCRBox], str]:
             l, t, r, b = min(xs), min(ys), max(xs), max(ys)
             boxes.append(OCRBox(text=txt, left=l, top=t, width=max(1, r - l), height=max(1, b - t), conf=score * 100.0))
         boxes.sort(key=lambda b: (b.top // 16, b.left))
+        _annotate_ui_roles_with_opencv(image_path, boxes)
         return boxes, boxes, "rapidocr_onnxruntime"
 
     if _has_python_module("easyocr"):
@@ -839,15 +1176,23 @@ def find_ocr_matches(
     line_boxes: Sequence[OCRBox],
     word_boxes: Sequence[OCRBox],
 ) -> List[OCRBox]:
-    """Find OCR boxes matching `query` (exact -> substring -> fuzzy), ordered by relevance."""
+    """Find OCR boxes matching `query` (exact -> word-boundary -> safe substring -> strict fuzzy).
+
+    Avoids false positives like matching short query `'OS'` inside `'POST'` or fuzzy-matching
+    `'Delete'` onto `'elemen'`.
+    """
     norm_q = _normalize_search_text(query)
     if not norm_q:
         return list(line_boxes)
 
+    short_query = len(norm_q) <= 3 and " " not in norm_q
+    wb_re = re.compile(rf"(?<!\w){re.escape(norm_q)}(?!\w)", re.UNICODE)
+
     exact_word: List[OCRBox] = []
     exact_line: List[OCRBox] = []
-    substr_line: List[OCRBox] = []
+    boundary_line: List[OCRBox] = []
     substr_word: List[OCRBox] = []
+    substr_line: List[OCRBox] = []
     fuzzy: List[Tuple[float, OCRBox]] = []
 
     for wb in word_boxes:
@@ -856,7 +1201,7 @@ def find_ocr_matches(
             continue
         if nw == norm_q:
             exact_word.append(wb)
-        elif len(norm_q) >= 3 and norm_q in nw:
+        elif not short_query and len(norm_q) >= 4 and norm_q in nw:
             substr_word.append(wb)
 
     for lb in line_boxes:
@@ -865,25 +1210,54 @@ def find_ocr_matches(
             continue
         if nl == norm_q:
             exact_line.append(lb)
-        elif norm_q in nl:
+        elif wb_re.search(nl):
+            boundary_line.append(lb)
+        elif not short_query and norm_q in nl and len(nl) <= max(len(norm_q) * 3, 28):
             substr_line.append(lb)
-        else:
-            ratio = difflib.SequenceMatcher(None, norm_q, nl).ratio()
-            if ratio >= 0.65:
-                fuzzy.append((ratio, lb))
+        elif not short_query and len(nl) >= 3:
+            max_len = max(len(norm_q), len(nl))
+            if abs(len(norm_q) - len(nl)) <= max(2, int(max_len * 0.35)):
+                ratio = difflib.SequenceMatcher(None, norm_q, nl).ratio()
+                if ratio >= 0.82:
+                    fuzzy.append((ratio, lb))
+
+    _ROLE_CLICK_PRIORITY = {"BUTTON": 0, "INPUT": 1, "ROW": 2, "TEXT": 3, "LABEL": 4}
+
+    def _prioritize_clickable(boxes: List[OCRBox]) -> List[OCRBox]:
+        if len(boxes) <= 1:
+            return boxes
+        # Prefer interactive controls over read-only labels/titles, and page content (cy >= 72)
+        # over window titlebars/top panels (cy < 72) so clicking 'Region & Language' hits the row, not the headerbar.
+        return sorted(
+            boxes,
+            key=lambda b: (
+                _ROLE_CLICK_PRIORITY.get(getattr(b, "role", "TEXT") or "TEXT", 3),
+                1 if b.cy < 72 else 0,
+                b.top,
+                b.left,
+            ),
+        )
 
     if exact_word:
-        return exact_word
+        return _prioritize_clickable(exact_word)
     if exact_line:
-        return exact_line
+        return _prioritize_clickable(exact_line)
+    if boundary_line:
+        return _prioritize_clickable(boundary_line)
     if substr_word and " " not in norm_q:
-        return substr_word
+        return _prioritize_clickable(substr_word)
     if substr_line:
-        return substr_line
+        return _prioritize_clickable(substr_line)
     if substr_word:
-        return substr_word
+        return _prioritize_clickable(substr_word)
     if fuzzy:
-        fuzzy.sort(key=lambda item: item[0], reverse=True)
+        fuzzy.sort(
+            key=lambda item: (
+                _ROLE_CLICK_PRIORITY.get(getattr(item[1], "role", "TEXT") or "TEXT", 3),
+                1 if item[1].cy < 72 else 0,
+                -item[0],
+            )
+        )
         return [box for _, box in fuzzy]
     return []
 
@@ -894,6 +1268,7 @@ def find_ocr_matches(
 
 def _read_clipboard() -> Optional[str]:
     stype = _session_type()
+    clean_env = _clean_desktop_env()
     cmds: List[List[str]] = []
     if stype == "wayland" and shutil.which("wl-paste"):
         cmds.append(["wl-paste", "--no-newline"])
@@ -904,7 +1279,7 @@ def _read_clipboard() -> Optional[str]:
 
     for cmd in cmds:
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+            proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, timeout=2)
             if proc.returncode == 0:
                 return proc.stdout
         except Exception:
@@ -914,6 +1289,7 @@ def _read_clipboard() -> Optional[str]:
 
 def _write_clipboard(text: str) -> bool:
     stype = _session_type()
+    clean_env = _clean_desktop_env()
     cmds: List[List[str]] = []
     if stype == "wayland" and shutil.which("wl-copy"):
         cmds.append(["wl-copy"])
@@ -924,7 +1300,17 @@ def _write_clipboard(text: str) -> bool:
 
     for cmd in cmds:
         try:
-            proc = subprocess.run(cmd, input=text, text=True, capture_output=True, timeout=3)
+            # IMPORTANT: `wl-copy` and `xclip` fork a background selection server that inherits
+            # stdout/stderr pipes. Using `DEVNULL` avoids hanging until timeout waiting for pipe EOF!
+            proc = subprocess.run(
+                cmd,
+                input=text,
+                text=True,
+                env=clean_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
             if proc.returncode == 0:
                 return True
         except Exception:
@@ -1243,6 +1629,84 @@ class _WaylandRemoteDesktopSession:
     def stream_size(self) -> Optional[Tuple[int, int]]:
         return self._stream_size
 
+    def capture_frame(self, dest: Path, *, timeout_sec: float = 5.0) -> Tuple[bool, str]:
+        """Silently capture a single PNG frame from the active PipeWire ScreenCast stream.
+
+        Zero GNOME white camera flash, zero shutter sound, zero ~/Pictures clutter.
+        """
+        with self._lock:
+            if not self.ensure_started():
+                return False, "Wayland RemoteDesktop/ScreenCast session unavailable"
+            if self._stream_id is None:
+                return False, "RemoteDesktop session has no ScreenCast stream_id"
+            if not shutil.which("gst-launch-1.0"):
+                return False, "gst-launch-1.0 not installed"
+
+            pw_fd: Optional[int] = None
+            try:
+                from gi.repository import Gio, GLib  # type: ignore[import-untyped]
+
+                ret, fd_list = self._bus.call_with_unix_fd_list_sync(
+                    "org.freedesktop.portal.Desktop",
+                    "/org/freedesktop/portal/desktop",
+                    "org.freedesktop.portal.ScreenCast",
+                    "OpenPipeWireRemote",
+                    GLib.Variant("(oa{sv})", (self._session_handle, {})),
+                    GLib.VariantType("(h)"),
+                    Gio.DBusCallFlags.NONE,
+                    4000,
+                    None,
+                    None,
+                )
+                if fd_list is None:
+                    return False, "OpenPipeWireRemote returned no FD list"
+                fd_idx = int(ret.unpack()[0])
+                pw_fd = int(fd_list.get(fd_idx))
+                os.set_inheritable(pw_fd, True)
+
+                cmd = [
+                    "gst-launch-1.0",
+                    "-q",
+                    "pipewiresrc",
+                    f"fd={pw_fd}",
+                    f"path={int(self._stream_id)}",
+                    "do-timestamp=true",
+                    "!",
+                    "videoconvert",
+                    "!",
+                    "video/x-raw,format=RGB",
+                    "!",
+                    "pngenc",
+                    "snapshot=true",
+                    "compression-level=1",
+                    "!",
+                    "filesink",
+                    f"location={dest}",
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    env=_clean_desktop_env(),
+                    pass_fds=(pw_fd,),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                )
+                if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 100:
+                    return True, ""
+                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:160]
+                return False, f"gst pipewiresrc failed: {err}"
+            except subprocess.TimeoutExpired as exc:
+                self._invalidate()
+                return False, f"gst pipewiresrc timed out ({timeout_sec}s): {exc}"
+            except Exception as exc:
+                return False, str(exc)
+            finally:
+                if pw_fd is not None:
+                    try:
+                        os.close(pw_fd)
+                    except OSError:
+                        pass
+
     def move_absolute(self, x: int, y: int) -> None:
         with self._lock:
             if not self.ensure_started():
@@ -1264,11 +1728,13 @@ class _WaylandRemoteDesktopSession:
     def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None:
         with self._lock:
             self.move_absolute(x, y)
+            time.sleep(0.03)
+            self.move_absolute(x, y)
             time.sleep(0.05)
             btn_code = self._BTN_MAP.get((button or "left").strip().lower(), 272)
             for _ in range(max(1, min(int(clicks), 3))):
                 self._call_notify("NotifyPointerButton", "(oa{sv}iu)", (self._session_handle, {}, btn_code, 1))
-                time.sleep(0.04)
+                time.sleep(0.05)
                 self._call_notify("NotifyPointerButton", "(oa{sv}iu)", (self._session_handle, {}, btn_code, 0))
                 if clicks > 1:
                     time.sleep(0.06)
@@ -1859,7 +2325,8 @@ def _resolve_target_coords(
     idx = max(0, min(int(occurrence) - 1, len(matches) - 1))
     chosen = matches[idx]
     cx, cy = chosen.center
-    return cx + int(offset_x), cy + int(offset_y), f"'{chosen.text}' at ({cx}, {cy})"
+    role_tag = getattr(chosen, "role", "TEXT") or "TEXT"
+    return cx + int(offset_x), cy + int(offset_y), f"[{role_tag}] '{chosen.text}' at ({cx}, {cy})"
 
 
 def _is_meaningful_ocr_text(text: str) -> bool:
@@ -1869,6 +2336,9 @@ def _is_meaningful_ocr_text(text: str) -> bool:
         return False
     alnum_count = sum(1 for ch in clean if ch.isalnum())
     return alnum_count >= 2
+
+
+_LAST_CLICK_POS: Dict[str, Any] = {"x": None, "y": None, "ts": 0.0}
 
 
 def _run_single_screen_action(
@@ -1917,13 +2387,17 @@ def _run_single_screen_action(
         # Never let a small model blind itself with tiny max_elements (e.g. 10) that only show the top OS bar
         effective_max = max(40, min(int(max_elements or 60), 80)) if not target_text.strip() else max(1, int(max_elements or 60))
         shown = items[:effective_max]
-        header = f"Screen {dims[0]}x{dims[1]} via {backend} ({len(items)} matches, showing {len(shown)}):"
+        header = (
+            f"Screen {dims[0]}x{dims[1]} via {backend} ({len(items)} matches, showing {len(shown)}) "
+            "[Tags: BUTTON/INPUT/ROW=clickable, LABEL/TEXT=read-only]:"
+        )
         if not shown:
             return True, header + "\n(No readable text detected on screen.)"
         lines_out = [header]
         for i, box in enumerate(shown, start=1):
             cx, cy = box.center
-            lines_out.append(f"{i}. ({cx}, {cy}) {box.text}")
+            role_tag = getattr(box, "role", "TEXT") or "TEXT"
+            lines_out.append(f"{i}. [{role_tag}] ({cx}, {cy}) {box.text}")
         return True, "\n".join(lines_out)
 
     if act in ("move", "move_to"):
@@ -1947,8 +2421,31 @@ def _run_single_screen_action(
             offset_x=offset_x,
             offset_y=offset_y,
         )
+        now_ts = time.monotonic()
+        prev_x, prev_y, prev_ts = _LAST_CLICK_POS.get("x"), _LAST_CLICK_POS.get("y"), float(_LAST_CLICK_POS.get("ts") or 0.0)
+        is_repeat_same_spot = (
+            clicks == 1
+            and prev_x is not None
+            and prev_y is not None
+            and (now_ts - prev_ts) <= 15.0
+            and abs(tx - int(prev_x)) <= 16
+            and abs(ty - int(prev_y)) <= 16
+        )
+        _LAST_CLICK_POS["x"], _LAST_CLICK_POS["y"], _LAST_CLICK_POS["ts"] = tx, ty, now_ts
         backend = _input_click(tx, ty, button=button, clicks=clicks)
-        return True, f"Clicked {label} (button={button}, clicks={clicks}) via {backend}."
+        warn = (
+            " WARNING: You already clicked this exact spot moments ago! "
+            "If nothing changed, it is likely a non-clickable [LABEL]/[TEXT] heading — "
+            "do NOT click it again; click an adjacent [BUTTON]/[INPUT]/[ROW] control or scroll instead."
+            if is_repeat_same_spot
+            else (
+                " Note: matched a read-only [LABEL]/[TEXT] element (or top headerbar) — "
+                "if the screen did not change, run inspect and click a [BUTTON]/[INPUT]/[ROW] control instead."
+                if (label.startswith(("[LABEL]", "[TEXT]")) and (ty < 72 or target_text.strip()))
+                else ""
+            )
+        )
+        return True, f"Clicked {label} (button={button}, clicks={clicks}) via {backend}.{warn}"
 
     if act == "double_click":
         tx, ty, label = _resolve_target_coords(
@@ -2049,8 +2546,11 @@ def screen_controller(
             if isinstance(steps, str):
                 try:
                     steps = json.loads(steps)
-                except json.JSONDecodeError as exc:
-                    return f"Error: Invalid JSON for 'steps': {exc}"
+                except json.JSONDecodeError:
+                    try:
+                        steps = ast.literal_eval(steps)
+                    except Exception as exc:
+                        return f"Error: Invalid JSON for 'steps': {exc}"
             if not isinstance(steps, list) or not steps:
                 return "Error: 'steps' must be a non-empty list of step dicts for 'sequence'."
 

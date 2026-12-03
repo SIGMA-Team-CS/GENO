@@ -170,7 +170,7 @@ def get_active_ai_context(base_llm_config: Any) -> Dict[str, Any]:
         migrate_plaintext_keys_to_keyring,
     )
 
-    ai_mode = "provider"
+    ai_mode = "subscription"
     plan = "free_plan"
     local_installed = False
     selected_provider = ""
@@ -188,9 +188,9 @@ def get_active_ai_context(base_llm_config: Any) -> Dict[str, Any]:
         # Opportunistically migrate any legacy plaintext key into OS Keyring
         migrate_plaintext_keys_to_keyring()
 
-        ai_mode = (UserPreferenceManager.get_value("ai_mode", "provider") or "provider").strip().lower()
+        ai_mode = (UserPreferenceManager.get_value("ai_mode", "subscription") or "subscription").strip().lower()
         if ai_mode not in ("provider", "subscription", "local"):
-            ai_mode = "provider"
+            ai_mode = "subscription"
         plan = (UserPreferenceManager.get_value("plan", "free_plan") or "free_plan").strip()
         local_installed = (
             (UserPreferenceManager.get_value("local_models_installed", "false") or "false").strip().lower()

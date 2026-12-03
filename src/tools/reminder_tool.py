@@ -83,12 +83,72 @@ def _parse_utc_iso(ts: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _parse_natural_due_time(raw: str) -> Optional[datetime]:
+    """Parse common Arabic/English natural due expressions (e.g. 'Saturday 13:00', 'يوم السبت الساعة 1')."""
+    import re
+
+    text = raw.strip().lower()
+    now_local = datetime.now().astimezone()
+
+    # Weekday map (Monday=0 .. Sunday=6)
+    weekdays = {
+        "monday": 0, "mon": 0, "الاثنين": 0, "الإثنين": 0, "الاتنين": 0,
+        "tuesday": 1, "tue": 1, "الثلاثاء": 1, "التلات": 1,
+        "wednesday": 2, "wed": 2, "الاربعاء": 2, "الأربعاء": 2, "الاربع": 2,
+        "thursday": 3, "thu": 3, "الخميس": 3,
+        "friday": 4, "fri": 4, "الجمعة": 4, "الجمعه": 4,
+        "saturday": 5, "sat": 5, "السبت": 5,
+        "sunday": 6, "sun": 6, "الاحد": 6, "الأحد": 6, "الحد": 6,
+    }
+
+    target_date = None
+    if any(k in text for k in ("tomorrow", "غدا", "غداً", "بكرة", "بكره")):
+        target_date = (now_local + timedelta(days=1)).date()
+    elif any(k in text for k in ("today", "اليوم", "النهاردة", "النهارده")):
+        target_date = now_local.date()
+    else:
+        for name, wd in weekdays.items():
+            if name in text:
+                delta = (wd - now_local.weekday()) % 7
+                if delta == 0:
+                    delta = 7
+                target_date = (now_local + timedelta(days=delta)).date()
+                break
+
+    if target_date is None:
+        return None
+
+    # Extract hour:minute (default 09:00 if only a day was mentioned)
+    hour, minute = 9, 0
+    m_time = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm|ص|م|صباحا|صباحاً|مساء|مساءً|الضهر|الظهر)?\b", text)
+    if m_time:
+        hour = int(m_time.group(1))
+        minute = int(m_time.group(2) or 0)
+        mer = (m_time.group(3) or "").strip()
+        if mer in ("pm", "م", "مساء", "مساءً") and 1 <= hour < 12:
+            hour += 12
+        elif mer in ("am", "ص", "صباحا", "صباحاً") and hour == 12:
+            hour = 0
+
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+
+    return datetime(
+        target_date.year,
+        target_date.month,
+        target_date.day,
+        hour,
+        minute,
+        tzinfo=now_local.tzinfo,
+    )
+
+
 def _resolve_due_time(
     due_time: Optional[str],
     in_minutes: Optional[float],
     in_seconds: Optional[float],
 ) -> Optional[str]:
-    """Convert relative offsets or local timestamps into normalized UTC ISO-8601."""
+    """Convert relative offsets, ISO timestamps, or natural Arabic/English day/time phrases into UTC ISO-8601."""
     if in_minutes is not None or in_seconds is not None:
         total_seconds = float(in_minutes or 0) * 60.0 + float(in_seconds or 0)
         if total_seconds < 0:
@@ -104,11 +164,17 @@ def _resolve_due_time(
         parsed = datetime.fromisoformat(raw[:-1] + "+00:00")
         return _format_utc_iso(parsed)
 
-    parsed = datetime.fromisoformat(raw.replace(" ", "T"))
-    if parsed.tzinfo is None:
-        local_tz = datetime.now().astimezone().tzinfo
-        parsed = parsed.replace(tzinfo=local_tz)
-    return _format_utc_iso(parsed)
+    try:
+        parsed = datetime.fromisoformat(raw.replace(" ", "T"))
+        if parsed.tzinfo is None:
+            local_tz = datetime.now().astimezone().tzinfo
+            parsed = parsed.replace(tzinfo=local_tz)
+        return _format_utc_iso(parsed)
+    except ValueError:
+        natural = _parse_natural_due_time(raw)
+        if natural is not None:
+            return _format_utc_iso(natural)
+        raise
 
 
 def _format_reminder(rem: dict[str, Any]) -> str:
@@ -123,16 +189,41 @@ def _format_reminder(rem: dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
+def _clean_notify_env() -> dict[str, str]:
+    """Ensure desktop notification env vars exist even when daemon started at boot via systemd."""
+    import os
+
+    env = os.environ.copy()
+    uid = getattr(os, "getuid", lambda: 1000)()
+    rt_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    if Path(rt_dir).is_dir():
+        env.setdefault("XDG_RUNTIME_DIR", rt_dir)
+        bus = Path(rt_dir) / "bus"
+        if bus.exists():
+            env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus}")
+        if not env.get("WAYLAND_DISPLAY"):
+            for cand in ("wayland-0", "wayland-1"):
+                if (Path(rt_dir) / cand).exists():
+                    env["WAYLAND_DISPLAY"] = cand
+                    break
+    if not env.get("DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
+        env["DISPLAY"] = ":0"
+    return env
+
+
 def notify_reminder(reminder: dict[str, Any]) -> bool:
     """Send an Ubuntu desktop notification for a reminder via `notify-send`."""
     if not shutil.which("notify-send"):
         return False
-    title = f"GENO Reminder: {reminder['title']}"
+    is_missed = bool(reminder.get("_missed"))
+    prefix = "GENO Missed Reminder" if is_missed else "GENO Reminder"
+    title = f"{prefix}: {reminder['title']}"
     body_lines = [p for p in (reminder.get("description"), reminder.get("details")) if p]
     body = "\n".join(body_lines) if body_lines else f"Due: {reminder.get('due_time', 'now')}"
     try:
         subprocess.run(
-            ["notify-send", "-u", "normal", title, body],
+            ["notify-send", "-u", "normal", "-i", "io.github.sigma_team_cs.Geno", title, body],
+            env=_clean_notify_env(),
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -149,15 +240,20 @@ def _wake_watcher() -> None:
 
 
 def start_reminder_watcher(
-    on_due: Optional[Callable[[dict[str, Any]], None]] = None,
-    idle_check_seconds: float = 60.0,
+    on_due: Optional[Callable[[Any], None]] = None,
+    idle_check_seconds: float = 30.0,
+    is_busy: Optional[Callable[[], bool]] = None,
+    post_busy_delay: float = 3.0,
+    startup_delay: float = 3.5,
 ) -> None:
     """Start an event-driven daemon thread that fires reminders at their exact `due_time`.
 
-    Args:
-        on_due: Optional callback invoked with the reminder dict when due
-                (e.g. to speak the reminder via TTS in addition to `notify-send`).
-        idle_check_seconds: Fallback sleep duration when no timed reminders exist.
+    Features:
+      - Startup catch-up: waits `startup_delay` seconds so audio/desktop are ready, then
+        announces any missed/overdue reminders whose time passed while the PC was off.
+      - Busy deferral: if `is_busy()` is True (an active voice/AI turn is in progress),
+        holds due reminders until the turn finishes PLUS `post_busy_delay` seconds, then
+        delivers them cleanly without interrupting the user.
     """
     global _watcher_thread
     if _watcher_thread is not None and _watcher_thread.is_alive():
@@ -167,44 +263,106 @@ def start_reminder_watcher(
     _watcher_stop.clear()
     _watcher_wakeup.clear()
 
+    def _wait_until_idle() -> bool:
+        """Wait until GENO is idle + `post_busy_delay` quiet seconds. Returns False if stopping."""
+        if is_busy is None:
+            return not _watcher_stop.is_set()
+        was_busy = False
+        while not _watcher_stop.is_set():
+            try:
+                busy_now = bool(is_busy())
+            except Exception:
+                busy_now = False
+            if busy_now:
+                was_busy = True
+                _watcher_stop.wait(timeout=0.35)
+                continue
+            if not was_busy:
+                return True
+            # Active command just finished: wait a polite `post_busy_delay` seconds,
+            # resetting if another command starts during the cooldown.
+            quiet_left = max(0.0, float(post_busy_delay))
+            re_busied = False
+            while quiet_left > 0.0 and not _watcher_stop.is_set():
+                step = min(0.25, quiet_left)
+                _watcher_stop.wait(timeout=step)
+                quiet_left -= step
+                try:
+                    if bool(is_busy()):
+                        re_busied = True
+                        break
+                except Exception:
+                    pass
+            if not re_busied:
+                return not _watcher_stop.is_set()
+        return False
+
     def _loop() -> None:
+        # Give audio/PipeWire and desktop session a moment to settle on startup/boot
+        if startup_delay > 0:
+            _watcher_stop.wait(timeout=float(startup_delay))
+
         while not _watcher_stop.is_set():
             wait_seconds = idle_check_seconds
+            due_batch: list[dict[str, Any]] = []
             try:
-                if DatabaseManager.is_connected():
-                    pending = TaskManager.get_pending_reminders()
-                    now_utc = datetime.now(timezone.utc)
-                    next_delay: Optional[float] = None
+                if not DatabaseManager.is_connected():
+                    DatabaseManager.connect()
+                pending = TaskManager.get_pending_reminders()
+                now_utc = datetime.now(timezone.utc)
+                next_delay: Optional[float] = None
 
-                    for rem in pending:
+                for rem in pending:
+                    rid = rem["id"]
+                    due_str = rem.get("due_time")
+                    if not due_str or rid in _notified_ids:
+                        continue
+                    try:
+                        due_dt = _parse_utc_iso(due_str)
+                    except ValueError:
+                        continue
+
+                    remaining = (due_dt - now_utc).total_seconds()
+                    if remaining <= 0.5:
+                        rem_copy = dict(rem)
+                        # Mark as missed/overdue if its scheduled time passed > 90s ago
+                        rem_copy["_missed"] = remaining < -90.0
+                        due_batch.append(rem_copy)
+                    elif next_delay is None or remaining < next_delay:
+                        next_delay = remaining
+
+                if due_batch:
+                    if not _wait_until_idle():
+                        break
+                    # Re-check DB in case the user completed/deleted a reminder while waiting
+                    fresh_pending = {r["id"]: r for r in TaskManager.get_pending_reminders()}
+                    ready_batch: list[dict[str, Any]] = []
+                    for rem in due_batch:
                         rid = rem["id"]
-                        due_str = rem.get("due_time")
-                        if not due_str or rid in _notified_ids:
-                            continue
-                        try:
-                            due_dt = _parse_utc_iso(due_str)
-                        except ValueError:
-                            continue
-
-                        remaining = (due_dt - now_utc).total_seconds()
-                        if remaining <= 0:
+                        if rid in fresh_pending and rid not in _notified_ids:
+                            merged = dict(fresh_pending[rid])
+                            merged["_missed"] = bool(rem.get("_missed"))
                             _notified_ids.add(rid)
-                            notify_reminder(rem)
-                            if on_due is not None:
-                                try:
-                                    on_due(rem)
-                                except Exception:
-                                    pass
-                        elif next_delay is None or remaining < next_delay:
-                            next_delay = remaining
+                            ready_batch.append(merged)
 
-                    if next_delay is not None:
-                        wait_seconds = min(next_delay, idle_check_seconds)
+                    if ready_batch:
+                        if on_due is not None:
+                            try:
+                                on_due(ready_batch)
+                            except Exception:
+                                for r in ready_batch:
+                                    notify_reminder(r)
+                        else:
+                            for r in ready_batch:
+                                notify_reminder(r)
+
+                if next_delay is not None:
+                    wait_seconds = min(next_delay, idle_check_seconds)
             except Exception:
                 wait_seconds = 5.0
 
             # Sleep for the exact seconds until the next due reminder, waking instantly on DB changes
-            _watcher_wakeup.wait(timeout=max(0.05, wait_seconds))
+            _watcher_wakeup.wait(timeout=max(0.2, wait_seconds))
             _watcher_wakeup.clear()
 
     _watcher_thread = threading.Thread(target=_loop, name="geno-reminder-watcher", daemon=True)

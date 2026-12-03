@@ -128,13 +128,21 @@ class GenoTrayApp:
             icon_dir = str(icon_path.parent)
             icon_name = icon_path.stem
 
-        self.indicator = AppIndicator.Indicator.new(
-            "geno-background-service",
-            icon_name,
-            AppIndicator.IndicatorCategory.APPLICATION_STATUS,
-        )
-        if icon_dir and hasattr(self.indicator, "set_icon_theme_path"):
-            self.indicator.set_icon_theme_path(icon_dir)
+        if icon_dir and hasattr(AppIndicator.Indicator, "new_with_path"):
+            self.indicator = AppIndicator.Indicator.new_with_path(
+                "geno-background-service",
+                icon_name,
+                AppIndicator.IndicatorCategory.APPLICATION_STATUS,
+                icon_dir,
+            )
+        else:
+            self.indicator = AppIndicator.Indicator.new(
+                "geno-background-service",
+                icon_name,
+                AppIndicator.IndicatorCategory.APPLICATION_STATUS,
+            )
+            if icon_dir and hasattr(self.indicator, "set_icon_theme_path"):
+                self.indicator.set_icon_theme_path(icon_dir)
         if hasattr(self.indicator, "set_icon_full"):
             self.indicator.set_icon_full(icon_name, "GENO Voice Assistant")
         self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
@@ -339,8 +347,25 @@ class GenoTrayApp:
         return 0
 
 
+def _arm_parent_death_signal(daemon_pid: int) -> bool:
+    """Safely arm Linux PR_SET_PDEATHSIG after exec() so tray exits if daemon is SIGKILLed."""
+    if os.name == "posix" and sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6")
+            PR_SET_PDEATHSIG = 1
+            libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+        except Exception:
+            pass
+    if daemon_pid > 0 and not _pid_alive(daemon_pid):
+        return False
+    return True
+
+
 def main(argv=None) -> int:
     if not TRAY_AVAILABLE:
+        sys.stderr.write("GENO tray unavailable: PyGObject Gtk 3.0 + (Ayatana)AppIndicator3 not installed.\n")
         return 1
 
     parser = argparse.ArgumentParser(description="GENO Ubuntu Top Bar Tray Indicator")
@@ -351,6 +376,9 @@ def main(argv=None) -> int:
     parser.add_argument("--src-root", default="", help="Path to src/ directory")
     parser.add_argument("--daemon-pid", type=int, default=0, help="PID of parent geno-daemon")
     args = parser.parse_args(argv)
+
+    if not _arm_parent_death_signal(args.daemon_pid):
+        return 0
 
     app = GenoTrayApp(
         socket_path=Path(args.socket),

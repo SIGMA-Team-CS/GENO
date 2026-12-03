@@ -1,0 +1,17 @@
+[Unit]
+Description=GENO Secure Voice Login Keyboard Helper (ydotool)
+After=ydotool.service ydotoold.service display-manager.service
+Wants=ydotool.service
+
+[Service]
+Type=simple
+# Replace 1000 with your desktop user's UID (`id -u`) if different
+ExecStart=/usr/bin/python3 /opt/geno/src/tools/system_loging.py --serve --allowed-uid 1000 --socket /run/geno-login-helper.sock
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=geno-login-helper
+ProtectHome=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

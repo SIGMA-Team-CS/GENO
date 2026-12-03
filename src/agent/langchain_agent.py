@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional
@@ -41,7 +43,12 @@ from tools.run_shell_script import script_needs_confirmation
 log = logging.getLogger(__name__)
 
 
-AGENT_SYSTEM_PROMPT = """You are Geno, a bilingual AI desktop voice assistant on Linux.
+AGENT_SYSTEM_PROMPT = """You are Geno, a bilingual AI desktop voice assistant on Linux built for hands-free accessibility.
+
+HANDS-FREE ACCESSIBILITY (CRITICAL):
+- Always treat the user as someone who CANNOT physically use the mouse or keyboard.
+- Perform EVERY computer action, search, reading, or lookup FOR the user using your tools.
+- NEVER tell the user to visit a website, open an app, click a button, check Settings, or do anything manually on the computer themselves. If an attempt fails, briefly state what failed and offer to retry or try another way for them.
 
 LANGUAGE & OUTPUT:
 - Reply in the user's language (dominant language if mixed); never force English into Arabic.
@@ -65,14 +72,15 @@ MULTIPLE ACTIONS & UI WORKFLOW:
 - STRICT 3-TIER UI CONTROL HIERARCHY:
   1. TIER 1 (DEFAULT FIRST): Native Linux apps (Settings, Files, Calculator, GTK/Qt) -> try `desktop_app` (AT-SPI2) FIRST. Browsers, websites (including YouTube), and Electron apps -> try `chrome_browser` (Playwright) or `firefox_browser` (Selenium) FIRST.
   2. TIER 2 (FALLBACK OR EXPLICIT USER REQUEST): Call `screen_gui` (OCR + mouse/keyboard) immediately whenever: (a) the user explicitly asks to use screen control / OCR / mouse / `screen_controller` / `screen_gui`, OR (b) Tier 1 failed / timed out / could not find or click an element, OR (c) the user asks what is currently visible on screen. Start with `screen_gui(action="inspect")` to get `(x, y)` coords, then click/type with `click_text`, `click`, `right_click`, `double_click`, `type_text`, `hotkey`, `scroll`, `drag`, or `sequence`.
-  3. TIER 3 (LAST RESORT): `run_shell` ONLY for terminal/file/git/system tasks that no dedicated tool covers.
+  3. TIER 3 (LAST RESORT): `run_shell` ONLY for custom terminal/git/system tasks that no dedicated tool covers.
 - NEVER CLAIM FALSE SUCCESS: If any required tool call fails or times out and you did not complete the action via fallback, NEVER say it succeeded — either retry with `screen_gui` right away or honestly tell the user it failed.
 - If the user requests multiple desktop actions, call tools step by step until all requested actions are completed.
 
 TOOL SELECTION PRIORITY (STRICT):
 - ALWAYS pick the most specific dedicated tool first.
-- `run_shell` (terminal/Bash) is STRICTLY A LAST RESORT — use ONLY when no dedicated tool applies (custom shell/git/dev commands, listing files, disk/process checks).
+- `run_shell` (terminal/Bash) is STRICTLY A LAST RESORT — use ONLY when no dedicated tool applies (custom shell/git/dev commands, disk/process checks).
 - NEVER use `run_shell` for:
+  * Local files & folders (create folder, create/write/append/read/list/move/copy/delete/fuzzy-search) -> `file_manager`!
   * Native Linux desktop apps -> `desktop_app` FIRST, then `screen_gui` fallback.
   * Browsers or Electron apps -> `chrome_browser` or `firefox_browser` FIRST, then `screen_gui` fallback.
   * Web search or fetching URLs -> `web_search`.
@@ -284,16 +292,149 @@ _PUNCT_CLEAN_RE = re.compile(r"[^\w\s\u064B-\u065F\u0670]|_")
 
 
 _CONTEXT_ACTIONS_RE = re.compile(r"\[?\s*Context actions\s*:?.*$", re.IGNORECASE | re.DOTALL)
+_EXECUTED_TRACE_RE = re.compile(r"\[?\s*Executed\s*:.*$", re.IGNORECASE | re.DOTALL)
+
+
+def _dedupe_repeated_reply(text: str) -> str:
+    """Trim accidental doubled replies emitted by small models (e.g. `S+S` in Arabic or English)."""
+    if not text or len(text) < 6:
+        return text
+
+    from difflib import SequenceMatcher
+
+    # 0. Exact half doubling for ANY length >= 6 (catches short glued `اسمي أحمداسمي أحمد` / `اسمي Aاسمي A`)
+    n_ch = len(text)
+    if n_ch % 2 == 0:
+        half = n_ch // 2
+        if text[:half].strip().lower() == text[half:].strip().lower():
+            return text[:half].strip()
+    # Exact space-separated doubling (e.g. `اسمي أحمد اسمي أحمد`)
+    words_raw = text.split()
+    if len(words_raw) >= 4 and len(words_raw) % 2 == 0:
+        mid_w = len(words_raw) // 2
+        if [w.lower() for w in words_raw[:mid_w]] == [w.lower() for w in words_raw[mid_w:]]:
+            return " ".join(words_raw[:mid_w])
+
+    if n_ch < 20:
+        return text
+
+    # 1. Character-level glued doubling (handles Arabic & English with ZERO space at seam, e.g. `مباشرةنعم ...`)
+    anchor_len = min(14, max(8, n_ch // 6))
+    anchor = text[:anchor_len].lower()
+    search_start = max(anchor_len, n_ch // 3)
+    search_end = min(n_ch - anchor_len + 1, (2 * n_ch) // 3 + anchor_len)
+    pos = text.lower().find(anchor, search_start, search_end)
+    if pos != -1:
+        first_ch = text[:pos].strip()
+        second_ch = text[pos:].strip()
+        if first_ch and second_ch:
+            if SequenceMatcher(None, first_ch.lower(), second_ch.lower()).ratio() >= 0.72:
+                return first_ch
+
+    # 2. Word-level paraphrased doubling (e.g. `I opened ... watchI opened ... watch`)
+    fixed = re.sub(r"([a-z]{3,})(I\s+[a-z])", r"\1 \2", text)
+    words = fixed.split()
+    n = len(words)
+    if n < 8:
+        return fixed
+    prefix = [w.lower() for w in words[:3]]
+    for split_i in range(max(4, n // 3), min(n - 3, (2 * n) // 3 + 3)):
+        if [w.lower() for w in words[split_i : split_i + 3]] == prefix:
+            first_words = [w.lower() for w in words[:split_i]]
+            second_words = [w.lower() for w in words[split_i:]]
+            first_half = " ".join(words[:split_i])
+            second_half = " ".join(words[split_i:])
+            seq_ratio = SequenceMatcher(None, first_half.lower(), second_half.lower()).ratio()
+            overlap = len(set(first_words) & set(second_words)) / max(
+                1, min(len(set(first_words)), len(set(second_words)))
+            )
+            if seq_ratio >= 0.65 or overlap >= 0.72:
+                return first_half
+    return fixed
+
+
+_LEAKED_JSON_TOOL_RE = re.compile(
+    r"\{[^{}]*(?:\"(?:action|steps|app_name|element_name|target_text|browser_web_app|chrome_browser|desktop_app|screen_gui|delegate_subagent)\"|"
+    r"'(?:action|steps|app_name|element_name|target_text|browser_web_app|chrome_browser|desktop_app|screen_gui|delegate_subagent)')[^{}]*\}",
+    re.IGNORECASE | re.DOTALL,
+)
+_LEAKED_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*[\s\S]*?```", re.IGNORECASE)
+_LEAKED_TOOL_CALL_LINE_RE = re.compile(
+    r"\b(?:browser_web_app|chrome_browser|firefox_browser|desktop_app|screen_gui|delegate_subagent|run_shell)\s*\([^)]*\)",
+    re.IGNORECASE,
+)
+
+
+def _strip_leaked_tool_blobs(text: str) -> str:
+    """Remove leaked raw JSON or pseudo-function tool calls before punctuation cleanup."""
+    if not text:
+        return ""
+    s = _LEAKED_FENCED_JSON_RE.sub(" ", text)
+    # Iteratively peel nested JSON objects containing tool keys (inner-out up to 4 levels)
+    for _ in range(4):
+        new_s = _LEAKED_JSON_TOOL_RE.sub(" ", s)
+        if new_s == s:
+            break
+        s = new_s
+    # If outer wrapper JSON still holds a leaked tool key (e.g. `{"browser_web_app": ...}`), strip balanced braces
+    if any(k in s for k in ("browser_web_app", "chrome_browser", "desktop_app", "screen_gui", "delegate_subagent")):
+        decoder = json.JSONDecoder()
+        out_parts: List[str] = []
+        pos = 0
+        while pos < len(s):
+            brace = s.find("{", pos)
+            if brace == -1:
+                out_parts.append(s[pos:])
+                break
+            out_parts.append(s[pos:brace])
+            try:
+                _obj, end_idx = decoder.raw_decode(s, brace)
+                snippet = s[brace:end_idx]
+                if any(k in snippet for k in ("action", "steps", "app_name", "element_name", "target_text", "browser_web_app", "screen_gui", "desktop_app")):
+                    pos = end_idx
+                    continue
+            except Exception:
+                pass
+            out_parts.append("{")
+            pos = brace + 1
+        s = "".join(out_parts)
+    s = _LEAKED_TOOL_CALL_LINE_RE.sub(" ", s)
+    return s
 
 
 def _clean_spoken_reply(text: str) -> str:
     """Guarantee user-facing replies contain pure spoken words: no links, no markdown, no punctuation."""
     cleaned = _strip_think_blocks(text or "")
+    cleaned = _strip_leaked_tool_blobs(cleaned)
     cleaned = _CONTEXT_ACTIONS_RE.sub("", cleaned)
+    cleaned = _EXECUTED_TRACE_RE.sub("", cleaned)
     cleaned = _MD_LINK_CLEAN_RE.sub(r"\1", cleaned)
     cleaned = _URL_CLEAN_RE.sub(" ", cleaned)
     cleaned = _PUNCT_CLEAN_RE.sub(" ", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return _dedupe_repeated_reply(cleaned)
+
+
+_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+
+
+def _infer_reply_language(user_text: str, explicit_language: Optional[str] = None) -> Optional[str]:
+    """Resolve reply language from explicit preference or user utterance script."""
+    lang = (explicit_language or "").strip().lower()
+    if lang in ("ar", "en"):
+        return lang
+    text = (user_text or "").strip()
+    if not text:
+        return None
+    ar_count = len(_ARABIC_CHAR_RE.findall(text))
+    en_count = len(_LATIN_CHAR_RE.findall(text))
+    # Even mixed Arabic commands containing English brand names (e.g. "أسامة Zero") should reply in Arabic
+    if ar_count >= 3 or (ar_count > 0 and ar_count >= en_count):
+        return "ar"
+    if en_count > 0:
+        return "en"
+    return None
 
 
 def _build_language_directive(language: Optional[str]) -> Optional[SystemMessage]:
@@ -301,7 +442,8 @@ def _build_language_directive(language: Optional[str]) -> Optional[SystemMessage
     if lang == "ar":
         return SystemMessage(
             content=(
-                "STRICT OUTPUT LANGUAGE: Respond ONLY in Arabic with full Tashkeel. "
+                "STRICT OUTPUT LANGUAGE: You MUST respond ONLY in Arabic with full Tashkeel "
+                "(أجب باللغة العربية فقط بالتشكيل، ممنوع الرد بالإنجليزية حتى لو كانت مخرجات الأدوات بالإنجليزية). "
                 "Write ONE short natural spoken sentence with NO links, NO markdown, and NO punctuation marks."
             )
         )
@@ -336,10 +478,10 @@ def _truncate_tool_message(msg: ToolMessage, max_chars: int, suffix: str) -> Too
 def _compact_request_messages(
     messages: List[Any],
     *,
-    latest_tool_chars: int = 2800,
-    older_tool_chars: int = 280,
+    latest_tool_chars: int = 2400,
+    older_tool_chars: int = 200,
     max_pre_turn_history: int = 6,
-    max_total_chars: int = 13500,
+    max_total_chars: int = 11500,
 ) -> List[Any]:
     """Compact stale tool outputs and older history so multi-step ReAct turns stay under TPM limits.
 
@@ -428,8 +570,139 @@ def _is_payload_too_large_error(exc: Exception) -> bool:
     )
 
 
+_MODEL_COOLDOWN_LOCK = threading.Lock()
+_MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
+_MODEL_LAST_CALL_TS: Dict[str, float] = {}
+
+
+def _is_groq_model(model_obj: Any) -> bool:
+    """Return True if `model_obj` targets Groq API (tight free-tier TPM)."""
+    cur = model_obj
+    for _ in range(3):
+        if cur is None:
+            return False
+        for attr in ("openai_api_base", "base_url"):
+            val = getattr(cur, attr, None)
+            if isinstance(val, str) and "groq.com" in val.lower():
+                return True
+        nxt = getattr(cur, "bound", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return False
+
+
+def _pace_groq_model_call(model_obj: Any, model_name: str) -> None:
+    """Apply a gentle pacing gap between rapid back-to-back calls to the same Groq model."""
+    if not model_name or not _is_groq_model(model_obj):
+        return
+    try:
+        min_gap = float(os.getenv("GENO_GROQ_MIN_GAP_S", "1.4"))
+    except ValueError:
+        min_gap = 1.4
+    if min_gap <= 0.0:
+        return
+    sleep_for = 0.0
+    now = time.monotonic()
+    with _MODEL_COOLDOWN_LOCK:
+        last_ts = _MODEL_LAST_CALL_TS.get(model_name, 0.0)
+        elapsed = now - last_ts
+        if last_ts > 0.0 and elapsed < min_gap:
+            sleep_for = min_gap - elapsed
+            _MODEL_LAST_CALL_TS[model_name] = now + sleep_for
+        else:
+            _MODEL_LAST_CALL_TS[model_name] = now
+    if sleep_for > 0.02:
+        time.sleep(sleep_for)
+
+
+def get_model_name(model_obj: Any) -> str:
+    """Best-effort extraction of a LangChain chat model's string identifier."""
+    if model_obj is None:
+        return ""
+    for attr in ("model_name", "model"):
+        val = getattr(model_obj, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    bound = getattr(model_obj, "bound", None)
+    if bound is not None and bound is not model_obj:
+        return get_model_name(bound)
+    return ""
+
+
+def _parse_rate_limit_wait_seconds(exc: Exception) -> Optional[float]:
+    """Parse provider retry delay from 429 text, supporting `17m47.04s`, `23s`, `380ms`."""
+    low = str(exc or "").lower()
+    if "429" not in low and "rate limit" not in low and "rate_limit" not in low and "quota" not in low:
+        return None
+    m_hm = re.search(r"try again in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s\b", low)
+    if m_hm:
+        hrs = float(m_hm.group(1) or 0.0)
+        mins = float(m_hm.group(2) or 0.0)
+        secs = float(m_hm.group(3) or 0.0)
+        return hrs * 3600.0 + mins * 60.0 + secs
+    m_ms = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s*ms\b", low)
+    if m_ms:
+        return float(m_ms.group(1)) / 1000.0
+    if "tokens per day" in low or "(tpd)" in low or "daily" in low:
+        return 300.0
+    return None
+
+
+def mark_model_rate_limited(model_name: str, exc: Exception) -> float:
+    """Record a cooldown ONLY for genuine daily TPD or long (>=35s) lockouts.
+
+    Short per-minute TPM blips (e.g. 1-15s) are NOT given a long cooldown so a
+    brief traffic burst never puts both primary and fallback models into deadlock.
+    """
+    mname = (model_name or "").strip()
+    if not mname:
+        return 0.0
+    wait_s = _parse_rate_limit_wait_seconds(exc)
+    low = str(exc or "").lower()
+    is_tpd = "tokens per day" in low or "(tpd)" in low
+    if wait_s is None and not is_tpd:
+        return 0.0
+    eff_wait = float(wait_s or 300.0)
+    if not is_tpd and eff_wait < 35.0:
+        return 0.0
+    capped = min(max(eff_wait, 60.0), 600.0)
+    until = time.monotonic() + capped
+    with _MODEL_COOLDOWN_LOCK:
+        _MODEL_COOLDOWN_UNTIL[mname] = max(_MODEL_COOLDOWN_UNTIL.get(mname, 0.0), until)
+    log.warning(
+        "Model '%s' hit daily TPD / long rate limit (%.0fs) — placing on %.0fs cooldown so fallback runs immediately.",
+        mname,
+        eff_wait,
+        capped,
+    )
+    return capped
+
+
+def is_model_on_cooldown(model_name: str) -> float:
+    """Return remaining cooldown seconds for `model_name`, or `0.0` if healthy."""
+    mname = (model_name or "").strip()
+    if not mname:
+        return 0.0
+    now = time.monotonic()
+    with _MODEL_COOLDOWN_LOCK:
+        until = _MODEL_COOLDOWN_UNTIL.get(mname, 0.0)
+        if until <= now:
+            _MODEL_COOLDOWN_UNTIL.pop(mname, None)
+            return 0.0
+        return until - now
+
+
+def _extract_short_rate_limit_wait(exc: Exception, max_wait_s: float = 5.0) -> Optional[float]:
+    """Parse short provider TPM wait hints like `Please try again in 380ms` or `in 1.5s`."""
+    wait_s = _parse_rate_limit_wait_seconds(exc)
+    if wait_s is not None and wait_s <= max_wait_s:
+        return min(max_wait_s, wait_s + 0.2)
+    return None
+
+
 def _build_repeat_explore_guard_middleware():
-    """Prevent small models from calling the exact same `explore`/`inspect` tool repeatedly in a loop."""
+    """Prevent models from looping on `explore`/`inspect` (even when tweaking `max_elements`)."""
     last_explore_by_thread: Dict[str, Tuple[str, str]] = {}
 
     @wrap_tool_call
@@ -445,12 +718,18 @@ def _build_repeat_explore_guard_middleware():
             or (tname == "screen_gui" and act in ("inspect", "ocr_screen", "screenshot"))
         )
         if is_readonly_explore:
-            sig = (tname, json.dumps(args, sort_keys=True, ensure_ascii=False))
+            # Key ONLY by (tool_name, action) so changing `max_elements` cannot bypass the loop guard!
+            sig = (tname, act)
             if last_explore_by_thread.get(tid) == sig:
+                hint = (
+                    "Switch to screen_gui(action='inspect') or screen_gui(action='click_text', target_text='...') now."
+                    if tname in ("chrome_browser", "firefox_browser", "desktop_app")
+                    else "Click a visible target via click(x=..., y=...) or click_text, scroll, or report clearly if not visible."
+                )
                 return ToolMessage(
                     content=(
-                        "Already executed this exact explore/inspect call with no UI change in between. "
-                        "Do NOT call explore again yet: click an element using its [gN] ID or label, scroll, or switch to screen_gui."
+                        f"Blocked repeated {tname}({act}) with no UI action in between (changing max_elements does not change the page). "
+                        f"Use an existing [gN] element ID / coordinate, or: {hint}"
                     ),
                     tool_call_id=tc.get("id") or "call_repeat_blocked",
                     name=tname,
@@ -464,22 +743,113 @@ def _build_repeat_explore_guard_middleware():
     return guard_repeat_explore
 
 
+def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
+    """Patient outer retry middleware that honors Groq's exact `Retry-After` TPM delay.
+
+    Sits OUTSIDE `ModelFallbackMiddleware` so it only sleeps & retries when BOTH the
+    primary and fallback models fail. Instead of blindly retrying 1s later into another
+    429, it parses `Please try again in 14.0625s`, sleeps the exact reset window (up to
+    `max_wait_s`), and retries cleanly up to `max_retries` times.
+    """
+
+    @wrap_model_call
+    def retry_on_tpm_and_transient(request: Any, handler: Any) -> Any:
+        attempts = 0
+        while True:
+            try:
+                return handler(request)
+            except Exception as exc:
+                attempts += 1
+                if attempts > max_retries:
+                    raise
+                low = str(exc or "").lower()
+                is_tpd = "tokens per day" in low or "(tpd)" in low
+                if is_tpd:
+                    raise
+
+                wait_s = _parse_rate_limit_wait_seconds(exc)
+                if wait_s is not None:
+                    if wait_s > max_wait_s:
+                        raise
+                    sleep_s = min(max_wait_s, max(1.0, wait_s + 0.5))
+                    log.warning(
+                        "All models hit TPM rate limit; waiting %.1fs before retry %d/%d...",
+                        sleep_s,
+                        attempts,
+                        max_retries,
+                    )
+                    time.sleep(sleep_s)
+                    continue
+
+                # Transient network / 5xx / generic 429 without explicit delay
+                is_transient = any(
+                    tok in low
+                    for tok in ("429", "rate limit", "rate_limit", "timeout", "timed out", "502", "503", "504", "connection", "overloaded")
+                )
+                if not is_transient:
+                    raise
+                sleep_s = min(10.0, 2.0 * (2 ** (attempts - 1)))
+                log.warning(
+                    "Transient provider error; waiting %.1fs before retry %d/%d (%s)...",
+                    sleep_s,
+                    attempts,
+                    max_retries,
+                    str(exc).splitlines()[0][:120],
+                )
+                time.sleep(sleep_s)
+
+    return retry_on_tpm_and_transient
+
+
 def _build_context_compaction_middleware():
     """Keep multi-step ReAct model calls under strict TPM limits (e.g. Groq 8k TPM).
 
     Compacts stale `ToolMessage` outputs (like earlier `explore`/`inspect` dumps) before
-    sending to the LLM, and performs an immediate ultra-compact retry if HTTP 413 occurs.
+    sending to the LLM, paces rapid back-to-back Groq calls, performs an immediate
+    ultra-compact retry on HTTP 413, and waits briefly + retries once on tiny TPM blips (<=4s)
+    while handing medium TPM delays (4-28s) off to fallback + outer TPM retry middleware.
     """
 
     @wrap_model_call
     def compact_model_context(request: Any, handler: Any) -> Any:
+        req_model = getattr(request, "model", None)
+        req_model_name = get_model_name(req_model)
+        rem = is_model_on_cooldown(req_model_name)
+        if rem > 0.0:
+            raise RuntimeError(
+                f"429 rate-limit cooldown active for '{req_model_name}' ({rem:.0f}s remaining); fast-failing to fallback."
+            )
+
+        _pace_groq_model_call(req_model, req_model_name)
+
         raw_msgs = list(getattr(request, "messages", None) or [])
         compacted = _compact_request_messages(raw_msgs)
         eff_req = request.override(messages=compacted) if compacted != raw_msgs else request
         try:
             return handler(eff_req)
         except Exception as exc:
-            if not _is_payload_too_large_error(exc):
+            # 1. Genuine daily TPD / long lockout (>=35s) -> record cooldown and fail-fast to fallback immediately
+            if req_model_name and mark_model_rate_limited(req_model_name, exc) > 0.0:
+                raise
+
+            # 2. Tiny per-minute TPM cooldown (<=4s) -> compact context and retry once right away
+            #    (Longer 4-28s TPM delays fall through to ModelFallbackMiddleware to try the alternate
+            #    model in 0ms, and if both are busy, _build_tpm_retry_middleware sleeps the exact wait.)
+            wait_s = _extract_short_rate_limit_wait(exc, max_wait_s=4.0)
+            if wait_s is not None:
+                log.warning("Short HTTP 429 TPM cooldown (%.2fs); compacting context and retrying once.", wait_s)
+                time.sleep(wait_s)
+                tight = _compact_request_messages(
+                    raw_msgs,
+                    latest_tool_chars=1400,
+                    older_tool_chars=90,
+                    max_pre_turn_history=0,
+                    max_total_chars=6500,
+                )
+                return handler(request.override(messages=tight))
+
+            # 3. Genuine HTTP 413 payload-too-large (not a 429 rate-limit) -> retry ultra-compact once
+            if not _is_payload_too_large_error(exc) or "429" in str(exc or ""):
                 raise
             log.warning("HTTP 413 / TPM payload limit hit; retrying with ultra-compact context.")
             tight = _compact_request_messages(
@@ -573,13 +943,16 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
         and any(host in base_url.lower() for host in ("localhost", "127.0.0.1"))
     )
 
+    is_groq = "groq.com" in base_url.lower()
     kwargs: Dict[str, Any] = {
         "model": config.model,
         "api_key": config.api_key or "not-configured",
         "base_url": base_url,
         "timeout": max(float(config.timeout), 180.0) if is_local_ollama else config.timeout,
         "max_tokens": config.max_tokens,
-        "max_retries": 0 if is_local_ollama else 1,
+        # Disable SDK-level blocking Retry-After sleeps on Groq/Ollama so ModelFallbackMiddleware
+        # switches to the healthy fallback model immediately instead of sleeping 22s on a TPD-exhausted model.
+        "max_retries": 0 if (is_local_ollama or is_groq) else 1,
     }
     if model_supports_temperature(base_url, config.model):
         kwargs["temperature"] = config.temperature
@@ -611,6 +984,7 @@ class GenoLangChainAgent:
         max_history_messages: Optional[int] = None,
         confirm_destructive: bool = True,
         max_model_calls: int = 8,
+        agent_mode: Optional[str] = None,
     ):
         self.config = config
 
@@ -635,6 +1009,11 @@ class GenoLangChainAgent:
         self._fallback_initialized = False
         self._chain: Optional[Runnable] = None
         self._react_agent: Optional[Any] = None
+        self._agent_team: Optional[Any] = None
+        self._agent_mode_override: Optional[str] = (
+            agent_mode.strip().lower() if isinstance(agent_mode, str) and agent_mode.strip() else None
+        )
+        self._team_threads: set[str] = set()
         self._checkpointer = InMemorySaver()
         self._confirm_destructive = confirm_destructive
         self._max_model_calls = max_model_calls
@@ -787,20 +1166,11 @@ class GenoLangChainAgent:
                     run_limit=self._max_model_calls,
                     exit_behavior="end",
                 ),
+                _build_tpm_retry_middleware(max_retries=3, max_wait_s=28.0),
             ]
             if fb_model is not None:
                 middleware.append(ModelFallbackMiddleware(fb_model))
 
-            middleware.append(
-                ModelRetryMiddleware(
-                    max_retries=2,
-                    initial_delay=2.0,
-                    backoff_factor=2.0,
-                    max_delay=15.0,
-                    jitter=True,
-                    on_failure="error",
-                )
-            )
             middleware.append(_build_context_compaction_middleware())
             middleware.append(
                 _build_inline_tool_call_recovery_middleware(set(self._tool_map.keys()))
@@ -822,6 +1192,73 @@ class GenoLangChainAgent:
 
         return self._react_agent
 
+    def _resolve_agent_mode(self) -> str:
+        """Resolve live agent orchestration mode (`solo` | `team`)."""
+        if self._agent_mode_override in ("solo", "team"):
+            return self._agent_mode_override
+        env_mode = (os.getenv("GENO_AGENT_MODE") or "").strip().lower()
+        if env_mode in ("solo", "team"):
+            return env_mode
+        try:
+            from database.db_manager import DatabaseManager
+            from database.user_preference import UserPreferenceManager
+
+            if DatabaseManager.is_connected():
+                val = (UserPreferenceManager.get_value("agent_mode", "solo") or "solo").strip().lower()
+                if val in ("solo", "team"):
+                    return val
+        except Exception:
+            pass
+        return "solo"
+
+    @property
+    def agent_team(self) -> Any:
+        """Lazy-initialized LangGraph Parent (120B) + Specialist Sub-Agents (20B) team."""
+        if self._agent_team is None:
+            from agent.team_graph import GenoAgentTeam
+
+            self._agent_team = GenoAgentTeam(
+                config=self.config,
+                base_model=self.model,
+                tools=self.tools,
+                checkpointer=self._checkpointer,
+                confirm_destructive=self._confirm_destructive,
+                approved_shell_threads=self._approved_shell_threads,
+                build_chat_model_fn=build_chat_model,
+                middleware_helpers={
+                    "tpm_retry": _build_tpm_retry_middleware,
+                    "compact": _build_context_compaction_middleware,
+                    "inline_recovery": _build_inline_tool_call_recovery_middleware,
+                    "repeat_guard": _build_repeat_explore_guard_middleware,
+                    "shell_confirm": _build_shell_confirmation_middleware,
+                    "clean_reply": _clean_spoken_reply,
+                    "extract_inline": _extract_inline_tool_calls,
+                },
+            )
+        return self._agent_team
+
+    def _parse_team_result(self, result: Dict[str, Any], thread_id: str) -> AgentTurnResult:
+        interrupts = result.get("__interrupt__")
+        if interrupts:
+            first = interrupts[0]
+            payload = getattr(first, "value", first)
+            if not isinstance(payload, dict):
+                payload = {"value": payload}
+            return AgentTurnResult(
+                interrupted=True,
+                interrupt_payload=payload,
+                thread_id=thread_id,
+            )
+        self._turn_input_counts.pop(thread_id, None)
+        final_text = _clean_spoken_reply(str(result.get("final_text") or ""))
+        records = list(result.get("executed_records") or [])
+        return AgentTurnResult(
+            text=final_text,
+            interrupted=False,
+            executed_records=records,
+            thread_id=thread_id,
+        )
+
     def _prepare_agent_messages(
         self,
         user_text: str,
@@ -830,7 +1267,8 @@ class GenoLangChainAgent:
     ) -> List[BaseMessage]:
         """Build the message list passed into `react_agent` for a new user turn."""
         msgs: List[BaseMessage] = list(self.chat_history)
-        lang_msg = _build_language_directive(language)
+        resolved_lang = _infer_reply_language(user_text, language)
+        lang_msg = _build_language_directive(resolved_lang)
         if lang_msg is not None:
             msgs.append(lang_msg)
         msgs.append(HumanMessage(content=user_text))
@@ -934,7 +1372,7 @@ class GenoLangChainAgent:
         confirm_destructive: Optional[bool] = None,
         language: Optional[str] = None,
     ) -> AgentTurnResult:
-        """Run one ReAct turn via `create_agent` (may pause on modifying shell commands)."""
+        """Run one turn via Solo `create_agent` or LangGraph `Agent Team` (may pause on shell confirmation)."""
 
         if (
             confirm_destructive is not None
@@ -942,25 +1380,39 @@ class GenoLangChainAgent:
         ):
             self._confirm_destructive = confirm_destructive
             self._react_agent = None
+            self._agent_team = None
 
         tid = thread_id or f"turn-{uuid4().hex}"
+        resolved_lang = _infer_reply_language(user_text, language)
         try:
-            messages = self._prepare_agent_messages(user_text, language=language)
+            messages = self._prepare_agent_messages(user_text, language=resolved_lang)
         except TypeError:
             messages = self._prepare_agent_messages(user_text)
         self._turn_input_counts[tid] = len(messages)
 
+        mode = self._resolve_agent_mode()
         tok = _ACTIVE_REACT_THREAD_ID.set(tid)
         try:
-            result = self.react_agent.invoke(
-                {"messages": messages},
-                config={"configurable": {"thread_id": tid}},
-            )
+            if mode == "team":
+                self._team_threads.add(tid)
+                result = self.agent_team.invoke_turn(
+                    messages,
+                    user_text=user_text,
+                    thread_id=tid,
+                    language=resolved_lang,
+                )
+                parsed = self._parse_team_result(result, tid)
+            else:
+                result = self.react_agent.invoke(
+                    {"messages": messages},
+                    config={"configurable": {"thread_id": tid}},
+                )
+                parsed = self._parse_react_result(result, tid)
         finally:
             _ACTIVE_REACT_THREAD_ID.reset(tok)
-        parsed = self._parse_react_result(result, tid)
         if not parsed.interrupted:
             self._approved_shell_threads.discard(tid)
+            self._team_threads.discard(tid)
         return parsed
 
     def resume_agent_turn(
@@ -969,19 +1421,25 @@ class GenoLangChainAgent:
         *,
         thread_id: str,
     ) -> AgentTurnResult:
-        """Resume a paused `create_agent` turn after the user approves or declines."""
+        """Resume a paused turn after the user approves or declines."""
 
+        use_team = thread_id in self._team_threads
         tok = _ACTIVE_REACT_THREAD_ID.set(thread_id)
         try:
-            result = self.react_agent.invoke(
-                Command(resume=bool(approved)),
-                config={"configurable": {"thread_id": thread_id}},
-            )
+            if use_team:
+                result = self.agent_team.resume_turn(bool(approved), thread_id=thread_id)
+                parsed = self._parse_team_result(result, thread_id)
+            else:
+                result = self.react_agent.invoke(
+                    Command(resume=bool(approved)),
+                    config={"configurable": {"thread_id": thread_id}},
+                )
+                parsed = self._parse_react_result(result, thread_id)
         finally:
             _ACTIVE_REACT_THREAD_ID.reset(tok)
-        parsed = self._parse_react_result(result, thread_id)
         if not parsed.interrupted:
             self._approved_shell_threads.discard(thread_id)
+            self._team_threads.discard(thread_id)
         return parsed
 
     def invoke_raw(

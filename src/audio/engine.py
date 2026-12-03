@@ -298,7 +298,13 @@ class Engine:
                             last_partial = partial_text
 
                 if self.__listener.is_recording:
-                    if has_spoken and (now - last_speech_time) >= self.__silence_timeout:
+                    # Hard 40s recording cap so ambient noise can never grow RAM infinitely
+                    if (now - recording_started_at) >= 40.0:
+                        has_spoken, last_partial = self._finish_recording(
+                            trim_trailing_seconds=0.0,
+                            has_spoken=True,
+                        )
+                    elif has_spoken and (now - last_speech_time) >= self.__silence_timeout:
                         # Trim excess trailing silence (leaving ~0.5s tail) so Whisper doesn't hallucinate.
                         trim_sec = max(0.0, self.__silence_timeout - 0.5)
                         has_spoken, last_partial = self._finish_recording(

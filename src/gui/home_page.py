@@ -17,8 +17,8 @@ try:
     from ipc import GenoIPCClient
 except Exception:
     GenoIPCClient = None
-from gui.rtl import fix_arabic, has_arabic
-from paths import ensure_desktop_entry, get_app_icon_path
+from gui.rtl import fix_arabic, has_arabic, install_linux_entry_bindings
+from paths import ensure_desktop_entry, get_app_icon_path, get_asset_path
 
 DB_AVAILABLE = False
 
@@ -48,26 +48,32 @@ ctk.set_default_color_theme("dark-blue")
 
 app = ctk.CTk(baseName="geno", className="Geno")
 app.title("GENO - Voice Control")
-app.geometry("1180x700")
-app.minsize(1040, 620)
+app.geometry("1020x660")
+app.minsize(900, 600)
 # استخدام لون أسود فحمي مطابق للتصميم
 app.configure(fg_color="#0B0B0D")
+install_linux_entry_bindings(app)
 
 
 def _apply_window_icon() -> None:
-    """Set the GENO application icon fast after first paint."""
+    """Set multi-size EWMH `_NET_WM_ICON` so Dock/Taskbar always displays GENO's logo (never a gear)."""
     try:
         icon_path = get_app_icon_path()
         if not icon_path.is_file():
             return
         base_img = Image.open(icon_path).convert("RGBA")
-        if base_img.width > 128:
-            base_img.thumbnail((128, 128), getattr(Image, "Resampling", Image).BILINEAR)
-        icons = [ImageTk.PhotoImage(base_img, master=app)]
+        resample = getattr(Image, "Resampling", Image).LANCZOS
+        icons = []
+        for sz in (256, 128, 64, 48):
+            resized = base_img if base_img.size == (sz, sz) else base_img.resize((sz, sz), resample)
+            icons.append(ImageTk.PhotoImage(resized, master=app))
         app._window_icons = icons  # keep strong references so GC never clears them
         app.wm_iconphoto(True, *icons)
     except Exception:
         pass
+
+
+_apply_window_icon()
 
 # =====================================================================
 # 2. متغيرات التحكم (Global Variables)
@@ -89,8 +95,10 @@ sidebar_indicators = {}
 
 # دالة ذكية لتحميل الأيقونات بسرعة: بتصغّر الصورة مرة واحدة لـ 2x حجم العرض بدل ما CustomTkinter يعمل LANCZOS على 500x500 كل مرة
 def load_safe_icon(path, size=(20, 20)):
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    full_path = os.path.join(base_dir, path)
+    full_path = path if os.path.isabs(path) else str(get_asset_path(path))
+    if not os.path.exists(full_path):
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        full_path = os.path.join(base_dir, path)
     if os.path.exists(full_path):
         img = Image.open(full_path).convert("RGBA")
         target = (max(1, size[0] * 2), max(1, size[1] * 2))
@@ -108,6 +116,7 @@ _log_buffer: "deque[dict]" = deque(maxlen=300)
 _cached_history_sessions = None
 _history_hydrated: bool = False
 _history_reload_inflight: bool = False
+_history_reload_queued: bool = False
 _user_edited_name: bool = False
 _last_response_ts: float = 0.0
 _cached_user_name: str = ""
@@ -115,10 +124,12 @@ _cached_user_name: str = ""
 
 def _reload_history_async() -> None:
     """Fetch history rows from SQLite in a background thread without blocking Tk."""
-    global _history_reload_inflight
+    global _history_reload_inflight, _history_reload_queued
     if _history_reload_inflight:
+        _history_reload_queued = True
         return
     _history_reload_inflight = True
+    _history_reload_queued = False
 
     def _worker() -> None:
         try:
@@ -616,14 +627,14 @@ def set_logged_in_ui(display_name: str, email: str = ""):
         auth_buttons_row,
         text="Log out",
         font=(FONT_UI, 11, "bold"),
-        width=92,
+        width=70,
         height=26,
         corner_radius=13,
-        fg_color="#1A0E10",
-        hover_color="#2D1518",
+        fg_color="#0C0405",
+        hover_color="#1E1E24",
         border_width=0.7,
-        border_color="#FF453A",
-        text_color="#FF5D58",
+        border_color="#2C2C34",
+        text_color="#F5F5F7",
         command=handle_logout,
     )
     logout_btn.pack(side="left")
@@ -858,7 +869,7 @@ def set_status(
         status_tag.configure(text="●   W A I T I N G", text_color="#6E6E77")
         main_title.configure(text="Ready when you are")
         if not keep_reply:
-            sub_title.configure(text="Press the center button or speak to start.")
+            sub_title.configure(text=detail or "Press the center button or speak to start.")
         linux_text.configure(text="Ready", text_color="#6E6E77")
     elif new_status == "listening":
         status_tag.configure(text="●   L I S T E N I N G   N O W", text_color="#FF453A")
@@ -889,8 +900,19 @@ def set_gain(gain_value: float):
 
 
 def toggle_listening():
-    """لما تدوس على الدائرة أو Space، يبدأ أو يوقف تسجيل أمر صوتي فوراً بدون تعطيل كلمة GENO"""
+    """لما تدوس على الدائرة أو Space:
+    - لو جينو بيفكر أو بيتكلم: يقطعه فوراً ويرجع لوضع الانتظار.
+    - غير كده: يبدأ أو يوقف تسجيل أمر صوتي فوراً بدون تعطيل كلمة GENO.
+    """
     if system_status in ("reasoning", "speaking"):
+        set_status("waiting", detail="Stopped. Press Space or click the orb to speak.")
+        if GenoIPCClient is not None:
+            def _interrupt():
+                client = GenoIPCClient()
+                reply = client.interrupt()
+                if reply and reply.get("ok"):
+                    _gui_event_queue.put({"event": "status", "status": "waiting"})
+            threading.Thread(target=_interrupt, name="geno-gui-interrupt", daemon=True).start()
         return
 
     if GenoIPCClient is not None:
@@ -1069,7 +1091,7 @@ def animate_home_orb():
             h = base_h[i] * 0.45
         orb_canvas.create_line(cx + dx, cy - h, cx + dx, cy + h, fill=wave_color, width=2.4, capstyle="round")
 
-    app.after(45, animate_home_orb)
+    app.after(110 if system_status == "waiting" else 55, animate_home_orb)
 
 # =====================================================================
 # 5. واجهة المستخدم - الشريط الجانبي (Sidebar)
@@ -1516,7 +1538,7 @@ pages["home"] = inner_center
 # =====================================================================
 # ربط زرار الـ Space عشان يوقف ويشغل زيه زي الماوس
 def on_space_press(event):
-    if isinstance(app.focus_get(), (tk.Entry, ctk.CTkEntry)):
+    if isinstance(app.focus_get(), (tk.Entry, ctk.CTkEntry, tk.Text, ctk.CTkTextbox)):
         return
     if (auth_overlay and auth_overlay.winfo_exists()) or (upgrade_overlay and upgrade_overlay.winfo_exists()):
         return
@@ -1691,6 +1713,8 @@ def _apply_daemon_event(event: dict) -> None:
             _history_hydrated = True
             if "history" in pages and hasattr(pages["history"], "set_sessions_data"):
                 pages["history"].set_sessions_data(_cached_history_sessions)
+        if _history_reload_queued:
+            _reload_history_async()
         return
 
     if evt_type == "close_gui":
@@ -1764,6 +1788,14 @@ def _apply_daemon_event(event: dict) -> None:
         set_status("waiting", preserve_recent_reply=True)
         sub_title.configure(text=fix_arabic(msg[:160], max_line_chars=56), text_color="#FF6B6B")
         _show_global_alert_toast(msg, accent="#FF5252", duration_ms=6500)
+    elif evt_type == "reminder":
+        msg = (event.get("text") or "").strip()
+        if msg:
+            _last_response_ts = time.monotonic()
+            sub_title.configure(
+                text=fix_arabic(msg[:160], max_line_chars=56),
+                text_color="#6E6E77",
+            )
     elif evt_type == "response":
         txt = (event.get("text") or "").strip()
         if txt:
@@ -1905,13 +1937,46 @@ def _show_global_alert_toast(
         pass
 
 
+_gui_closing: bool = False
+
+
 def _on_gui_close() -> None:
-    """Close ONLY the GUI Process; keep the Background Services Process running."""
+    """Close ONLY the GUI Process cleanly (guarantees exit even if a background thread hangs)."""
+    global _gui_closing
+    if _gui_closing:
+        return
+    _gui_closing = True
     _ipc_stop_event.set()
-    app.destroy()
+    # Watchdog: if Tk or a C extension stalls teardown, force-exit the GUI process after 1.5s
+    def _force_exit_watchdog() -> None:
+        time.sleep(1.5)
+        os._exit(0)
+    threading.Thread(target=_force_exit_watchdog, name="geno-gui-exit-wd", daemon=True).start()
+    try:
+        app.quit()
+    except Exception:
+        pass
+    try:
+        app.destroy()
+    except Exception:
+        pass
 
 
 app.protocol("WM_DELETE_WINDOW", _on_gui_close)
+
+try:
+    import signal as _signal
+
+    def _on_gui_signal(_signum, _frame) -> None:
+        try:
+            app.after(0, _on_gui_close)
+        except Exception:
+            os._exit(0)
+
+    _signal.signal(_signal.SIGINT, _on_gui_signal)
+    _signal.signal(_signal.SIGTERM, _on_gui_signal)
+except Exception:
+    pass
 
 
 def _ensure_daemon_after_paint() -> None:

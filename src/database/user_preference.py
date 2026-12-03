@@ -99,6 +99,13 @@ SYSTEM_PREFERENCE_SPECS: dict[str, SystemPreferenceSpec] = {
         default=False,
         description="Prefer local offline Whisper voice processing when downloaded.",
     ),
+    "stt_mode": SystemPreferenceSpec(
+        key="stt_mode",
+        kind="enum",
+        default="subscription",
+        choices=("subscription", "cloud", "local"),
+        description="Active voice-to-text backend mode (subscription = GENO Membership, cloud = API key, local = Offline Whisper).",
+    ),
     "stt_language": SystemPreferenceSpec(
         key="stt_language",
         kind="enum",
@@ -144,6 +151,12 @@ SYSTEM_PREFERENCE_SPECS: dict[str, SystemPreferenceSpec] = {
         default="",
         description="Most recent pending Fawaterak invoice/intent ID awaiting async payment (e.g. Fawry).",
     ),
+    "prelogin_jwt": SystemPreferenceSpec(
+        key="prelogin_jwt",
+        kind="str",
+        default="",
+        description="Low-limit, device-bound JWT used ONLY for pre-login voice STT before OS Keyring unlocks.",
+    ),
     "local_models_installed": SystemPreferenceSpec(
         key="local_models_installed",
         kind="bool",
@@ -159,9 +172,22 @@ SYSTEM_PREFERENCE_SPECS: dict[str, SystemPreferenceSpec] = {
     "ai_mode": SystemPreferenceSpec(
         key="ai_mode",
         kind="enum",
-        default="provider",
+        default="subscription",
         choices=("provider", "subscription", "local"),
         description="Active AI execution backend mode (provider, subscription, local).",
+    ),
+    "agent_mode": SystemPreferenceSpec(
+        key="agent_mode",
+        kind="enum",
+        default="solo",
+        choices=("solo", "team"),
+        description="Agent orchestration mode: 'solo' (single agent) or 'team' (LangGraph Parent 120B + auto-routed 20B sub-agents).",
+    ),
+    "subagent_model": SystemPreferenceSpec(
+        key="subagent_model",
+        kind="str",
+        default="",
+        description="Optional sub-agent model override when agent_mode is 'team' (defaults to openai/gpt-oss-20b on Groq).",
     ),
     "selected_provider": SystemPreferenceSpec(
         key="selected_provider",

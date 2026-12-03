@@ -109,6 +109,9 @@ class GenoBackgroundService:
         self._listening_enabled = threading.Event()
         self._listening_enabled.set()
         self._busy_event = threading.Event()  # set while agent is reasoning/speaking
+        self._cancel_turn_event = threading.Event()  # set when user interrupts thinking/speaking
+        self._active_player_lock = threading.Lock()
+        self._active_player: Optional[Any] = None
         self._manual_start_event = threading.Event()
         self._manual_stop_event = threading.Event()
 
@@ -148,6 +151,10 @@ class GenoBackgroundService:
 
     def _on_gui_presence_change(self, gui_open: bool) -> None:
         self._broadcast({"event": "gui_state", "gui_open": bool(gui_open)})
+        if gui_open and self.enable_tray:
+            proc = self._tray_proc
+            if proc is None or proc.poll() is not None:
+                self._start_tray_indicator()
 
     def _set_status(self, new_status: str, *, stage: str = "", detail: str = "") -> None:
         effective_stage = stage
@@ -243,6 +250,10 @@ class GenoBackgroundService:
             self._speaking_speed = int(prefs.get("speaking_speed", 45))
             self._volume = int(prefs.get("volume", 70))
             self._process_offline = bool(prefs.get("process_offline", False))
+            raw_stt_mode = str(prefs.get("stt_mode", "subscription") or "subscription").strip().lower()
+            if raw_stt_mode not in ("subscription", "cloud", "local"):
+                raw_stt_mode = "local" if self._process_offline else "subscription"
+            self._stt_mode = raw_stt_mode
             self._stt_language = str(prefs.get("stt_language", "auto") or "auto").strip().lower()
 
             if bool(prefs.get("wake_word", True)):
@@ -278,8 +289,47 @@ class GenoBackgroundService:
         except Exception:
             pass
 
+    def _interrupt_current_turn(self) -> Dict[str, Any]:
+        """Immediately stop ongoing TTS speech and cancel any in-flight thinking/response."""
+        prev_status = self._get_status()
+        self._cancel_turn_event.set()
+
+        # Stop active TTS playback right away
+        with self._active_player_lock:
+            player = self._active_player
+        if player is not None:
+            try:
+                player.stop()
+            except Exception:
+                pass
+        else:
+            try:
+                import sounddevice as sd
+                sd.stop()
+            except Exception:
+                pass
+
+        # Drain any queued follow-up commands (preserve None shutdown sentinel if present)
+        saw_shutdown = False
+        while True:
+            try:
+                queued = self._command_queue.get_nowait()
+            except queue.Empty:
+                break
+            if queued is None:
+                saw_shutdown = True
+            self._command_queue.task_done()
+        if saw_shutdown:
+            self._command_queue.put(None)
+
+        self._emit_log("INFO", f"Interrupted by user (was {prev_status})")
+        self._set_status("waiting", detail="Stopped.")
+        return {"ok": True, "action": "interrupted", "previous_status": prev_status, "status": "waiting"}
+
     def _speak(self, text: str, *, force: bool = False) -> bool:
         if not text or (not self.enable_tts and not force):
+            return False
+        if self._cancel_turn_event.is_set():
             return False
 
         with self._settings_lock:
@@ -304,37 +354,66 @@ class GenoBackgroundService:
         )
         self._emit_log("INFO", "Generating voice audio...")
 
+        async def _say_cancellable(clean: str) -> Optional[str]:
+            task = asyncio.create_task(
+                say(
+                    clean,
+                    language,
+                    voice_style=voice_style,
+                    speaking_speed=speaking_speed,
+                )
+            )
+            while not task.done():
+                if self._stop_event.is_set() or self._cancel_turn_event.is_set():
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
+                    return None
+                await asyncio.sleep(0.08)
+            return task.result()
+
         try:
             clean_text = sanitize_for_speech(text) or text.strip()
             for _attempt in range(2):
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or self._cancel_turn_event.is_set():
                     return False
                 try:
-                    audio_path = asyncio.run(
-                        say(
-                            clean_text,
-                            language,
-                            voice_style=voice_style,
-                            speaking_speed=speaking_speed,
-                        )
-                    )
+                    audio_path = asyncio.run(_say_cancellable(clean_text))
                     if audio_path:
                         break
+                    if self._cancel_turn_event.is_set():
+                        return False
                 except Exception as exc:
                     log.warning("tts failed: %s: %s", type(exc).__name__, exc)
+                if self._cancel_turn_event.is_set():
+                    return False
                 time.sleep(0.5)
 
-            if not audio_path:
-                log.warning("TTS did not return an audio path.")
+            if not audio_path or self._cancel_turn_event.is_set():
+                if not audio_path and not self._cancel_turn_event.is_set():
+                    log.warning("TTS did not return an audio path.")
                 return False
 
             # Phase 2: Actual audio playback — switch UI to "Speaking" right as playback begins
             self._set_status("speaking", stage="speaking", detail="Delivering your response.")
             self._emit_log("OK", "Speaking response...")
             player = Player()
-            player.play_file(audio_path, volume=effective_vol)
+            with self._active_player_lock:
+                self._active_player = player
+            try:
+                completed = player.play_file(
+                    audio_path,
+                    volume=effective_vol,
+                    stop_event=self._cancel_turn_event,
+                )
+            finally:
+                with self._active_player_lock:
+                    if self._active_player is player:
+                        self._active_player = None
             delete_audio(audio_path)
-            return True
+            return bool(completed)
         except Exception as exc:
             log.exception("Audio playback error")
             self._emit_log("ERR", f"Audio playback error: {exc}")
@@ -346,6 +425,82 @@ class GenoBackgroundService:
                 except Exception:
                     log.exception("Audio deletion error")
 
+    def _start_pending_history_entry(self, user_text: str) -> None:
+        """Persist the user's transcribed/typed request immediately and tell GUI to refresh History (#1)."""
+        clean = (user_text or "").strip()
+        if not clean:
+            return
+        # Don't create a separate pending history row for short yes/no confirmation answers
+        try:
+            with self._controller_lock:
+                ctrl = self._controller
+            if ctrl is not None and getattr(ctrl, "_pending_confirmation", None) is not None:
+                return
+        except Exception:
+            ctrl = None
+
+        try:
+            from database.db_manager import DatabaseManager
+            from database.history import HistoryManager
+
+            if not DatabaseManager.is_connected():
+                DatabaseManager.connect()
+            row = HistoryManager.add_message(
+                user_request=clean,
+                tools_used=[],
+                ai_response="",
+            )
+            msg_id = row.get("id") if isinstance(row, dict) else None
+            self._pending_history_msg_id = msg_id
+            if ctrl is not None and getattr(ctrl, "agent", None) is not None:
+                ctrl.agent._pending_history_msg_id = msg_id
+        except Exception as exc:
+            log.debug("Could not create pending history message: %s", exc)
+            self._pending_history_msg_id = None
+
+        # Refresh #1: GUI immediately shows what the user asked BEFORE the AI starts thinking/running tools
+        self._notify_gui_refresh(scope=["history"], reason="transcript")
+
+    def _finalize_pending_history_entry(
+        self,
+        *,
+        ai_response: str = "",
+        tools_used: Optional[List[Dict[str, Any]]] = None,
+        delete_if_empty: bool = False,
+    ) -> None:
+        """Ensure any pending SQLite history row is finalized (or cleaned up) and notify GUI (#2)."""
+        pending_id = getattr(self, "_pending_history_msg_id", None)
+        agent_pending_id = None
+        try:
+            with self._controller_lock:
+                ctrl = self._controller
+            if ctrl is not None and getattr(ctrl, "agent", None) is not None:
+                agent_pending_id = getattr(ctrl.agent, "_pending_history_msg_id", None)
+                ctrl.agent._pending_history_msg_id = None
+        except Exception:
+            pass
+        self._pending_history_msg_id = None
+
+        # Only touch SQLite if `link_db_with_ai._save_to_memory` hasn't already updated it
+        if pending_id is not None and agent_pending_id == pending_id:
+            try:
+                from database.db_manager import DatabaseManager
+                from database.history import HistoryManager
+
+                if not DatabaseManager.is_connected():
+                    DatabaseManager.connect()
+                clean_reply = (ai_response or "").strip()
+                if clean_reply:
+                    HistoryManager.update_message(
+                        int(pending_id),
+                        tools_used=tools_used or [],
+                        ai_response=clean_reply,
+                    )
+                elif delete_if_empty:
+                    HistoryManager.delete_message(int(pending_id))
+            except Exception as exc:
+                log.debug("Could not finalize pending history row: %s", exc)
+
     def _on_controller_result(
         self,
         intent,
@@ -356,6 +511,10 @@ class GenoBackgroundService:
         cancelled: bool = False,
         error_code: Optional[str] = None,
     ) -> None:
+        if self._cancel_turn_event.is_set():
+            log.info("Discarding controller result because turn was interrupted by user.")
+            return
+
         executed_tools: List[Dict[str, Any]] = []
         if isinstance(result, list):
             for rec in result:
@@ -388,6 +547,11 @@ class GenoBackgroundService:
         if error_code:
             print(f"\n[Geno Error:{error_code}] {response}", flush=True)
             self._emit_log("ERR", f"[{error_code}] {response}")
+            self._finalize_pending_history_entry(
+                ai_response=response,
+                tools_used=[{"tool": error_code, "status": "error", "result": response}],
+            )
+            self._notify_gui_refresh(scope=["history"], reason="error_response")
             self._broadcast(
                 {
                     "event": "ai_error",
@@ -422,20 +586,13 @@ class GenoBackgroundService:
             }
         )
 
-        # Push completed interaction so GUI History updates in real time.
-        if not awaiting_confirmation and self._current_user_text:
-            status_label = "FAILED" if cancelled else "DONE"
-            self._broadcast(
-                {
-                    "event": "turn_completed",
-                    "user_request": self._current_user_text,
-                    "ai_response": response,
-                    "tools_used": executed_tools,
-                    "model": self._active_llm_config.model,
-                    "status": status_label,
-                    "time": time.strftime("%H:%M"),
-                }
+        # Refresh #2: Finalize pending row (if not already saved by `_save_to_memory`) and refresh GUI History!
+        if not awaiting_confirmation:
+            self._finalize_pending_history_entry(
+                ai_response=response,
+                tools_used=executed_tools,
             )
+            self._notify_gui_refresh(scope=["history"], reason="response")
 
         if self._current_job_speak:
             self._speak(response)
@@ -532,9 +689,14 @@ class GenoBackgroundService:
                 daemon=True,
             ).start()
 
-            start_reminder_watcher()
             self._controller = self._init_controller()
             self._emit_log("OK", f"AI Agent ready ({self._active_provider_name} · {self._active_llm_config.model})")
+            start_reminder_watcher(
+                on_due=self._on_reminders_due,
+                is_busy=self._is_busy_for_reminder,
+                post_busy_delay=3.0,
+                startup_delay=3.5,
+            )
         except Exception as exc:
             log.exception("Failed to initialize AI Agent worker")
             self._emit_log("ERR", f"Agent initialization failed: {exc}")
@@ -552,6 +714,7 @@ class GenoBackgroundService:
             if job is None:
                 break
 
+            self._cancel_turn_event.clear()
             self._busy_event.set()
             try:
                 job_type = job.get("type")
@@ -567,21 +730,38 @@ class GenoBackgroundService:
                     self._set_status("reasoning")
                     with self._settings_lock:
                         use_offline_stt = bool(getattr(self, "_process_offline", False))
+                        stt_mode = str(getattr(self, "_stt_mode", "subscription") or "subscription").strip().lower()
                         stt_lang = str(getattr(self, "_stt_language", "auto") or "auto").strip().lower()
+
+                    locked_prelogin = False
+                    try:
+                        from device_identity import is_screen_locked_or_gdm
+
+                        locked_prelogin = is_screen_locked_or_gdm()
+                    except Exception:
+                        locked_prelogin = False
+
                     lang_badge = stt_lang.upper() if stt_lang in ("ar", "en") else "Auto AR/EN"
-                    self._emit_log(
-                        "INFO",
-                        f"Transcribing voice command offline (Whisper Turbo · {lang_badge})..."
-                        if use_offline_stt
-                        else f"Transcribing voice command via Whisper ({lang_badge})...",
-                    )
+                    if locked_prelogin:
+                        stt_log_msg = f"Transcribing pre-login voice command (Local -> Membership fallback · {lang_badge})..."
+                    elif stt_mode == "local" or use_offline_stt:
+                        stt_log_msg = f"Transcribing voice command offline (Whisper Turbo · {lang_badge})..."
+                    elif stt_mode == "subscription":
+                        stt_log_msg = f"Transcribing voice command via GENO Membership ({lang_badge})..."
+                    else:
+                        stt_log_msg = f"Transcribing voice command via Cloud Whisper ({lang_badge})..."
+                    self._emit_log("INFO", stt_log_msg)
                     try:
                         transcript = sound_to_text(
                             str(audio_path),
                             process_offline=use_offline_stt,
+                            stt_mode=stt_mode,
+                            prelogin_mode=locked_prelogin,
                             language=stt_lang,
                         )
                     except STTNotConfiguredError as exc:
+                        if self._cancel_turn_event.is_set():
+                            continue
                         err_msg = str(exc)
                         log.warning("STT not configured: %s", err_msg)
                         self._emit_log("ERR", err_msg)
@@ -600,13 +780,71 @@ class GenoBackgroundService:
                         except Exception:
                             log.exception("Audio deletion error")
 
+                    if self._cancel_turn_event.is_set():
+                        continue
+
                     if transcript and transcript.strip():
                         clean = transcript.strip()
+                        # Locked-screen / GDM mode: ONLY the `system_login` keyboard tool is allowed!
+                        # Uses Local Ollama FIRST (if installed) -> Pre-Login Membership LLM -> local regex fallback.
+                        # Password is NEVER logged in plaintext and NEVER saved to chat history or memory!
+                        if locked_prelogin:
+                            from tools.system_loging import (
+                                resolve_prelogin_voice_login,
+                                send_system_login_password,
+                            )
+
+                            has_ar = any("\u0600" <= ch <= "\u06FF" for ch in clean)
+                            lang_hint = "ar" if (has_ar or self._current_language() == "ar") else "en"
+                            resolved = resolve_prelogin_voice_login(clean, language=lang_hint)
+                            spoken_pw = str(resolved.get("password") or "")
+                            is_login_cmd = bool(resolved.get("is_login")) and bool(spoken_pw)
+                            src_tag = str(resolved.get("source") or "none")
+
+                            if is_login_cmd:
+                                self._emit_log(
+                                    "OK",
+                                    f"Voice system-login command extracted via {src_tag} (password redacted)",
+                                )
+                                ok_login, login_err = send_system_login_password(spoken_pw)
+                                if ok_login:
+                                    reply = (
+                                        str(resolved.get("reply") or "").strip()
+                                        or ("جَارِي تَسْجِيلُ الدُّخُولِ الْآنَ" if lang_hint == "ar" else "Signing you in now")
+                                    )
+                                    self._emit_log("OK", "Login keystrokes sent via geno-login-helper")
+                                else:
+                                    log.warning("Voice system login failed: %s", login_err)
+                                    self._emit_log("ERR", f"System login helper unavailable: {login_err}")
+                                    reply = (
+                                        "خِدْمَةُ كِتَابَةِ كَلِمَةِ السِّرِّ غَيْرُ شَغَّالَةٍ حَالِيّاً"
+                                        if lang_hint == "ar"
+                                        else "The system login keyboard helper service is not running right now"
+                                    )
+                                if self._current_job_speak:
+                                    self._speak(reply, force=True)
+                                continue
+
+                            # Screen is locked and command wasn't a login password
+                            hint = (
+                                str(resolved.get("reply") or "").strip()
+                                or (
+                                    "الْجِهَازُ مَقْفُولٌ حَالِيّاً قُلْ سَجِّلْ دُخُولَ بِكَلِمَةِ سِرِّ كَذَا لِفَتْحِهِ"
+                                    if lang_hint == "ar"
+                                    else "The device is locked say log in with password followed by your password"
+                                )
+                            )
+                            self._emit_log("INFO", f"Device locked ({src_tag}) — awaiting voice login command")
+                            if self._current_job_speak:
+                                self._speak(hint, force=True)
+                            continue
+
                         self._current_user_text = clean
                         print(f"\n[You] {clean}", flush=True)
                         self._emit_log("HEARD", clean)
                         self._emit_log("INFO", f"Thinking ({self._active_provider_name} · {self._active_llm_config.model})...")
                         self._broadcast({"event": "transcript", "text": clean})
+                        self._start_pending_history_entry(clean)
                         with self._controller_lock:
                             ctrl = self._controller
                         ctrl.handle_text(clean)
@@ -615,26 +853,109 @@ class GenoBackgroundService:
 
                 elif job_type == "text":
                     text = str(job.get("text", "")).strip()
-                    if text:
+                    if text and not self._cancel_turn_event.is_set():
                         self._current_user_text = text
                         self._set_status("reasoning")
                         print(f"\n[You] {text}", flush=True)
                         self._emit_log("HEARD", text)
                         self._emit_log("INFO", f"Thinking ({self._active_provider_name} · {self._active_llm_config.model})...")
                         self._broadcast({"event": "transcript", "text": text})
+                        self._start_pending_history_entry(text)
                         with self._controller_lock:
                             ctrl = self._controller
                         ctrl.handle_text(text)
+
+                elif job_type == "reminder":
+                    self._deliver_reminders(job.get("reminders") or [])
 
             except Exception as exc:
                 log.exception("Error while processing job in agent worker")
                 self._emit_log("ERR", f"Agent worker error: {exc}")
             finally:
+                # If turn was interrupted/aborted before producing any reply, clean up orphan pending row
+                if getattr(self, "_pending_history_msg_id", None) is not None:
+                    self._finalize_pending_history_entry(delete_if_empty=True)
+                    self._notify_gui_refresh(scope=["history"], reason="cleanup")
+                self._cancel_turn_event.clear()
                 self._busy_event.clear()
                 self._set_status("waiting")
                 self._command_queue.task_done()
 
         log.info("AI Agent & Tools worker thread stopped.")
+
+    def _is_busy_for_reminder(self) -> bool:
+        """Return True while GENO is listening, thinking, speaking, or has queued user commands."""
+        if self._busy_event.is_set():
+            return True
+        if self._get_status() in ("listening", "reasoning", "speaking"):
+            return True
+        try:
+            if not self._command_queue.empty():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _on_reminders_due(self, reminders: Any) -> None:
+        """Enqueue due/missed reminder(s) for serialized delivery after active turns finish."""
+        batch = reminders if isinstance(reminders, list) else [reminders]
+        clean = [r for r in batch if isinstance(r, dict) and r.get("title")]
+        if not clean or self._stop_event.is_set():
+            return
+        self._command_queue.put({"type": "reminder", "reminders": clean, "speak": True})
+
+    def _deliver_reminders(self, reminders: List[Dict[str, Any]]) -> None:
+        """Notify visually & audibly for live or missed-on-boot reminders, then mark them done."""
+        if not reminders or self._stop_event.is_set():
+            return
+        from database.tasks import TaskManager
+        from tools.reminder_tool import notify_reminder
+
+        for rem in reminders:
+            notify_reminder(rem)
+
+        titles = [str(r.get("title", "")).strip() for r in reminders if str(r.get("title", "")).strip()]
+        if not titles:
+            return
+        any_missed = any(bool(r.get("_missed")) for r in reminders)
+        has_arabic = any("\u0600" <= ch <= "\u06FF" for t in titles for ch in t)
+        use_ar = has_arabic or self._current_language() == "ar"
+
+        if use_ar:
+            joined = "، وَ".join(titles)
+            if any_missed:
+                spoken = (
+                    f"تَنْبِيهٌ، فَاتَكَ مَوْعِدُ {joined}"
+                    if len(titles) == 1
+                    else f"تَنْبِيهٌ، هُنَاكَ تَنْبِيهَاتٌ فَاتَ مَوْعِدُهَا: {joined}"
+                )
+            else:
+                spoken = (
+                    f"تَنْبِيهٌ، حَانَ مَوْعِدُ {joined}"
+                    if len(titles) == 1
+                    else f"تَنْبِيهٌ، حَانَ مَوْعِدُ التَّنْبِيهَاتِ التَّالِيَةِ: {joined}"
+                )
+        else:
+            joined = ", and ".join(titles)
+            if any_missed:
+                spoken = f"Missed reminder: {joined}" if len(titles) == 1 else f"You have missed reminders: {joined}"
+            else:
+                spoken = f"Reminder: {joined}" if len(titles) == 1 else f"Reminders due now: {joined}"
+
+        print(f"\n[Geno Reminder] {spoken}", flush=True)
+        self._emit_log("ANNOUNCED", spoken)
+        self._broadcast({"event": "reminder", "text": spoken, "missed": any_missed, "count": len(titles)})
+        self._play_error_chime()
+        self._speak(spoken, force=True)
+
+        # Mark timed reminders completed once actually announced so they don't repeat forever on reboot
+        for rem in reminders:
+            rid = rem.get("id")
+            if rid is not None:
+                try:
+                    TaskManager.mark_completed(int(rid), completed=True)
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------------
     # Thread 1: Audio Listener Thread
@@ -652,33 +973,59 @@ class GenoBackgroundService:
         if self._stop_event.is_set():
             return
 
-        try:
-            from audio.engine import Engine
+        attempt = 0
+        while not self._stop_event.is_set():
+            attempt += 1
+            try:
+                # Re-probe PortAudio devices on retries so daemons started early at device boot
+                # pick up PipeWire / PulseAudio microphones as soon as the sound server comes up!
+                if attempt > 1:
+                    try:
+                        import sounddevice as sd
 
-            self._emit_log("INFO", "Initializing microphone & wake-word engine...")
-            engine = Engine(
-                self._on_audio_recorded,
-                stop_event=self._stop_event,
-                enabled_event=self._listening_enabled,
-                busy_event=self._busy_event,
-                manual_start_event=self._manual_start_event,
-                manual_stop_event=self._manual_stop_event,
-                wake_word_event=self._wake_word_event,
-                confirmation_sounds_event=self._confirmation_sounds_event,
-                volume_getter=self._get_volume,
-                on_state_change=self._set_status,
-            )
-            mode_msg = (
-                "Microphone ready — waiting for wake word 'Geno'"
-                if self._wake_word_event.is_set()
-                else "Microphone ready — direct voice mode (wake word off)"
-            )
-            self._emit_log("OK", mode_msg)
-            engine.start_streaming()
-        except Exception as exc:
-            if not self._stop_event.is_set():
-                log.exception("Audio listener thread exited with error")
-                self._emit_log("ERR", f"Audio listener error: {exc}")
+                        sd._terminate()
+                        sd._initialize()
+                    except Exception:
+                        pass
+
+                from audio.engine import Engine
+
+                if attempt == 1:
+                    self._emit_log("INFO", "Initializing microphone & wake-word engine...")
+                else:
+                    self._emit_log("INFO", f"Retrying microphone initialization (attempt {attempt})...")
+
+                engine = Engine(
+                    self._on_audio_recorded,
+                    stop_event=self._stop_event,
+                    enabled_event=self._listening_enabled,
+                    busy_event=self._busy_event,
+                    manual_start_event=self._manual_start_event,
+                    manual_stop_event=self._manual_stop_event,
+                    wake_word_event=self._wake_word_event,
+                    confirmation_sounds_event=self._confirmation_sounds_event,
+                    volume_getter=self._get_volume,
+                    on_state_change=self._set_status,
+                )
+                mode_msg = (
+                    "Microphone ready — waiting for wake word 'Geno'"
+                    if self._wake_word_event.is_set()
+                    else "Microphone ready — direct voice mode (wake word off)"
+                )
+                self._emit_log("OK", mode_msg)
+                engine.start_streaming()
+                # Clean normal return (stop_event was set)
+                break
+            except Exception as exc:
+                if self._stop_event.is_set():
+                    break
+                retry_delay = min(10.0, 3.0 + (attempt - 1) * 2.0)
+                if attempt <= 3:
+                    log.warning("Audio listener error on attempt %d (retrying in %.0fs): %s", attempt, retry_delay, exc)
+                else:
+                    log.debug("Audio listener still waiting for audio device (attempt %d): %s", attempt, exc)
+                self._emit_log("ERR", f"Audio device not ready ({exc}) — retrying in {int(retry_delay)}s...")
+                self._stop_event.wait(timeout=retry_delay)
         log.info("Audio listener thread stopped.")
 
     # ------------------------------------------------------------------
@@ -732,6 +1079,9 @@ class GenoBackgroundService:
             self._emit_log("INFO", f"Queued command for LangChain Agent: {text}")
             self._command_queue.put({"type": "text", "text": text, "speak": speak_flag})
             return {"ok": True, "queued": True}
+
+        if cmd == "interrupt":
+            return self._interrupt_current_turn()
 
         if cmd == "toggle_recording":
             if self._busy_event.is_set():
@@ -789,7 +1139,7 @@ class GenoBackgroundService:
                 self._emit_log("OK", "Settings reloaded from preferences")
             if changed_dict and any(
                 k in changed_dict
-                for k in ("llm_reconfigure", "selected_provider", "llm_model", "llm_base_url", "llm_api_key", "backend_url")
+                for k in ("llm_reconfigure", "selected_provider", "llm_model", "llm_base_url", "llm_api_key", "backend_url", "subagent_model", "agent_mode")
             ):
                 threading.Thread(
                     target=self._reload_controller_llm_if_changed,
@@ -826,15 +1176,46 @@ class GenoBackgroundService:
     def _start_tray_indicator(self) -> None:
         if not self.enable_tray:
             return
-        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        if self._tray_proc is not None and self._tray_proc.poll() is None:
             return
         tray_script = SRC_ROOT / "gui" / "tray.py"
         if not tray_script.is_file():
             return
 
+        # Build a clean desktop environment for system /usr/bin/python3 (so bundled .deb / AppImage
+        # PYTHONHOME or LD_LIBRARY_PATH never crashes system PyGObject/AppIndicator3, and boot-started
+        # daemons still discover the active Wayland/X11/D-Bus desktop session).
+        tray_env = os.environ.copy()
+        uid = getattr(os, "getuid", lambda: 1000)()
+        rt_dir = tray_env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+        if os.path.isdir(rt_dir):
+            tray_env.setdefault("XDG_RUNTIME_DIR", rt_dir)
+            bus_sock = os.path.join(rt_dir, "bus")
+            if os.path.exists(bus_sock):
+                tray_env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_sock}")
+            if not tray_env.get("WAYLAND_DISPLAY"):
+                for cand in ("wayland-0", "wayland-1"):
+                    if os.path.exists(os.path.join(rt_dir, cand)):
+                        tray_env["WAYLAND_DISPLAY"] = cand
+                        break
+        if not tray_env.get("DISPLAY"):
+            if os.path.exists("/tmp/.X11-unix/X0"):
+                tray_env["DISPLAY"] = ":0"
+            elif os.path.exists("/tmp/.X11-unix/X1"):
+                tray_env["DISPLAY"] = ":1"
+
+        if not (tray_env.get("DISPLAY") or tray_env.get("WAYLAND_DISPLAY")):
+            log.info("Deferring tray indicator until a graphical session is available.")
+            return
+
         # Prefer system python3 (which ships PyGObject + AppIndicator3 on Ubuntu/GNOME),
         # falling back to sys.executable if /usr/bin/python3 is unavailable.
-        tray_python = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else sys.executable
+        use_sys_python = os.path.isfile("/usr/bin/python3")
+        tray_python = "/usr/bin/python3" if use_sys_python else sys.executable
+        if use_sys_python:
+            for k in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH", "TCL_LIBRARY", "TK_LIBRARY", "VIRTUAL_ENV"):
+                tray_env.pop(k, None)
+
         icon_path = get_app_icon_path()
         main_script = PROJECT_ROOT / "main.py"
 
@@ -854,18 +1235,34 @@ class GenoBackgroundService:
             "--daemon-pid",
             str(os.getpid()),
         ]
+        tray_log_fh = None
         try:
+            tray_log_path = get_cache_dir(create=True) / "tray.log"
+            tray_log_fh = open(tray_log_path, "ab")
+        except OSError:
+            tray_log_fh = None
+
+        try:
+            # NOTE: Never use `preexec_fn` with `ctypes` in a multi-threaded process (fork-unsafe!).
+            # `tray.py` sets `PR_SET_PDEATHSIG` safely inside its own `main()` after `exec()`.
             self._tray_proc = subprocess.Popen(
                 cmd,
+                env=tray_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=tray_log_fh if tray_log_fh is not None else subprocess.DEVNULL,
                 close_fds=True,
             )
             log.info("Ubuntu top bar tray indicator started (PID=%d).", self._tray_proc.pid)
         except OSError as exc:
-            log.debug("Could not start system tray indicator: %s", exc)
+            log.warning("Could not start system tray indicator: %s", exc)
             self._tray_proc = None
+        finally:
+            if tray_log_fh is not None:
+                try:
+                    tray_log_fh.close()
+                except OSError:
+                    pass
 
     def _stop_tray_indicator(self) -> None:
         proc = self._tray_proc
@@ -923,9 +1320,21 @@ class GenoBackgroundService:
         )
 
         if blocking:
+            last_tray_check = time.monotonic()
             try:
                 while not self._stop_event.is_set():
                     time.sleep(0.5)
+                    # If daemon booted before the graphical desktop session existed (or tray exited),
+                    # automatically launch the top-bar tray indicator once Wayland/X11 appears.
+                    if self.enable_tray:
+                        now = time.monotonic()
+                        tray_dead = self._tray_proc is None or self._tray_proc.poll() is not None
+                        if tray_dead and (now - last_tray_check) >= 5.0:
+                            last_tray_check = now
+                            self._start_tray_indicator()
+                            if self._tray_proc is not None:
+                                # Back off a bit more if tray crashes repeatedly on a headless/unsupported DE
+                                last_tray_check = now + 7.0
             except KeyboardInterrupt:
                 log.info("KeyboardInterrupt received; shutting down daemon.")
             finally:
@@ -933,10 +1342,18 @@ class GenoBackgroundService:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._cancel_turn_event.set()
         if self._cleaned_up:
             return
         self._cleaned_up = True
         self._command_queue.put(None)
+
+        # Immediately abort any playing/recording PortAudio stream so audio thread unblocks fast
+        try:
+            import sounddevice as sd
+            sd.stop()
+        except Exception:
+            pass
 
         if self._log_bridge is not None:
             try:
@@ -950,9 +1367,9 @@ class GenoBackgroundService:
         if self._ipc is not None:
             self._ipc.stop()
         if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=3.0)
+            self._worker_thread.join(timeout=2.5)
         if self._listener_thread is not None and self._listener_thread.is_alive():
-            self._listener_thread.join(timeout=2.0)
+            self._listener_thread.join(timeout=1.5)
 
         try:
             from tools.reminder_tool import stop_reminder_watcher
@@ -967,6 +1384,7 @@ class GenoBackgroundService:
             pass
         self._remove_pid()
         log.info("GENO Background Service stopped cleanly.")
+        logging.shutdown()
 
 
 def _configure_daemon_logging(level: str, *, log_file: Optional[Path] = None) -> None:
@@ -1036,13 +1454,15 @@ def main(argv=None) -> int:
 
     def _handle_signal(signum, _frame) -> None:
         log.info("Received signal %d; stopping GENO Background Service.", signum)
-        service.stop()
+        service._stop_event.set()
+        service._cancel_turn_event.set()
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
     service.start(blocking=True)
-    return 0
+    # Exit deterministically after full cleanup so lingering PortAudio/Playwright C-threads never hang exit
+    os._exit(0)
 
 
 if __name__ == "__main__":

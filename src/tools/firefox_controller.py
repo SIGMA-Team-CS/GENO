@@ -607,6 +607,7 @@ def firefox_controller(
     action: str,
     element_name: str = "",
     text_data: str = "",
+    url: str = "",
     steps: Optional[list[dict[str, Any]] | str] = None,
     tab_index: Optional[int] = None,
     profile_dir: Optional[str | Path] = None,
@@ -616,6 +617,8 @@ def firefox_controller(
 ) -> str:
     """Control Ubuntu's installed Firefox browser via Selenium 4 + WebDriver BiDi."""
     act = action.strip().lower()
+    if not text_data and url:
+        text_data = url
     if act == "close_browser":
         return close_firefox()
 

@@ -37,7 +37,7 @@ _DEFAULT_TIMEOUT = 25.0
 # Default Google Apps Script Web App `/exec` URL used to seed SQLite `backend_url`
 # when the database is created for the first time (or when `backend_url` is empty).
 # Paste your initial deployed `/exec` URL here (e.g. copied from `.env`).
-DEFAULT_BACKEND_URL: str = "https://script.google.com/macros/s/AKfycbw6VvmQ948pcmU8HwpdUJf0unaZs0AIFG1IeDA_2gTo7gVADQ9h6-2g4PJGLel7TzjuaQ/exec"
+DEFAULT_BACKEND_URL: str = "https://script.google.com/macros/s/AKfycbx_pypqMiSBuvofoOi9ymnZYC0yY-xLrekNia0jGZTnqAF4Vonz_QiqyK8qWDmmtEAGyQ/exec"
 
 
 def _is_valid_backend_url(url: str) -> bool:
@@ -332,6 +332,34 @@ def _extract_token(data: Dict[str, Any]) -> str:
     return ""
 
 
+def _extract_prelogin_token(data: Dict[str, Any]) -> str:
+    """Extract optional device-bound pre-login JWT (`prelogin_token`) from Apps Script response."""
+    for key in ("prelogin_token", "preloginToken", "prelogin_jwt"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        for key in ("prelogin_token", "preloginToken", "prelogin_jwt"):
+            val = inner.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _current_device_auth_fields() -> Dict[str, str]:
+    """Return `device_fingerprint` and `device_label` to bind pre-login tokens to this PC."""
+    try:
+        from device_identity import get_device_fingerprint, get_device_label
+
+        return {
+            "device_fingerprint": get_device_fingerprint(),
+            "device_label": get_device_label(),
+        }
+    except Exception:
+        return {}
+
+
 def _decode_jwt_payload_unverified(token: str) -> Dict[str, Any]:
     """Decode JWT payload locally ONLY for expiry / display inspection (real verification is server-side)."""
     try:
@@ -373,6 +401,7 @@ def signup_user(fname: str, lname: str, email: str, password: str) -> Tuple[bool
             "lname": clean_lname,
             "email": clean_email,
             "password": password,
+            **_current_device_auth_fields(),
         }
     )
     if not ok:
@@ -385,7 +414,10 @@ def signup_user(fname: str, lname: str, email: str, password: str) -> Tuple[bool
         fallback_lname=clean_lname,
     )
     token = _extract_token(data)
-    save_auth_session(user, token=token)
+    prelogin_tok = _extract_prelogin_token(data)
+    save_auth_session(user, token=token, prelogin_token=prelogin_tok)
+    if token and not prelogin_tok:
+        issue_prelogin_token(token)
     return True, user, ""
 
 
@@ -504,6 +536,7 @@ def signin_user(email: str, password: str) -> Tuple[bool, Dict[str, Any], str]:
             "action": "signin",
             "email": clean_email,
             "password": password,
+            **_current_device_auth_fields(),
         }
     )
     if not ok:
@@ -511,15 +544,18 @@ def signin_user(email: str, password: str) -> Tuple[bool, Dict[str, Any], str]:
 
     user = _extract_user_info(data, fallback_email=clean_email)
     token = _extract_token(data)
-    save_auth_session(user, token=token)
+    prelogin_tok = _extract_prelogin_token(data)
+    save_auth_session(user, token=token, prelogin_token=prelogin_tok)
+    if token and not prelogin_tok:
+        issue_prelogin_token(token)
     sub_obj, plan_key, ends_at = _extract_subscription_info(data)
     if plan_key:
         _persist_verified_plan(plan_key, ends_at=ends_at, activate_mode=False)
     return True, {**user, "subscription": sub_obj, "plan_key": plan_key, "ends_at": ends_at}, ""
 
 
-def save_auth_session(user: Dict[str, str], *, token: str = "") -> None:
-    """Store signed JWT strictly in OS Keyring; store only non-authoritative display cache in SQLite."""
+def save_auth_session(user: Dict[str, str], *, token: str = "", prelogin_token: str = "") -> None:
+    """Store signed JWT strictly in OS Keyring; store scoped pre-login JWT & display cache in SQLite."""
     if token:
         try:
             from secrets_store import set_auth_token
@@ -527,6 +563,14 @@ def save_auth_session(user: Dict[str, str], *, token: str = "") -> None:
             set_auth_token(token)
         except Exception as exc:
             log.warning("Could not store auth token in Keyring: %s", exc)
+
+    if prelogin_token:
+        try:
+            from device_identity import save_prelogin_token
+
+            save_prelogin_token(prelogin_token)
+        except Exception as exc:
+            log.debug("Could not store prelogin_token in SQLite: %s", exc)
 
     try:
         from database.db_manager import DatabaseManager
@@ -547,7 +591,24 @@ def save_auth_session(user: Dict[str, str], *, token: str = "") -> None:
 
 
 def clear_auth_session() -> None:
-    """Delete JWT from OS Keyring and clear cached display fields."""
+    """Delete JWT from OS Keyring, revoke & erase pre-login device token, and clear display cache."""
+    # Best-effort server revocation of the device-bound pre-login token so a stolen DB copy is immediately dead
+    try:
+        from device_identity import clear_prelogin_token, get_device_fingerprint, get_prelogin_token
+
+        old_pre = get_prelogin_token()
+        clear_prelogin_token()
+        if old_pre:
+            _post_apps_script(
+                {
+                    "action": "revoke_prelogin_token",
+                    "prelogin_token": old_pre,
+                    "device_fingerprint": get_device_fingerprint(),
+                },
+                timeout=6.0,
+            )
+    except Exception:
+        pass
     try:
         from secrets_store import delete_auth_token
 
@@ -639,7 +700,17 @@ def verify_auth_session() -> Optional[Dict[str, Any]]:
             exp_state["expired"]
             and "echo" in str(sub_obj.get("plan_name") or sub_obj.get("plan") or "").lower()
         )
-        save_auth_session(user, token=_extract_token(data) or token)
+        new_main = _extract_token(data) or token
+        new_pre = _extract_prelogin_token(data)
+        save_auth_session(user, token=new_main, prelogin_token=new_pre)
+        if not new_pre:
+            try:
+                from device_identity import get_prelogin_token
+
+                if not get_prelogin_token():
+                    issue_prelogin_token(new_main)
+            except Exception:
+                pass
         if plan_key == "echo":
             _set_pending_invoice_id("")
         if plan_key:
@@ -690,6 +761,140 @@ def build_apps_script_http_client(web_app_url: str, *, timeout: float = 45.0) ->
         follow_redirects=True,
         timeout=timeout,
         event_hooks={"request": [_rewrite_to_exec]},
+    )
+
+
+def issue_prelogin_token(main_token: str = "") -> Tuple[bool, str, str]:
+    """Request a low-limit, device-bound `prelogin_stt` JWT from GAS and persist it in SQLite."""
+    tok = (main_token or "").strip()
+    if not tok:
+        try:
+            from secrets_store import get_auth_token
+
+            tok = get_auth_token()
+        except Exception:
+            tok = ""
+    if not tok:
+        return False, "", "Not signed in."
+
+    fields = _current_device_auth_fields()
+    if not fields.get("device_fingerprint"):
+        return False, "", "Could not compute device fingerprint."
+
+    ok, data, err = _post_apps_script(
+        {
+            "action": "issue_prelogin_token",
+            "token": tok,
+            **fields,
+        },
+        timeout=15.0,
+    )
+    if not ok:
+        return False, "", err
+    pre_tok = _extract_prelogin_token(data)
+    if not pre_tok:
+        return False, "", "Backend did not return a prelogin_token."
+    try:
+        from device_identity import save_prelogin_token
+
+        save_prelogin_token(pre_tok)
+    except Exception:
+        pass
+    return True, pre_tok, ""
+
+
+def transcribe_via_prelogin_backend(
+    audio_path: str,
+    *,
+    language: Optional[str] = None,
+    model: str = "whisper-large-v3-turbo",
+) -> Tuple[bool, str, str]:
+    """Transcribe voice BEFORE OS Keyring unlocks using the device-bound, low-limit `prelogin_jwt`."""
+    p = Path(audio_path)
+    if not p.is_file():
+        return False, "", f"Audio file not found: {audio_path}"
+
+    from device_identity import clear_prelogin_token, get_device_fingerprint, get_prelogin_token
+
+    pre_tok = get_prelogin_token()
+    if not pre_tok:
+        return False, "", "No valid pre-login device token stored."
+
+    suffix = p.suffix.lower()
+    mime = "audio/wav" if suffix == ".wav" else "audio/mpeg"
+    encoded = base64.b64encode(p.read_bytes()).decode("ascii")
+
+    payload: Dict[str, Any] = {
+        "action": "prelogin_transcribe",
+        "prelogin_token": pre_tok,
+        "device_fingerprint": get_device_fingerprint(),
+        "audioBase64": encoded,
+        "fileName": p.name,
+        "mimeType": mime,
+        "model": model,
+    }
+    if language and language.strip().lower() not in ("auto", "bilingual", "both"):
+        payload["language"] = language.strip()
+
+    ok, data, err = _post_apps_script(payload, timeout=45.0)
+    if not ok:
+        low = (err or "").lower()
+        logical_status = data.get("status") if isinstance(data, dict) else None
+        if logical_status in (401, 403) and any(
+            k in low for k in ("revoked", "invalid", "mismatch", "expired")
+        ):
+            clear_prelogin_token()
+        return False, "", err
+    return True, str(data.get("text") or "").strip(), ""
+
+
+def prelogin_llm_extract_password(
+    transcript: str,
+    *,
+    language: str = "ar",
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Use the scoped, device-bound `prelogin_jwt` to extract a spoken login password via GAS (`action: 'prelogin_llm'`).
+
+    ONLY used when the device is locked/GDM AND no local Ollama model is installed.
+    """
+    clean_text = (transcript or "").strip()
+    if not clean_text:
+        return False, {}, "Empty transcript."
+
+    from device_identity import clear_prelogin_token, get_device_fingerprint, get_prelogin_token
+
+    pre_tok = get_prelogin_token()
+    if not pre_tok:
+        return False, {}, "No valid pre-login device token stored."
+
+    ok, data, err = _post_apps_script(
+        {
+            "action": "prelogin_llm",
+            "prelogin_token": pre_tok,
+            "device_fingerprint": get_device_fingerprint(),
+            "transcript": clean_text[:400],
+            "language": (language or "ar").strip().lower(),
+        },
+        timeout=25.0,
+    )
+    if not ok:
+        low = (err or "").lower()
+        logical_status = data.get("status") if isinstance(data, dict) else None
+        if logical_status in (401, 403) and any(
+            k in low for k in ("revoked", "invalid", "mismatch", "expired")
+        ):
+            clear_prelogin_token()
+        return False, {}, err
+
+    inner = data.get("result") if isinstance(data.get("result"), dict) else data
+    return (
+        True,
+        {
+            "is_login": bool(inner.get("is_login")),
+            "password": str(inner.get("password") or ""),
+            "reply": str(inner.get("reply") or "").strip(),
+        },
+        "",
     )
 
 
@@ -992,6 +1197,7 @@ def authenticate_with_google(
             "code": auth_code,
             "code_verifier": code_verifier,
             "redirect_uri": redirect_uri,
+            **_current_device_auth_fields(),
         },
         timeout=30.0,
     )
@@ -1004,7 +1210,10 @@ def authenticate_with_google(
     avatar_local_path = _cache_google_avatar(picture_url) if picture_url else ""
 
     token = _extract_token(data)
-    save_auth_session(user, token=token)
+    prelogin_tok = _extract_prelogin_token(data)
+    save_auth_session(user, token=token, prelogin_token=prelogin_tok)
+    if token and not prelogin_tok:
+        issue_prelogin_token(token)
 
     # Sync subscription plan returned by backend (if any)
     sub_obj, plan_key, ends_at = _extract_subscription_info(data)

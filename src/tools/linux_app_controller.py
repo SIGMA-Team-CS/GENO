@@ -67,6 +67,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 import time
 from typing import Any, Optional
 
@@ -360,6 +362,100 @@ def _first_step_str(step: dict[str, Any], keys: tuple[str, ...]) -> str:
     return ""
 
 
+_GNOME_SETTINGS_PANELS: dict[str, str] = {
+    "system": "system",
+    "region": "system",
+    "language": "system",
+    "languages": "system",
+    "region & language": "system",
+    "اللغة": "system",
+    "اللغه": "system",
+    "المنطقة": "system",
+    "النظام": "system",
+    "keyboard": "keyboard",
+    "input": "keyboard",
+    "الكيبورد": "keyboard",
+    "لوحة المفاتيح": "keyboard",
+    "wifi": "wifi",
+    "wi-fi": "wifi",
+    "الواي فاي": "wifi",
+    "network": "network",
+    "الشبكة": "network",
+    "bluetooth": "bluetooth",
+    "البلوتوث": "bluetooth",
+    "sound": "sound",
+    "audio": "sound",
+    "الصوت": "sound",
+    "display": "display",
+    "screen": "display",
+    "الشاشة": "display",
+    "mouse": "mouse",
+    "touchpad": "mouse",
+    "الماوس": "mouse",
+    "power": "power",
+    "battery": "power",
+    "الطاقة": "power",
+    "background": "background",
+    "appearance": "background",
+    "wallpaper": "background",
+    "الخلفية": "background",
+    "المظهر": "background",
+    "privacy": "privacy",
+    "الخصوصية": "privacy",
+    "notifications": "notifications",
+    "الإشعارات": "notifications",
+    "applications": "applications",
+    "apps": "applications",
+    "التطبيقات": "applications",
+    "universal-access": "universal-access",
+    "accessibility": "universal-access",
+    "printers": "printers",
+    "sharing": "sharing",
+    "search": "search",
+    "ubuntu": "ubuntu",
+}
+
+
+def _try_open_gnome_settings_panel(app_name: str, panel_hint: str) -> Optional[str]:
+    """Open GNOME Settings (`gnome-control-center`) directly to a specific panel when requested."""
+    if not shutil.which("gnome-control-center"):
+        return None
+    raw_app = (app_name or "").strip().lower()
+    is_settings = any(k in raw_app for k in ("gnome-control-center", "settings", "الاعدادات", "الإعدادات"))
+    if not is_settings:
+        return None
+
+    # Extract panel hint from `text_data`/`element_name` OR trailing words in `app_name`
+    tail = raw_app.replace("gnome-control-center", "").replace("settings", "").strip()
+    probe = f"{panel_hint} {tail}".strip().lower()
+    if not probe:
+        return None
+
+    chosen_panel = None
+    for key, panel in _GNOME_SETTINGS_PANELS.items():
+        if key in probe:
+            chosen_panel = panel
+            break
+    if not chosen_panel:
+        return None
+
+    subprocess.Popen(
+        ["gnome-control-center", chosen_panel],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    time.sleep(0.7)
+    extra = (
+        " ('Region & Language' is inside this 'System' panel — click 'Region & Language' next if needed.)"
+        if chosen_panel == "system"
+        else ""
+    )
+    return f"Opened GNOME Settings directly to the '{chosen_panel}' panel.{extra}"
+
+
 def linux_app_controller(
     app_name: str = "",
     action: str = "list_apps",
@@ -380,6 +476,12 @@ def linux_app_controller(
             if not apps:
                 return "No applications are currently visible to AT-SPI2."
             return "Visible Applications:\n" + "\n".join(dict.fromkeys(apps))
+
+        # Fast-path direct GNOME Settings panel launch (e.g. Language -> `gnome-control-center system`)
+        if action in {"open", "launch"}:
+            panel_msg = _try_open_gnome_settings_panel(app_name, f"{text_data} {element_name}")
+            if panel_msg:
+                return panel_msg
 
         # Connect ONCE (auto-launch via analyze_app_support if closed)
         app, launch_err = _get_or_launch_app(app_name)
