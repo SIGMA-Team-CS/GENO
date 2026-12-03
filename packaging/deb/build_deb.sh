@@ -285,15 +285,15 @@ Maintainer: SIGMA Team CS <sigma-team-cs@users.noreply.github.com>
 Homepage: https://github.com/SIGMA-Team-CS/GENO
 Depends: libc6
 Suggests: libxft2, libportaudio2, python3-gi, python3-pyatspi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1 | gir1.2-appindicator3-0.1, playerctl, brightnessctl, wl-clipboard, xclip, tesseract-ocr, tesseract-ocr-ara, gnome-screenshot, libnotify-bin, xdg-desktop-portal, xdg-utils, ydotool
-Description: GENO — Bilingual Linux Desktop Voice Assistant (Universal)
- GENO is an AI-powered bilingual (Arabic & English) desktop voice assistant
- for Linux featuring wake-word activation, LangChain tool automation
- (AT-SPI2, Playwright, Wayland OCR + RemoteDesktop control), and local or
- cloud AI providers.
+Description: GENO - Hands-Free Bilingual AI Voice Assistant for Linux
+ GENO is a smart voice assistant for Linux that understands both Arabic and
+ English and lets you control your computer completely hands-free. Simply say
+ the wake word and ask GENO to open apps, browse the web, manage files, adjust
+ system settings, set reminders, or answer questions naturally.
  .
- Self-contained package bundling portable Python ${PY_VER}, Tkinter, PortAudio,
- and all Python dependencies under /opt/geno — works across Ubuntu 22.04+,
- Debian, and Linux Mint without requiring host Python ${PY_VER}.
+ Built for everyday ease of use and accessibility, GENO works smoothly in the
+ background with your choice of local on-device AI, cloud models, or GENO
+ Membership - ready to use right after installation.
 EOF
 
 cat > "${PKG_DIR}/DEBIAN/postinst" <<'EOF'

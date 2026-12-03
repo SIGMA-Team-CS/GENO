@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "geno"
 version = "0.1.0"
-description = "GENO — Bilingual Linux Desktop Voice Assistant"
+description = "GENO - Hands-Free Bilingual AI Voice Assistant for Linux"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "SIGMA Team CS" }]
