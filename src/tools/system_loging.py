@@ -25,6 +25,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -35,7 +36,8 @@ from typing import Optional, Tuple
 
 LOG_PATH = os.environ.get("GENO_LOGIN_HELPER_LOG", "/var/log/geno-login-helper.log")
 SOCKET_PATH = os.environ.get("GENO_LOGIN_HELPER_SOCKET", "/run/geno-login-helper.sock")
-YDOTOOL_SOCKET = os.environ.get("YDOTOOL_SOCKET", "/tmp/.ydotool_socket")
+GENO_YDOTOOL_SOCKET = "/run/geno-ydotool.sock"
+YDOTOOL_SOCKET = os.environ.get("YDOTOOL_SOCKET", GENO_YDOTOOL_SOCKET)
 
 _MAX_ATTEMPTS_PER_MIN = 5
 
@@ -57,6 +59,7 @@ def _ydotool_env() -> dict[str, str]:
     env = os.environ.copy()
     for cand in (
         env.get("YDOTOOL_SOCKET", "").strip(),
+        GENO_YDOTOOL_SOCKET,
         YDOTOOL_SOCKET,
         "/tmp/.ydotool_socket",
         "/run/ydotoold/socket",
@@ -66,6 +69,60 @@ def _ydotool_env() -> dict[str, str]:
             return env
     env["YDOTOOL_SOCKET"] = YDOTOOL_SOCKET
     return env
+
+
+def _ensure_ydotoold_running() -> Optional[subprocess.Popen]:
+    """Start a root-only `ydotoold` instance on `/run/geno-ydotool.sock` if none is running."""
+    # Only manage ydotoold when running as root (production systemd service, never unit tests)
+    if getattr(os, "geteuid", lambda: 1000)() != 0:
+        return None
+    for existing in (GENO_YDOTOOL_SOCKET, "/tmp/.ydotool_socket", "/run/ydotoold/socket"):
+        if os.path.exists(existing):
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(0.4)
+                    probe.connect(existing)
+                os.environ["YDOTOOL_SOCKET"] = existing
+                return None
+            except OSError:
+                if existing == GENO_YDOTOOL_SOCKET:
+                    try:
+                        os.unlink(existing)
+                    except OSError:
+                        pass
+    ydotoold_bin = shutil.which("ydotoold")
+    if not ydotoold_bin:
+        _log("Warning: ydotoold binary not found — install `ydotool` package for lock-screen typing.")
+        return None
+    for cmd in (
+        [ydotoold_bin, f"--socket-path={GENO_YDOTOOL_SOCKET}", "--socket-perm=0600"],
+        [ydotoold_bin],
+    ):
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                if os.path.exists(GENO_YDOTOOL_SOCKET):
+                    os.environ["YDOTOOL_SOCKET"] = GENO_YDOTOOL_SOCKET
+                    _log(f"Started managed ydotoold on {GENO_YDOTOOL_SOCKET} (PID={proc.pid})")
+                    return proc
+                if os.path.exists("/tmp/.ydotool_socket"):
+                    os.environ["YDOTOOL_SOCKET"] = "/tmp/.ydotool_socket"
+                    _log(f"Started managed ydotoold on /tmp/.ydotool_socket (PID={proc.pid})")
+                    return proc
+                time.sleep(0.1)
+            if proc.poll() is None:
+                return proc
+        except OSError as exc:
+            _log(f"Failed starting ydotoold ({cmd}): {exc}")
+    return None
 
 
 def ydotool_type(text: str, delay_ms: int = 35) -> None:
@@ -239,6 +296,7 @@ def serve_login_helper(
         _log(f"Warning: could not chown/chmod socket {socket_path}: {exc}")
 
     srv.listen(4)
+    ydotoold_proc = _ensure_ydotoold_running()
     if stop_event is not None:
         srv.settimeout(0.2)
     if ready_event is not None and hasattr(ready_event, "set"):
@@ -315,6 +373,15 @@ def serve_login_helper(
                     conn.sendall(json.dumps({"ok": False, "error": f"ydotool_error: {exc}"}).encode("utf-8"))
     finally:
         srv.close()
+        if ydotoold_proc is not None and ydotoold_proc.poll() is None:
+            try:
+                ydotoold_proc.terminate()
+                ydotoold_proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    ydotoold_proc.kill()
+                except Exception:
+                    pass
         try:
             if os.path.exists(socket_path):
                 os.unlink(socket_path)

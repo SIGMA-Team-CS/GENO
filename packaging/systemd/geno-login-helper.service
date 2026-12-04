@@ -1,7 +1,6 @@
 [Unit]
 Description=GENO Secure Voice Login Keyboard Helper (ydotool)
-After=ydotool.service ydotoold.service display-manager.service
-Wants=ydotool.service
+After=display-manager.service
 
 [Service]
 Type=simple
@@ -9,7 +8,6 @@ Type=simple
 ExecStart=/usr/bin/python3 /opt/geno/src/tools/system_loging.py --serve --allowed-uid 1000 --socket /run/geno-login-helper.sock
 Restart=on-failure
 RestartSec=3
-RuntimeDirectory=geno-login-helper
 ProtectHome=true
 NoNewPrivileges=true
 

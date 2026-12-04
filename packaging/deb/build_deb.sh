@@ -243,6 +243,13 @@ WantedBy=default.target
 EOF
 chmod 0644 "${PKG_DIR}/usr/lib/systemd/user/geno-daemon.service"
 
+# Install system-level secure voice login keyboard helper template
+mkdir -p "${PKG_DIR}/usr/lib/systemd/system"
+if [[ -f "${PROJECT_ROOT}/packaging/systemd/geno-login-helper.service" ]]; then
+    cp "${PROJECT_ROOT}/packaging/systemd/geno-login-helper.service" "${PKG_DIR}/usr/lib/systemd/system/geno-login-helper.service"
+    chmod 0644 "${PKG_DIR}/usr/lib/systemd/system/geno-login-helper.service"
+fi
+
 # Export properly sized hicolor PNG icons (48, 64, 128, 256, 512) + /usr/share/pixmaps fallback
 ICON_SRC="${PROJECT_ROOT}/src/assets/icons/logo.png"
 if [[ -f "${ICON_SRC}" ]]; then
@@ -317,8 +324,25 @@ if [ "$1" = "configure" ]; then
     done
 
     # Enable systemd user linger for the installing user so Launch-at-Startup boots with the device
-    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ] && command -v loginctl >/dev/null 2>&1; then
-        loginctl enable-linger "${SUDO_USER}" >/dev/null 2>&1 || true
+    TARGET_UID="1000"
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        if command -v loginctl >/dev/null 2>&1; then
+            loginctl enable-linger "${SUDO_USER}" >/dev/null 2>&1 || true
+        fi
+        TARGET_UID="$(id -u "${SUDO_USER}" 2>/dev/null || echo 1000)"
+    fi
+
+    # Configure & start geno-login-helper.service for the desktop user's UID
+    if [ -f /usr/lib/systemd/system/geno-login-helper.service ] && command -v systemctl >/dev/null 2>&1; then
+        mkdir -p /etc/systemd/system/geno-login-helper.service.d
+        cat > /etc/systemd/system/geno-login-helper.service.d/uid.conf <<UIDEOF
+[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 /opt/geno/src/tools/system_loging.py --serve --allowed-uid ${TARGET_UID} --socket /run/geno-login-helper.sock
+UIDEOF
+        chmod 0644 /etc/systemd/system/geno-login-helper.service.d/uid.conf
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable --now geno-login-helper.service >/dev/null 2>&1 || true
     fi
 
     if command -v update-desktop-database >/dev/null 2>&1; then
@@ -337,7 +361,13 @@ cat > "${PKG_DIR}/DEBIAN/prerm" <<'EOF'
 set -e
 APP_ID="io.github.sigma_team_cs.Geno"
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
-    # 1. Stop any running GENO daemon, GUI, and tray processes so no "ghost" process survives uninstall
+    # 1. Stop any running GENO daemon, GUI, tray, and login helper processes so no "ghost" process survives uninstall
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now geno-login-helper.service >/dev/null 2>&1 || true
+        rm -rf /etc/systemd/system/geno-login-helper.service.d /etc/systemd/system/geno-login-helper.service >/dev/null 2>&1 || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    rm -f /run/geno-login-helper.sock /run/geno-ydotool.sock >/dev/null 2>&1 || true
     if [ -x /usr/bin/geno ]; then
         /usr/bin/geno --stop >/dev/null 2>&1 || true
     fi
@@ -383,7 +413,7 @@ chmod 0755 "${PKG_DIR}/DEBIAN/postrm"
 
 chmod 0755 "${PKG_DIR}" "${PKG_DIR}/DEBIAN" "${PKG_DIR}/opt" "${OPT_DIR}" "${OPT_DIR}/lib" \
     "${PKG_DIR}/usr" "${PKG_DIR}/usr/bin" "${PKG_DIR}/usr/lib" "${PKG_DIR}/usr/lib/systemd" \
-    "${PKG_DIR}/usr/lib/systemd/user" "${PKG_DIR}/usr/share" \
+    "${PKG_DIR}/usr/lib/systemd/user" "${PKG_DIR}/usr/lib/systemd/system" "${PKG_DIR}/usr/share" \
     "${PKG_DIR}/usr/share/applications" "${PKG_DIR}/usr/share/metainfo" "${PKG_DIR}/usr/share/icons" \
     "${PKG_DIR}/usr/share/icons/hicolor" "${PKG_DIR}/usr/share/pixmaps"
 find "${PKG_DIR}/usr/share/icons/hicolor" -type d -exec chmod 0755 {} +

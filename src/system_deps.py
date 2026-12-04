@@ -116,6 +116,16 @@ _SPECS: Tuple[SystemDepSpec, ...] = (
         pacman_pkgs=("gnome-screenshot",),
         zypper_pkgs=("gnome-screenshot",),
     ),
+    SystemDepSpec(
+        binary="ydotool",
+        label="Voice Lock Login",
+        feature="Lock-screen voice password login service",
+        apt_pkgs=("ydotool",),
+        dnf_pkgs=("ydotool",),
+        pacman_pkgs=("ydotool",),
+        zypper_pkgs=("ydotool",),
+        check_kind="login_helper",
+    ),
 )
 
 
@@ -211,11 +221,67 @@ def _has_tray_bindings() -> bool:
         return False
 
 
+def _has_login_helper_ready() -> bool:
+    """Check whether `ydotool` is installed AND `geno-login-helper.service` socket is active."""
+    if not shutil.which("ydotool"):
+        return False
+    return os.path.exists("/run/geno-login-helper.sock")
+
+
+def _build_login_helper_setup_shell_cmd() -> str:
+    """Build a root shell snippet that installs & starts `geno-login-helper.service`."""
+    try:
+        from paths import SRC_ROOT
+
+        script_path = str((SRC_ROOT / "tools" / "system_loging.py").resolve())
+    except Exception:
+        script_path = "/opt/geno/src/tools/system_loging.py"
+
+    # Prefer installed `/opt/geno` script if present so AppImage/dev doesn't break after unmount
+    if os.path.isfile("/opt/geno/src/tools/system_loging.py"):
+        script_path = "/opt/geno/src/tools/system_loging.py"
+    elif not os.path.isfile(script_path):
+        return ""
+
+    uid = getattr(os, "getuid", lambda: 1000)()
+    if uid == 0:
+        sudo_uid = os.environ.get("SUDO_UID", "").strip()
+        uid = int(sudo_uid) if sudo_uid.isdigit() else 1000
+
+    py_bin = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else sys.executable
+    protect_home = "ProtectHome=true\n" if script_path.startswith("/opt/") else ""
+    unit_content = (
+        "[Unit]\n"
+        "Description=GENO Secure Voice Login Keyboard Helper (ydotool)\n"
+        "After=display-manager.service\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={py_bin} {script_path} --serve --allowed-uid {uid} --socket /run/geno-login-helper.sock\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n"
+        f"{protect_home}"
+        "NoNewPrivileges=true\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+    # Safe single-quoted heredoc write + systemd enable/start
+    return (
+        "cat > /etc/systemd/system/geno-login-helper.service <<'GENO_UNIT_EOF'\n"
+        f"{unit_content}"
+        "GENO_UNIT_EOF\n"
+        "chmod 0644 /etc/systemd/system/geno-login-helper.service && "
+        "systemctl daemon-reload && "
+        "systemctl enable --now geno-login-helper.service"
+    )
+
+
 def _is_spec_installed(spec: SystemDepSpec) -> bool:
     if spec.check_kind == "lib":
         return _has_host_shared_lib(spec.binary)
     if spec.check_kind == "tray":
         return _has_tray_bindings()
+    if spec.check_kind == "login_helper":
+        return _has_login_helper_ready()
     return bool(shutil.which(spec.binary))
 
 
@@ -243,33 +309,45 @@ def get_system_deps_status() -> Dict[str, object]:
             installed.append({"binary": spec.binary, "label": spec.label, "feature": spec.feature})
         else:
             pkgs = _pkgs_for_pm(spec, pm)
+            # If ydotool is already installed and only the systemd login helper service needs enabling,
+            # don't force an apt download just for ydotool.
+            need_pkgs = () if (spec.check_kind == "login_helper" and shutil.which("ydotool")) else pkgs
             missing.append(
                 {
                     "binary": spec.binary,
                     "label": spec.label,
                     "feature": spec.feature,
-                    "packages": ", ".join(pkgs),
+                    "packages": ", ".join(need_pkgs) if need_pkgs else "geno-login-helper.service",
                 }
             )
-            for p in pkgs:
+            for p in need_pkgs:
                 if p not in packages:
                     packages.append(p)
 
     install_shell_cmd = ""
+    cmds: List[str] = []
     if packages:
         pkg_str = " ".join(packages)
         if pm == "apt":
-            install_shell_cmd = (
+            cmds.append(
                 "if command -v add-apt-repository >/dev/null 2>&1; then "
                 "add-apt-repository -y universe >/dev/null 2>&1 || true; fi; "
                 f"apt-get update && apt-get install -y {pkg_str}"
             )
         elif pm == "dnf":
-            install_shell_cmd = f"dnf install -y {pkg_str}"
+            cmds.append(f"dnf install -y {pkg_str}")
         elif pm == "pacman":
-            install_shell_cmd = f"pacman -Sy --noconfirm {pkg_str}"
+            cmds.append(f"pacman -Sy --noconfirm {pkg_str}")
         elif pm == "zypper":
-            install_shell_cmd = f"zypper --non-interactive install {pkg_str}"
+            cmds.append(f"zypper --non-interactive install {pkg_str}")
+
+    if any(m.get("binary") == "ydotool" for m in missing) and shutil.which("systemctl"):
+        helper_cmd = _build_login_helper_setup_shell_cmd()
+        if helper_cmd:
+            cmds.append(helper_cmd)
+
+    if cmds:
+        install_shell_cmd = " && ".join(cmds)
 
     return {
         "installed": installed,
