@@ -415,19 +415,20 @@ class TestPhase1ConfigStoreAndRegistry(unittest.TestCase):
             ok_t, msg_t = mr.test_mcp_server_connection(loaded[0])
             self.assertTrue(ok_t, msg_t)
 
-            # Test stdio server via facade
+            # Test stdio server via facade (a non-MCP script must fail real SDK handshake)
             ok_s, rec_s, err_s = mr.upsert_mcp_server(
                 name="Python Echo",
                 server_id="py-echo",
                 transport="stdio",
                 command=sys.executable,
-                args=["-c", "print('ok')"],
+                args=["-c", "print('not-an-mcp-server')"],
                 notify_daemon=False,
             )
             self.assertTrue(ok_s, err_s)
             self.assertEqual(rec_s["transport"], "stdio")
-            ok_ts, msg_ts = mr.test_mcp_server_connection(rec_s)
-            self.assertTrue(ok_ts, msg_ts)
+            ok_ts, msg_ts = mr.test_mcp_server_connection(rec_s, timeout=3.0)
+            self.assertFalse(ok_ts)
+            self.assertTrue(bool(msg_ts))
 
             self.assertTrue(mr.remove_mcp_server("notion", notify_daemon=False))
             self.assertNotIn("notion", kr.api_keys)

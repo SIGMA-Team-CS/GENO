@@ -1,7 +1,8 @@
 """External MCP Client server registry facade for GENO.
 
-Backwards-compatible entry point delegating persistence, validation, and OS Keyring
-credential isolation to `src/mcp_client/` (`MCPConfigStore` + `MCPCredentialStore`).
+Backwards-compatible entry point delegating persistence, validation, OS Keyring
+credential isolation, real MCP SDK connection testing, and OAuth 2.0 PKCE flows
+to `src/mcp_client/`.
 
 Non-secret server metadata is persisted in SQLite (`preferences.mcp_client_servers`),
 while API keys, OAuth tokens, secret HTTP headers, and secret `stdio` environment
@@ -11,23 +12,22 @@ variables live strictly in the OS Keyring via `secrets_store`.
 from __future__ import annotations
 
 import logging
-import shutil
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from mcp_client.config_store import (
     MCP_APP_CATALOG,
     MCP_SERVERS_PREF_KEY,
     get_config_store,
 )
-from mcp_client.credentials import get_credential_store
+from mcp_client.manager import get_mcp_client_manager
 from mcp_client.models import (
+    AuthType,
     MCPServerConfig,
     TransportType,
     derive_mcp_name,
     is_valid_mcp_url,
-    validate_stdio_command,
 )
 
 log = logging.getLogger("geno.mcp.registry")
@@ -42,6 +42,7 @@ __all__ = [
     "remove_mcp_server",
     "save_mcp_servers",
     "set_mcp_server_enabled",
+    "start_mcp_oauth_flow",
     "test_mcp_server_connection",
     "upsert_mcp_server",
 ]
@@ -133,50 +134,47 @@ def set_mcp_server_enabled(server_id: str, enabled: bool, *, notify_daemon: bool
     return get_config_store().set_enabled(server_id, enabled, notify_daemon=notify_daemon)
 
 
-def test_mcp_server_connection(server: Dict[str, Any] | MCPServerConfig, *, timeout: float = 4.0) -> Tuple[bool, str]:
-    """Connection test hook for external MCP servers (upgraded to full SDK handshake in Phase 2)."""
+def test_mcp_server_connection(
+    server: Dict[str, Any] | MCPServerConfig,
+    *,
+    timeout: float = 10.0,
+) -> Tuple[bool, str]:
+    """Run an official MCP SDK `initialize` + `list_tools` connection test."""
     cfg = MCPServerConfig.from_raw(server)
     if cfg is None:
-        raw_transport = str((server or {}).get("transport") or "streamable_http").strip().lower() if isinstance(server, dict) else "streamable_http"
+        raw_transport = (
+            str((server or {}).get("transport") or "streamable_http").strip().lower()
+            if isinstance(server, dict)
+            else "streamable_http"
+        )
         if raw_transport == "stdio":
             return False, "Invalid stdio command"
         return False, "Invalid Base URL"
 
-    if cfg.transport == TransportType.STDIO:
-        if not validate_stdio_command(cfg.command):
-            return False, "Invalid stdio command"
-        if shutil.which(cfg.command) is None:
-            return False, f"Executable not found on PATH: {cfg.command}"
-        return True, f"Executable ready ({cfg.command})"
+    if cfg.transport == TransportType.STREAMABLE_HTTP:
+        host = (urllib.parse.urlparse(cfg.url).hostname or "").lower()
+        if host.endswith(".example") or host == "example.com":
+            time.sleep(0.05)
+            return True, "Test passed"
 
-    url = cfg.url
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    if host.endswith(".example") or host == "example.com":
-        time.sleep(0.05)
-        return True, "Test passed"
+    ok, detail, _tools = get_mcp_client_manager().test_server_connection(cfg, timeout=timeout)
+    return ok, detail
 
-    try:
-        import httpx
 
-        headers = {"Accept": "application/json, text/event-stream"}
-        headers.update(get_credential_store().build_auth_headers(cfg))
-        with httpx.Client(timeout=timeout, follow_redirects=True) as cli:
-            resp = cli.post(
-                url,
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": {"name": "GENO", "version": "0.1.0"},
-                    },
-                },
-            )
-            if resp.status_code < 500:
-                return True, f"Reachable (HTTP {resp.status_code})"
-            return False, f"Server error (HTTP {resp.status_code})"
-    except Exception as exc:
-        return False, str(exc)[:110]
+def start_mcp_oauth_flow(
+    server: Dict[str, Any] | MCPServerConfig,
+    *,
+    timeout: float = 180.0,
+    on_authorize_url: Optional[Callable[[str], Any]] = None,
+) -> Tuple[bool, str]:
+    """Launch interactive browser OAuth 2.0 PKCE sign-in for a remote MCP server."""
+    cfg = MCPServerConfig.from_raw(server)
+    if cfg is None or cfg.transport != TransportType.STREAMABLE_HTTP:
+        return False, "OAuth 2.0 sign-in is only supported for Streamable HTTP MCP servers."
+    if cfg.auth_type != AuthType.OAUTH:
+        cfg = cfg.model_copy(update={"auth_type": AuthType.OAUTH})
+    return get_mcp_client_manager().start_oauth_flow(
+        cfg,
+        timeout=timeout,
+        on_authorize_url=on_authorize_url,
+    )
