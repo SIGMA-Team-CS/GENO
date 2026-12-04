@@ -104,6 +104,8 @@ class GenoBackgroundService:
 
         self._started_at: float = time.monotonic()
         self._stop_event = threading.Event()
+        self._audio_retry_wake = threading.Event()
+        self._logged_tray_unavailable: bool = False
         self._cleaned_up: bool = False
         self._worker_ready = threading.Event()
         self._listening_enabled = threading.Event()
@@ -977,6 +979,10 @@ class GenoBackgroundService:
         while not self._stop_event.is_set():
             attempt += 1
             try:
+                from audio.portaudio_loader import ensure_portaudio_findable
+
+                ensure_portaudio_findable()
+
                 # Re-probe PortAudio devices on retries so daemons started early at device boot
                 # pick up PipeWire / PulseAudio microphones as soon as the sound server comes up!
                 if attempt > 1:
@@ -1019,13 +1025,18 @@ class GenoBackgroundService:
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
+                # If PortAudio wasn't installed yet, clear any partial `sounddevice` cache so a
+                # subsequent retry after installing `libportaudio2` re-runs discovery cleanly.
+                if "portaudio" in str(exc).lower():
+                    sys.modules.pop("sounddevice", None)
                 retry_delay = min(10.0, 3.0 + (attempt - 1) * 2.0)
                 if attempt <= 3:
                     log.warning("Audio listener error on attempt %d (retrying in %.0fs): %s", attempt, retry_delay, exc)
                 else:
                     log.debug("Audio listener still waiting for audio device (attempt %d): %s", attempt, exc)
                 self._emit_log("ERR", f"Audio device not ready ({exc}) — retrying in {int(retry_delay)}s...")
-                self._stop_event.wait(timeout=retry_delay)
+                self._audio_retry_wake.clear()
+                self._audio_retry_wake.wait(timeout=retry_delay)
         log.info("Audio listener thread stopped.")
 
     # ------------------------------------------------------------------
@@ -1147,6 +1158,14 @@ class GenoBackgroundService:
                     daemon=True,
                 ).start()
             return {"ok": True, "settings": prefs}
+
+        if cmd == "revive_services":
+            self._logged_tray_unavailable = False
+            if self.enable_tray:
+                self._start_tray_indicator()
+            self._audio_retry_wake.set()
+            tray_ok = bool(self._tray_proc is not None and self._tray_proc.poll() is None)
+            return {"ok": True, "tray_running": tray_ok}
 
         if cmd == "shutdown":
             log.info("Shutdown requested via IPC.")
@@ -1328,7 +1347,15 @@ class GenoBackgroundService:
                     # automatically launch the top-bar tray indicator once Wayland/X11 appears.
                     if self.enable_tray:
                         now = time.monotonic()
-                        tray_dead = self._tray_proc is None or self._tray_proc.poll() is not None
+                        proc = self._tray_proc
+                        exit_code = proc.poll() if proc is not None else None
+                        if proc is not None and exit_code == 1 and not self._logged_tray_unavailable:
+                            self._logged_tray_unavailable = True
+                            self._emit_log(
+                                "INFO",
+                                "System tray requires AppIndicator3 — click 'Install Tools' in the header or Settings.",
+                            )
+                        tray_dead = proc is None or exit_code is not None
                         if tray_dead and (now - last_tray_check) >= 5.0:
                             last_tray_check = now
                             self._start_tray_indicator()
@@ -1342,11 +1369,20 @@ class GenoBackgroundService:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._audio_retry_wake.set()
         self._cancel_turn_event.set()
         if self._cleaned_up:
             return
         self._cleaned_up = True
         self._command_queue.put(None)
+
+        # Notify any connected GUI process to close together with the daemon (even on SIGTERM/SIGINT)
+        if self._ipc is not None:
+            try:
+                self._broadcast({"event": "close_gui", "reason": "daemon_stopped"})
+                time.sleep(0.06)
+            except Exception:
+                pass
 
         # Immediately abort any playing/recording PortAudio stream so audio thread unblocks fast
         try:

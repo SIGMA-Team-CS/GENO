@@ -27,9 +27,30 @@ class SystemDepSpec:
     pacman_pkgs: Tuple[str, ...]
     zypper_pkgs: Tuple[str, ...]
     session_filter: str = ""  # "", "wayland", or "x11"
+    check_kind: str = "binary"  # "binary" | "lib" | "tray"
 
 
 _SPECS: Tuple[SystemDepSpec, ...] = (
+    SystemDepSpec(
+        binary="libportaudio.so.2",
+        label="PortAudio",
+        feature="Microphone & voice recording",
+        apt_pkgs=("libportaudio2",),
+        dnf_pkgs=("portaudio",),
+        pacman_pkgs=("portaudio",),
+        zypper_pkgs=("libportaudio2",),
+        check_kind="lib",
+    ),
+    SystemDepSpec(
+        binary="tray-indicator",
+        label="System Tray",
+        feature="Top-bar tray icon & quick menu",
+        apt_pkgs=("python3-gi", "gir1.2-gtk-3.0", "gir1.2-ayatanaappindicator3-0.1"),
+        dnf_pkgs=("python3-gobject", "gtk3", "libayatana-appindicator-gtk3"),
+        pacman_pkgs=("python-gobject", "gtk3", "libayatana-appindicator"),
+        zypper_pkgs=("python3-gobject", "typelib-1_0-Gtk-3_0", "typelib-1_0-AyatanaAppIndicator3-0_1"),
+        check_kind="tray",
+    ),
     SystemDepSpec(
         binary="tesseract",
         label="Tesseract OCR",
@@ -133,6 +154,71 @@ def _pkgs_for_pm(spec: SystemDepSpec, pm: str) -> Tuple[str, ...]:
     return spec.apt_pkgs
 
 
+def _has_host_shared_lib(soname: str) -> bool:
+    """Check whether a shared library (e.g. `libportaudio.so.2`) is installed on the host."""
+    search_dirs = (
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/lib/x86_64-linux-gnu",
+        "/usr/local/lib",
+    )
+    for d in search_dirs:
+        if os.path.isfile(os.path.join(d, soname)):
+            return True
+    try:
+        out = subprocess.run(
+            ["/sbin/ldconfig", "-p"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if out.returncode == 0 and soname in (out.stdout or ""):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _has_tray_bindings() -> bool:
+    """Check whether system Python has PyGObject Gtk 3.0 + (Ayatana)AppIndicator3."""
+    py_bin = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else sys.executable
+    env = os.environ.copy()
+    if py_bin == "/usr/bin/python3":
+        for k in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH", "TCL_LIBRARY", "TK_LIBRARY", "VIRTUAL_ENV"):
+            env.pop(k, None)
+    probe = (
+        "import gi; gi.require_version('Gtk','3.0'); "
+        "from gi.repository import Gtk; "
+        "\ntry:\n"
+        " gi.require_version('AyatanaAppIndicator3','0.1'); "
+        " from gi.repository import AyatanaAppIndicator3\n"
+        "except ValueError:\n"
+        " gi.require_version('AppIndicator3','0.1'); "
+        " from gi.repository import AppIndicator3\n"
+    )
+    try:
+        proc = subprocess.run(
+            [py_bin, "-c", probe],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _is_spec_installed(spec: SystemDepSpec) -> bool:
+    if spec.check_kind == "lib":
+        return _has_host_shared_lib(spec.binary)
+    if spec.check_kind == "tray":
+        return _has_tray_bindings()
+    return bool(shutil.which(spec.binary))
+
+
 def get_system_deps_status() -> Dict[str, object]:
     """Return `{installed, missing, pkg_manager, packages, install_shell_cmd}` on Linux."""
     if sys.platform != "linux":
@@ -153,7 +239,7 @@ def get_system_deps_status() -> Dict[str, object]:
     for spec in _SPECS:
         if spec.session_filter and stype and spec.session_filter != stype:
             continue
-        if shutil.which(spec.binary):
+        if _is_spec_installed(spec):
             installed.append({"binary": spec.binary, "label": spec.label, "feature": spec.feature})
         else:
             pkgs = _pkgs_for_pm(spec, pm)

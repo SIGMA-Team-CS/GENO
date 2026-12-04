@@ -683,6 +683,69 @@ class TestNewTools(unittest.TestCase):
             self.assertEqual(r3["source"], "local_regex")
             self.assertEqual(r3["password"], "1234")
 
+    def test_portaudio_loader_system_deps_and_daemon_exit_signal(self) -> None:
+        import ctypes.util
+        import threading
+        from unittest.mock import patch
+
+        from audio import portaudio_loader
+        import system_deps
+        from ipc import GenoIPCClient, GenoIPCServer
+
+        # 1) PortAudio fallback must locate libportaudio.so.2 even when ctypes.util.find_library returns None
+        portaudio_loader.ensure_portaudio_findable()
+        with patch.object(portaudio_loader, "_ORIG_FIND_LIBRARY", return_value=None):
+            resolved = ctypes.util.find_library("portaudio")
+            self.assertIsNotNone(resolved)
+            self.assertIn("libportaudio", str(resolved))
+
+        # 2) system_deps must include PortAudio and System Tray specs
+        labels = {spec.label for spec in system_deps._SPECS}
+        self.assertIn("PortAudio", labels)
+        self.assertIn("System Tray", labels)
+        st = system_deps.get_system_deps_status()
+        self.assertIn("installed", st)
+        self.assertIn("missing", st)
+
+        # 3) GUI IPC subscriber must emit `daemon_exited` once a connected daemon stops
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = Path(tmpdir) / "daemon.sock"
+
+            def _handler(req: dict) -> dict:
+                cmd = req.get("cmd")
+                if cmd == "ping":
+                    return {"ok": True, "pid": os.getpid()}
+                if cmd == "status":
+                    return {"ok": True, "pid": os.getpid(), "status": "waiting"}
+                if cmd == "get_logs":
+                    return {"ok": True, "logs": []}
+                return {"ok": True}
+
+            srv = GenoIPCServer(_handler, socket_path=sock_path)
+            srv.start()
+            events: list[dict] = []
+            connected_evt = threading.Event()
+            exited_evt = threading.Event()
+            stop_evt = threading.Event()
+
+            def _on_evt(evt: dict) -> None:
+                events.append(evt)
+                if evt.get("event") == "status":
+                    connected_evt.set()
+                elif evt.get("event") == "daemon_exited":
+                    exited_evt.set()
+
+            client = GenoIPCClient(socket_path=sock_path)
+            t = client.subscribe_background(_on_evt, stop_evt, role="gui")
+            try:
+                self.assertTrue(connected_evt.wait(timeout=3.0), "GUI subscriber did not receive initial status")
+                srv.stop()
+                self.assertTrue(exited_evt.wait(timeout=3.0), f"Expected daemon_exited event, got: {events}")
+            finally:
+                stop_evt.set()
+                srv.stop()
+                t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

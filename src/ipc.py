@@ -329,6 +329,19 @@ class GenoIPCClient:
             timeout=timeout,
         )
 
+    def revive_services(self, *, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
+        return self.request({"cmd": "revive_services"}, timeout=timeout)
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
     def subscribe_background(
         self,
         on_event: Callable[[Dict[str, Any]], None],
@@ -336,12 +349,26 @@ class GenoIPCClient:
         *,
         role: str = "gui",
     ) -> threading.Thread:
-        """Start a daemon thread receiving real-time events from the Background Service."""
+        """Start a daemon thread receiving real-time events from the Background Service.
+
+        Once connected to a running daemon, if that daemon process later exits or is
+        killed (including SIGKILL), emits `{"event": "daemon_exited", "pid": <pid>}`
+        so the GUI process can close cleanly alongside the daemon.
+        """
         sub_payload = (json.dumps({"cmd": "subscribe", "role": role}) + "\n").encode("utf-8")
 
         def _loop() -> None:
+            had_connected = False
+            daemon_pid = 0
+
             while not stop_event.is_set():
                 if not self.socket_path.exists():
+                    if had_connected and (
+                        (daemon_pid > 0 and not self._pid_alive(daemon_pid))
+                        or not self.is_daemon_running(timeout=0.3)
+                    ):
+                        on_event({"event": "daemon_exited", "pid": daemon_pid})
+                        return
                     stop_event.wait(0.2)
                     continue
 
@@ -350,8 +377,12 @@ class GenoIPCClient:
                 try:
                     sock.connect(str(self.socket_path))
                     sock.sendall(sub_payload)
+                    had_connected = True
                     buf = b""
                     while not stop_event.is_set():
+                        if daemon_pid > 0 and not self._pid_alive(daemon_pid):
+                            on_event({"event": "daemon_exited", "pid": daemon_pid})
+                            return
                         try:
                             chunk = sock.recv(4096)
                         except socket.timeout:
@@ -367,16 +398,31 @@ class GenoIPCClient:
                             try:
                                 evt = json.loads(raw)
                                 if isinstance(evt, dict):
+                                    pid_val = evt.get("pid")
+                                    if isinstance(pid_val, int) and pid_val > 0:
+                                        daemon_pid = pid_val
                                     on_event(evt)
                             except json.JSONDecodeError:
                                 continue
                 except OSError:
-                    stop_event.wait(0.4)
+                    if not had_connected:
+                        stop_event.wait(0.4)
                 finally:
                     try:
                         sock.close()
                     except OSError:
                         pass
+
+                if stop_event.is_set():
+                    return
+                if had_connected:
+                    # Brief grace check in case of transient disconnect vs real daemon death
+                    stop_event.wait(0.3)
+                    if stop_event.is_set():
+                        return
+                    if (daemon_pid > 0 and not self._pid_alive(daemon_pid)) or not self.is_daemon_running(timeout=0.35):
+                        on_event({"event": "daemon_exited", "pid": daemon_pid})
+                        return
 
         thread = threading.Thread(
             target=_loop,

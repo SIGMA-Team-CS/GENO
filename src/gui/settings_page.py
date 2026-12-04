@@ -1382,6 +1382,7 @@ class GenoSettingsPage(ctk.CTkFrame):
         on_plan_changed=None,
         on_require_login=None,
         on_start_echo_checkout=None,
+        on_sys_deps_changed=None,
         **kwargs,
     ):
         super().__init__(master, fg_color=BG_MAIN, corner_radius=0, **kwargs)
@@ -1390,6 +1391,7 @@ class GenoSettingsPage(ctk.CTkFrame):
         self.on_plan_changed = on_plan_changed
         self.on_require_login = on_require_login
         self.on_start_echo_checkout = on_start_echo_checkout
+        self.on_sys_deps_changed = on_sys_deps_changed
         self._checkout_cancel_event = None
 
         self.hub_expanded = False
@@ -2047,12 +2049,24 @@ class GenoSettingsPage(ctk.CTkFrame):
             from system_deps import install_missing_system_deps
 
             ok, msg = install_missing_system_deps(use_pkexec=True)
+            if ok:
+                try:
+                    from ipc import GenoIPCClient
+
+                    GenoIPCClient().revive_services()
+                except Exception:
+                    pass
 
             def _done():
                 self._sys_deps_installing = False
                 if not self.winfo_exists():
                     return
                 self._render_system_deps_row()
+                if callable(self.on_sys_deps_changed):
+                    try:
+                        self.on_sys_deps_changed()
+                    except Exception:
+                        pass
                 self.show_toast(msg, accent=TEXT_GREEN if ok else ACCENT_RED, duration_ms=5500)
 
             if self.winfo_exists():

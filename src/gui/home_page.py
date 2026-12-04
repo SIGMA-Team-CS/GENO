@@ -187,6 +187,7 @@ def _ensure_page(page_name: str):
             on_plan_changed=on_settings_plan_changed,
             on_require_login=lambda: open_auth_page("login"),
             on_start_echo_checkout=start_echo_checkout_flow,
+            on_sys_deps_changed=_refresh_header_deps_async,
         )
 
     return pages.get(page_name)
@@ -1277,9 +1278,116 @@ user_input.bind("<KeyPress>", on_type)
 user_input.bind("<FocusOut>", save_user_name)
 user_input.bind("<Return>", save_user_name)
 
-# أزرار Upgrade و Log in و Sign up والأيقونة على اليمين في الهيدر
+# أزرار Install Tools و Upgrade و Log in و Sign up والأيقونة على اليمين في الهيدر
 header_right_box = ctk.CTkFrame(header, fg_color="transparent")
 header_right_box.place(relx=1.0, rely=0.45, x=-25, anchor="e")
+
+_header_deps_installing: bool = False
+_header_missing_deps: list = []
+
+
+def _sync_header_deps_button(missing_list=None) -> None:
+    """Show the amber `Install Tools` pill right next to `Upgrade` only when Linux deps are missing."""
+    global _header_missing_deps
+    if missing_list is not None:
+        _header_missing_deps = list(missing_list)
+    try:
+        if "deps_header_btn" not in globals() or not deps_header_btn.winfo_exists():
+            return
+        count = len(_header_missing_deps)
+        if count <= 0 and not _header_deps_installing:
+            if deps_header_btn.winfo_ismapped():
+                deps_header_btn.pack_forget()
+            return
+        if _header_deps_installing:
+            deps_header_btn.configure(
+                text="Installing...",
+                state="disabled",
+                fg_color="#26262C",
+            )
+        else:
+            deps_header_btn.configure(
+                text=f"⬇ Install Tools ({count})",
+                state="normal",
+                fg_color="#2A1F0D",
+            )
+        if not deps_header_btn.winfo_ismapped():
+            anchor_before = upgrade_btn if upgrade_btn.winfo_ismapped() else auth_column
+            deps_header_btn.pack(side="left", padx=(0, 10), pady=(22, 0), before=anchor_before)
+    except Exception:
+        pass
+
+
+def _refresh_header_deps_async() -> None:
+    """Check missing Linux helper packages off the Tk main thread."""
+    def _worker() -> None:
+        try:
+            from system_deps import get_system_deps_status
+
+            st = get_system_deps_status()
+            missing = list(st.get("missing") or [])
+        except Exception:
+            missing = []
+        _gui_event_queue.put({"event": "sys_deps_status", "missing": missing})
+
+    threading.Thread(target=_worker, name="geno-header-deps-check", daemon=True).start()
+
+
+def _install_missing_deps_from_header() -> None:
+    """One-click `pkexec` installer triggered directly from the top header."""
+    global _header_deps_installing
+    if _header_deps_installing:
+        return
+    _header_deps_installing = True
+    _sync_header_deps_button()
+    _show_global_alert_toast(
+        "Installing missing Linux tools (enter password if prompted)...",
+        level="warning",
+        duration_ms=6500,
+    )
+
+    def _worker() -> None:
+        ok = False
+        msg = "Failed to install missing tools."
+        after_missing: list = []
+        try:
+            from system_deps import get_system_deps_status, install_missing_system_deps
+
+            ok, msg = install_missing_system_deps(use_pkexec=True)
+            if ok and GenoIPCClient is not None:
+                try:
+                    GenoIPCClient().revive_services()
+                except Exception:
+                    pass
+            after_missing = list((get_system_deps_status() or {}).get("missing") or [])
+        except Exception as exc:
+            msg = str(exc)
+        _gui_event_queue.put(
+            {
+                "event": "sys_deps_install_done",
+                "ok": ok,
+                "message": msg,
+                "missing": after_missing,
+            }
+        )
+
+    threading.Thread(target=_worker, name="geno-header-deps-install", daemon=True).start()
+
+
+deps_header_btn = ctk.CTkButton(
+    header_right_box,
+    text="⬇ Install Tools",
+    font=(FONT_UI, 11, "bold"),
+    width=126,
+    height=30,
+    corner_radius=15,
+    fg_color="#2A1F0D",
+    hover_color="#3B2B11",
+    border_width=1,
+    border_color="#F59E0B",
+    text_color="#FBBF24",
+    command=_install_missing_deps_from_header,
+)
 
 upgrade_btn = ctk.CTkButton(header_right_box,
                             text="✦ Upgrade",
@@ -1717,8 +1825,29 @@ def _apply_daemon_event(event: dict) -> None:
             _reload_history_async()
         return
 
-    if evt_type == "close_gui":
+    if evt_type in ("close_gui", "daemon_exited"):
         _on_gui_close()
+        return
+
+    if evt_type == "sys_deps_status":
+        _sync_header_deps_button(event.get("missing") or [])
+        return
+
+    if evt_type == "sys_deps_install_done":
+        global _header_deps_installing
+        _header_deps_installing = False
+        _sync_header_deps_button(event.get("missing") or [])
+        if "settings" in pages and hasattr(pages["settings"], "_render_system_deps_row"):
+            try:
+                pages["settings"]._render_system_deps_row()
+            except Exception:
+                pass
+        ok_flag = bool(event.get("ok"))
+        _show_global_alert_toast(
+            str(event.get("message") or ("Missing tools installed!" if ok_flag else "Install failed.")),
+            level="success" if ok_flag else "error",
+            duration_ms=6000,
+        )
         return
 
     if evt_type == "status":
@@ -2006,6 +2135,7 @@ def _on_gui_ready() -> None:
         GenoIPCClient().subscribe_background(_on_daemon_event, _ipc_stop_event, role="gui")
     _poll_daemon_events()
     _start_async_hydration(sync_url=True)
+    _refresh_header_deps_async()
     _ensure_daemon_after_paint()
 
 

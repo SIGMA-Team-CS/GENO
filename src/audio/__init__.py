@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from audio.portaudio_loader import ensure_portaudio_findable
+
+ensure_portaudio_findable()
+
 __all__ = ["Engine", "Listener", "Player"]
 
 

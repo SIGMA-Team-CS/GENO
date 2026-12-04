@@ -210,15 +210,31 @@ class GenoTrayApp:
             return
 
         env = os.environ.copy()
-        if self.src_root is not None:
+        appimage = env.get("APPIMAGE", "").strip()
+        is_deb_install = (
+            os.path.isfile("/usr/bin/geno")
+            and (
+                (self.main_script is not None and str(self.main_script).startswith("/opt/geno/"))
+                or str(self.app_python).startswith("/opt/geno/")
+            )
+        )
+        if appimage and os.path.isfile(appimage):
+            cmd = [appimage, "--no-daemon"]
+        elif is_deb_install:
+            # Always go through /usr/bin/geno wrapper so LD_LIBRARY_PATH / TCL_LIBRARY / TK_LIBRARY are set.
+            cmd = ["/usr/bin/geno", "--no-daemon"]
+        elif self.main_script and self.main_script.is_file():
+            if self.src_root is not None:
+                src_str = str(self.src_root)
+                existing = env.get("PYTHONPATH", "")
+                if src_str not in existing.split(os.pathsep):
+                    env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing}" if existing else src_str
+            cmd = [self.app_python, str(self.main_script), "--no-daemon"]
+        elif self.src_root and (self.src_root / "app.py").is_file():
             src_str = str(self.src_root)
             existing = env.get("PYTHONPATH", "")
             if src_str not in existing.split(os.pathsep):
                 env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing}" if existing else src_str
-
-        if self.main_script and self.main_script.is_file():
-            cmd = [self.app_python, str(self.main_script), "--no-daemon"]
-        elif self.src_root and (self.src_root / "app.py").is_file():
             cmd = [self.app_python, str(self.src_root / "app.py"), "--no-daemon"]
         else:
             cmd = ["geno", "--no-daemon"]
@@ -288,6 +304,9 @@ class GenoTrayApp:
                     except socket.timeout:
                         continue
                     if not chunk:
+                        if self.daemon_pid > 0 and not _pid_alive(self.daemon_pid):
+                            GLib.idle_add(Gtk.main_quit)
+                            return
                         break
                     buf += chunk
                     while b"\n" in buf:
@@ -337,11 +356,22 @@ class GenoTrayApp:
                 except OSError:
                     pass
 
+    def _request_quit(self) -> None:
+        self._stop_event.set()
+        def _watchdog() -> None:
+            time.sleep(1.5)
+            os._exit(0)
+        threading.Thread(target=_watchdog, daemon=True).start()
+        try:
+            GLib.idle_add(Gtk.main_quit)
+        except Exception:
+            os._exit(0)
+
     def run(self) -> int:
         watcher = threading.Thread(target=self._ipc_watch_loop, name="geno-tray-ipc", daemon=True)
         watcher.start()
-        signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(Gtk.main_quit))
-        signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(Gtk.main_quit))
+        signal.signal(signal.SIGINT, lambda *_: self._request_quit())
+        signal.signal(signal.SIGTERM, lambda *_: self._request_quit())
         Gtk.main()
         self._stop_event.set()
         return 0
