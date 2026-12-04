@@ -40,6 +40,7 @@ GENO_YDOTOOL_SOCKET = "/run/geno-ydotool.sock"
 YDOTOOL_SOCKET = os.environ.get("YDOTOOL_SOCKET", GENO_YDOTOOL_SOCKET)
 
 _MAX_ATTEMPTS_PER_MIN = 5
+_MANAGED_YDOTOOLD_PROC: Optional[subprocess.Popen] = None
 
 
 def _log(msg: str) -> None:
@@ -73,6 +74,7 @@ def _ydotool_env() -> dict[str, str]:
 
 def _ensure_ydotoold_running() -> Optional[subprocess.Popen]:
     """Start a root-only `ydotoold` instance on `/run/geno-ydotool.sock` if none is running."""
+    global _MANAGED_YDOTOOLD_PROC
     # Only manage ydotoold when running as root (production systemd service, never unit tests)
     if getattr(os, "geteuid", lambda: 1000)() != 0:
         return None
@@ -83,7 +85,7 @@ def _ensure_ydotoold_running() -> Optional[subprocess.Popen]:
                     probe.settimeout(0.4)
                     probe.connect(existing)
                 os.environ["YDOTOOL_SOCKET"] = existing
-                return None
+                return _MANAGED_YDOTOOLD_PROC
             except OSError:
                 if existing == GENO_YDOTOOL_SOCKET:
                     try:
@@ -105,42 +107,52 @@ def _ensure_ydotoold_running() -> Optional[subprocess.Popen]:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + 2.5
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     break
                 if os.path.exists(GENO_YDOTOOL_SOCKET):
                     os.environ["YDOTOOL_SOCKET"] = GENO_YDOTOOL_SOCKET
+                    _MANAGED_YDOTOOLD_PROC = proc
                     _log(f"Started managed ydotoold on {GENO_YDOTOOL_SOCKET} (PID={proc.pid})")
                     return proc
                 if os.path.exists("/tmp/.ydotool_socket"):
                     os.environ["YDOTOOL_SOCKET"] = "/tmp/.ydotool_socket"
+                    _MANAGED_YDOTOOLD_PROC = proc
                     _log(f"Started managed ydotoold on /tmp/.ydotool_socket (PID={proc.pid})")
                     return proc
                 time.sleep(0.1)
             if proc.poll() is None:
+                _MANAGED_YDOTOOLD_PROC = proc
                 return proc
         except OSError as exc:
             _log(f"Failed starting ydotoold ({cmd}): {exc}")
     return None
 
 
-def ydotool_type(text: str, delay_ms: int = 35) -> None:
-    subprocess.run(
-        ["ydotool", "type", "-d", str(delay_ms), "--", str(text)],
+def _run_ydotool(args: list[str], *, timeout: float) -> None:
+    _ensure_ydotoold_running()
+    proc = subprocess.run(
+        ["ydotool", *args],
         env=_ydotool_env(),
-        check=True,
-        timeout=15,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
     )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"ydotool exited with status {proc.returncode}"
+            + (f": {detail}" if detail else "")
+        )
+
+
+def ydotool_type(text: str, delay_ms: int = 35) -> None:
+    _run_ydotool(["type", "-d", str(delay_ms), "--", str(text)], timeout=15)
 
 
 def ydotool_press_enter() -> None:
-    subprocess.run(
-        ["ydotool", "key", "28:1", "28:0"],
-        env=_ydotool_env(),
-        check=True,
-        timeout=5,
-    )
+    _run_ydotool(["key", "28:1", "28:0"], timeout=5)
 
 
 def gdm_ready() -> bool:
@@ -373,13 +385,14 @@ def serve_login_helper(
                     conn.sendall(json.dumps({"ok": False, "error": f"ydotool_error: {exc}"}).encode("utf-8"))
     finally:
         srv.close()
-        if ydotoold_proc is not None and ydotoold_proc.poll() is None:
+        managed = _MANAGED_YDOTOOLD_PROC or ydotoold_proc
+        if managed is not None and managed.poll() is None:
             try:
-                ydotoold_proc.terminate()
-                ydotoold_proc.wait(timeout=1.5)
+                managed.terminate()
+                managed.wait(timeout=1.5)
             except Exception:
                 try:
-                    ydotoold_proc.kill()
+                    managed.kill()
                 except Exception:
                     pass
         try:

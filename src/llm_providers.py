@@ -258,6 +258,54 @@ def get_active_ai_context(base_llm_config: Any) -> Dict[str, Any]:
         except Exception:
             pass
 
+    # Handle GENO Membership / Subscription mode (`ai_mode == "subscription"`) -> GAS `action: "chat"`
+    if ai_mode == "subscription":
+        try:
+            from backend_client import get_backend_url
+            from secrets_store import get_auth_token
+
+            backend_url = (get_backend_url() or "").strip()
+            auth_tok = (get_auth_token() or "").strip()
+            plan_display = "GENO Echo" if plan == "echo_plan" else "GENO Free"
+            sub_model = (
+                saved_model
+                or (getattr(base_llm_config, "model", "") or "").strip()
+                or PROVIDERS[0].default_model
+            )
+            if backend_url and auth_tok:
+                sub_cfg = replace(
+                    base_llm_config,
+                    base_url=backend_url,
+                    model=sub_model,
+                    api_key=auth_tok,
+                    timeout=max(float(getattr(base_llm_config, "timeout", 45.0) or 45.0), 45.0),
+                    reasoning_effort=None,
+                )
+                return {
+                    "ai_mode": "subscription",
+                    "plan": plan,
+                    "local_models_installed": local_installed,
+                    "provider_name": plan_display,
+                    "model": sub_model,
+                    "base_url": backend_url,
+                    "has_api_key": True,
+                    "source": "subscription",
+                    "llm_config": sub_cfg,
+                }
+            return {
+                "ai_mode": "subscription",
+                "plan": plan,
+                "local_models_installed": local_installed,
+                "provider_name": plan_display,
+                "model": sub_model,
+                "base_url": backend_url,
+                "has_api_key": False,
+                "source": "none",
+                "llm_config": base_llm_config,
+            }
+        except Exception:
+            pass
+
     # Look up API key in OS Keyring when active override marker is set
     keyring_key = ""
     if db_key_marker == KEYRING_SENTINEL and selected_provider:
@@ -477,6 +525,8 @@ def classify_llm_error(exc: Exception, base_llm_config: Any, *, language: str = 
         for tok in (
             "402",
             "429",
+            "daily_limit_reached",
+            "daily limit",
             "ratelimiterror",
             "insufficient_quota",
             "insufficient balance",

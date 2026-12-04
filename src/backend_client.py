@@ -37,7 +37,7 @@ _DEFAULT_TIMEOUT = 25.0
 # Default Google Apps Script Web App `/exec` URL used to seed SQLite `backend_url`
 # when the database is created for the first time (or when `backend_url` is empty).
 # Paste your initial deployed `/exec` URL here (e.g. copied from `.env`).
-DEFAULT_BACKEND_URL: str = "https://script.google.com/macros/s/AKfycbx_pypqMiSBuvofoOi9ymnZYC0yY-xLrekNia0jGZTnqAF4Vonz_QiqyK8qWDmmtEAGyQ/exec"
+DEFAULT_BACKEND_URL: str = "https://script.google.com/macros/s/AKfycbw0rtuxVpkjEuyjVLzfRE5UvcMWTo6k7zr10ThxrICQvVRjvkE8FMQxe6i9j3FnMJU1bw/exec"
 
 
 def _is_valid_backend_url(url: str) -> bool:
@@ -735,6 +735,12 @@ def verify_auth_session() -> Optional[Dict[str, Any]]:
             "plan_key": plan_key,
             "ends_at": ends_at,
             "subscription_expired": was_echo_expired,
+            "daily_usage": (
+                data.get("daily_usage")
+                or data.get("quota")
+                or (data.get("user") or {}).get("daily_usage")
+                or {}
+            ),
             "verified": True,
         }
 
@@ -749,19 +755,85 @@ def verify_auth_session() -> Optional[Dict[str, Any]]:
     return get_auth_session()
 
 
-def build_apps_script_http_client(web_app_url: str, *, timeout: float = 45.0) -> httpx.Client:
-    """Build an httpx.Client that rewrites `/chat/completions` to Apps Script `/exec` & follows 302."""
+def build_apps_script_http_client(
+    web_app_url: str,
+    *,
+    timeout: float = 45.0,
+    transport: Optional[httpx.BaseTransport] = None,
+) -> httpx.Client:
+    """Build an httpx.Client that proxies OpenAI `/chat/completions` to Apps Script `/exec`.
+
+    - Rewrites `/chat/completions` URL to the GAS Web App `/exec` URL.
+    - Injects `"action": "chat"` and the user's live `"token"` from OS Keyring so GAS
+      verifies identity and accounts against `user_daily_usage` (Free / Echo quota).
+    - Translates GAS logical error payloads (`{"status": 429, "error": "daily_limit_reached"}`
+      or `401`) returned over HTTP 200 into real HTTP 4xx status codes so OpenAI/LangChain
+      raises `RateLimitError` / `AuthenticationError` cleanly.
+    """
     target_url = web_app_url.strip()
 
-    def _rewrite_to_exec(request: httpx.Request) -> None:
-        if request.url.path.endswith("/chat/completions"):
-            request.url = httpx.URL(target_url)
+    def _inject_chat_action_and_token(request: httpx.Request) -> None:
+        if not request.url.path.endswith("/chat/completions"):
+            return
+        request.url = httpx.URL(target_url)
+        try:
+            raw = request.read()
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            if isinstance(body, dict):
+                body.setdefault("action", "chat")
+                if not body.get("token"):
+                    try:
+                        from secrets_store import get_auth_token
 
-    return httpx.Client(
-        follow_redirects=True,
-        timeout=timeout,
-        event_hooks={"request": [_rewrite_to_exec]},
-    )
+                        tok = get_auth_token()
+                    except Exception:
+                        tok = ""
+                    if not tok:
+                        auth_hdr = (request.headers.get("authorization") or "").strip()
+                        if auth_hdr.lower().startswith("bearer "):
+                            tok = auth_hdr[7:].strip()
+                    if tok:
+                        body["token"] = tok
+                new_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                request._content = new_bytes
+                request.stream = httpx.ByteStream(new_bytes)
+                request.headers["content-length"] = str(len(new_bytes))
+                request.headers["content-type"] = "application/json"
+        except Exception:
+            pass
+
+    def _translate_gas_logical_errors(response: httpx.Response) -> None:
+        try:
+            raw = response.read()
+            if not raw:
+                return
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        logical_status = data.get("status")
+        if isinstance(logical_status, int) and logical_status >= 400 and response.status_code < 400:
+            err_code = str(data.get("error") or f"http_{logical_status}")
+            err_msg = str(data.get("message") or err_code)
+            err_payload = json.dumps(
+                {"error": {"message": err_msg, "code": err_code, "type": err_code}},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            response.status_code = logical_status
+            response._content = err_payload
+
+    client_kwargs: Dict[str, Any] = {
+        "follow_redirects": True,
+        "timeout": timeout,
+        "event_hooks": {
+            "request": [_inject_chat_action_and_token],
+            "response": [_translate_gas_logical_errors],
+        },
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+    return httpx.Client(**client_kwargs)
 
 
 def issue_prelogin_token(main_token: str = "") -> Tuple[bool, str, str]:

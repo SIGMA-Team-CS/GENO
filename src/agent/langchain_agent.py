@@ -763,7 +763,12 @@ def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
                 if attempts > max_retries:
                     raise
                 low = str(exc or "").lower()
-                is_tpd = "tokens per day" in low or "(tpd)" in low
+                is_tpd = (
+                    "tokens per day" in low
+                    or "(tpd)" in low
+                    or "daily_limit_reached" in low
+                    or "daily limit" in low
+                )
                 if is_tpd:
                     raise
 
@@ -944,16 +949,24 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
     )
 
     is_groq = "groq.com" in base_url.lower()
+    is_apps_script = "script.google.com" in base_url.lower()
     kwargs: Dict[str, Any] = {
         "model": config.model,
         "api_key": config.api_key or "not-configured",
         "base_url": base_url,
         "timeout": max(float(config.timeout), 180.0) if is_local_ollama else config.timeout,
         "max_tokens": config.max_tokens,
-        # Disable SDK-level blocking Retry-After sleeps on Groq/Ollama so ModelFallbackMiddleware
-        # switches to the healthy fallback model immediately instead of sleeping 22s on a TPD-exhausted model.
-        "max_retries": 0 if (is_local_ollama or is_groq) else 1,
+        # Disable SDK-level blocking Retry-After sleeps on Groq/Ollama/GAS so fallback & quota
+        # errors respond immediately without multi-second stalls.
+        "max_retries": 0 if (is_local_ollama or is_groq or is_apps_script) else 1,
     }
+    if is_apps_script:
+        from backend_client import build_apps_script_http_client
+
+        kwargs["http_client"] = build_apps_script_http_client(
+            base_url,
+            timeout=max(float(config.timeout or 45.0), 45.0),
+        )
     if model_supports_temperature(base_url, config.model):
         kwargs["temperature"] = config.temperature
     if config.reasoning_effort and provider_supports_reasoning_effort(base_url, config.model):

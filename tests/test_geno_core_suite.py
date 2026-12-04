@@ -746,6 +746,57 @@ class TestNewTools(unittest.TestCase):
                 srv.stop()
                 t.join(timeout=2.0)
 
+    def test_gas_chat_proxy_token_injection_and_429_daily_limit_handling(self) -> None:
+        import json
+        from unittest.mock import patch
+        import httpx
+
+        import backend_client as bc
+        import secrets_store
+        from agent.langchain_agent import _build_tpm_retry_middleware
+
+        captured: dict = {}
+
+        def _mock_handler(request: httpx.Request) -> httpx.Response:
+            captured["url"] = str(request.url)
+            captured["body"] = json.loads(request.read().decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={"status": 429, "error": "daily_limit_reached", "message": "Daily quota reached"},
+            )
+
+        exec_url = "https://script.google.com/macros/s/TEST_DEPLOYMENT/exec"
+        with patch.object(secrets_store, "get_auth_token", return_value="jwt_user_secret_123"):
+            cli = bc.build_apps_script_http_client(
+                exec_url,
+                transport=httpx.MockTransport(_mock_handler),
+            )
+            try:
+                resp = cli.post(
+                    f"{exec_url}/chat/completions",
+                    json={"model": "openai/gpt-oss-120b", "messages": [{"role": "user", "content": "hi"}]},
+                )
+            finally:
+                cli.close()
+
+        self.assertEqual(captured["url"], exec_url)
+        self.assertEqual(captured["body"]["action"], "chat")
+        self.assertEqual(captured["body"]["token"], "jwt_user_secret_123")
+        self.assertEqual(resp.status_code, 429)
+        self.assertEqual(resp.json()["error"]["code"], "daily_limit_reached")
+
+        # Outer TPM retry middleware must NOT sleep/retry on `daily_limit_reached`
+        mw = _build_tpm_retry_middleware(max_retries=3, max_wait_s=5.0)
+        calls = {"n": 0}
+
+        def _fail_quota(_req):
+            calls["n"] += 1
+            raise RuntimeError("Error code: 429 - {'error': {'code': 'daily_limit_reached'}}")
+
+        with self.assertRaises(RuntimeError):
+            mw.wrap_model_call(object(), _fail_quota)
+        self.assertEqual(calls["n"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -349,8 +349,8 @@ def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> 
             service_content = (
                 "[Unit]\n"
                 "Description=GENO Background Voice & AI Agent Service\n"
-                "After=sound.target pipewire-pulse.service pulseaudio.service\n"
-                "Wants=pipewire-pulse.service\n"
+                "After=sound.target pipewire.service wireplumber.service pipewire-pulse.service pulseaudio.service\n"
+                "Wants=pipewire.service wireplumber.service pipewire-pulse.service\n"
                 "StartLimitIntervalSec=0\n\n"
                 "[Service]\n"
                 "Type=simple\n"

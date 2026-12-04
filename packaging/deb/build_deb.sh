@@ -226,8 +226,8 @@ mkdir -p "${PKG_DIR}/usr/lib/systemd/user"
 cat > "${PKG_DIR}/usr/lib/systemd/user/geno-daemon.service" <<'EOF'
 [Unit]
 Description=GENO Background Voice & AI Agent Service
-After=sound.target pipewire-pulse.service pulseaudio.service
-Wants=pipewire-pulse.service
+After=sound.target pipewire.service wireplumber.service pipewire-pulse.service pulseaudio.service
+Wants=pipewire.service wireplumber.service pipewire-pulse.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -323,13 +323,32 @@ if [ "$1" = "configure" ]; then
         fi
     done
 
-    # Enable systemd user linger for the installing user so Launch-at-Startup boots with the device
+    # Resolve desktop user (works for both `sudo apt` AND GUI Ubuntu App Center where SUDO_USER is empty!)
+    TARGET_USER="${SUDO_USER:-}"
+    if [ -z "${TARGET_USER}" ] || [ "${TARGET_USER}" = "root" ]; then
+        TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 60000 && $6 ~ /^\/home\// { print $1; exit }' /etc/passwd 2>/dev/null || true)"
+    fi
     TARGET_UID="1000"
-    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+    TARGET_GID="1000"
+    TARGET_HOME=""
+    if [ -n "${TARGET_USER}" ]; then
+        TARGET_UID="$(id -u "${TARGET_USER}" 2>/dev/null || echo 1000)"
+        TARGET_GID="$(id -g "${TARGET_USER}" 2>/dev/null || echo 1000)"
+        TARGET_HOME="$(getent passwd "${TARGET_USER}" 2>/dev/null | cut -d: -f6 || true)"
+
+        # Enable systemd user linger + audio group + default.target boot service so GENO boots BEFORE GDM sign-in!
         if command -v loginctl >/dev/null 2>&1; then
-            loginctl enable-linger "${SUDO_USER}" >/dev/null 2>&1 || true
+            loginctl enable-linger "${TARGET_USER}" >/dev/null 2>&1 || true
         fi
-        TARGET_UID="$(id -u "${SUDO_USER}" 2>/dev/null || echo 1000)"
+        if command -v usermod >/dev/null 2>&1; then
+            usermod -aG audio "${TARGET_USER}" >/dev/null 2>&1 || true
+        fi
+        if [ -n "${TARGET_HOME}" ] && [ -d "${TARGET_HOME}" ]; then
+            WANTS_DIR="${TARGET_HOME}/.config/systemd/user/default.target.wants"
+            mkdir -p "${WANTS_DIR}" >/dev/null 2>&1 || true
+            ln -sf /usr/lib/systemd/user/geno-daemon.service "${WANTS_DIR}/geno-daemon.service" >/dev/null 2>&1 || true
+            chown -R "${TARGET_UID}:${TARGET_GID}" "${TARGET_HOME}/.config/systemd" >/dev/null 2>&1 || true
+        fi
     fi
 
     # Configure & start geno-login-helper.service for the desktop user's UID
@@ -342,7 +361,8 @@ ExecStart=/usr/bin/python3 /opt/geno/src/tools/system_loging.py --serve --allowe
 UIDEOF
         chmod 0644 /etc/systemd/system/geno-login-helper.service.d/uid.conf
         systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl enable --now geno-login-helper.service >/dev/null 2>&1 || true
+        systemctl enable geno-login-helper.service >/dev/null 2>&1 || true
+        systemctl restart geno-login-helper.service >/dev/null 2>&1 || true
     fi
 
     if command -v update-desktop-database >/dev/null 2>&1; then

@@ -222,14 +222,28 @@ def _has_tray_bindings() -> bool:
 
 
 def _has_login_helper_ready() -> bool:
-    """Check whether `ydotool` is installed AND `geno-login-helper.service` socket is active."""
+    """Check whether `ydotool`, `geno-login-helper.sock`, and pre-login user linger are ready."""
     if not shutil.which("ydotool"):
         return False
-    return os.path.exists("/run/geno-login-helper.sock")
+    if not os.path.exists("/run/geno-login-helper.sock"):
+        return False
+    try:
+        import pwd
+
+        uid = getattr(os, "getuid", lambda: 1000)()
+        if uid > 0:
+            user = pwd.getpwuid(uid).pw_name
+            if not os.path.exists(f"/var/lib/systemd/linger/{user}"):
+                return False
+    except Exception:
+        pass
+    return True
 
 
 def _build_login_helper_setup_shell_cmd() -> str:
-    """Build a root shell snippet that installs & starts `geno-login-helper.service`."""
+    """Build a root shell snippet that enables pre-login boot + `geno-login-helper.service`."""
+    import pwd
+
     try:
         from paths import SRC_ROOT
 
@@ -248,6 +262,17 @@ def _build_login_helper_setup_shell_cmd() -> str:
         sudo_uid = os.environ.get("SUDO_UID", "").strip()
         uid = int(sudo_uid) if sudo_uid.isdigit() else 1000
 
+    username = ""
+    user_home = ""
+    user_gid = uid
+    try:
+        pw = pwd.getpwuid(uid)
+        username = pw.pw_name
+        user_home = pw.pw_dir
+        user_gid = pw.pw_gid
+    except KeyError:
+        pass
+
     py_bin = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else sys.executable
     protect_home = "ProtectHome=true\n" if script_path.startswith("/opt/") else ""
     unit_content = (
@@ -264,15 +289,29 @@ def _build_login_helper_setup_shell_cmd() -> str:
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )
-    # Safe single-quoted heredoc write + systemd enable/start
-    return (
-        "cat > /etc/systemd/system/geno-login-helper.service <<'GENO_UNIT_EOF'\n"
-        f"{unit_content}"
-        "GENO_UNIT_EOF\n"
-        "chmod 0644 /etc/systemd/system/geno-login-helper.service && "
-        "systemctl daemon-reload && "
-        "systemctl enable --now geno-login-helper.service"
-    )
+    parts = [
+        (
+            "cat > /etc/systemd/system/geno-login-helper.service <<'GENO_UNIT_EOF'\n"
+            f"{unit_content}"
+            "GENO_UNIT_EOF\n"
+            "chmod 0644 /etc/systemd/system/geno-login-helper.service && "
+            "systemctl daemon-reload && "
+            "systemctl enable geno-login-helper.service && "
+            "systemctl restart geno-login-helper.service"
+        )
+    ]
+    if username and username != "root":
+        # Enable boot-before-login user systemd manager + audio group access to /dev/snd/* on GDM!
+        parts.append(f"(loginctl enable-linger {username} || true)")
+        parts.append(f"(usermod -aG audio {username} || true)")
+        if user_home and os.path.isfile("/usr/lib/systemd/user/geno-daemon.service"):
+            wants_dir = f"{user_home}/.config/systemd/user/default.target.wants"
+            parts.append(
+                f"mkdir -p '{wants_dir}' && "
+                f"ln -sf /usr/lib/systemd/user/geno-daemon.service '{wants_dir}/geno-daemon.service' && "
+                f"chown -R {uid}:{user_gid} '{user_home}/.config/systemd'"
+            )
+    return " && ".join(parts)
 
 
 def _is_spec_installed(spec: SystemDepSpec) -> bool:

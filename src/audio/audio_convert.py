@@ -951,19 +951,29 @@ def sound_to_text(
     ai_mode = _get_active_ai_mode()
 
     # 2. Membership / Subscription Voice mode (GENO Free / GENO Echo) -> Apps Script `transcribe`
+    membership_quota_hit = False
     if eff_stt_mode == "subscription" or (eff_stt_mode != "cloud" and ai_mode == "subscription"):
         try:
             from backend_client import get_auth_session, transcribe_via_backend
 
             if get_auth_session():
-                ok_tr, tr_text, _tr_err = transcribe_via_backend(
+                ok_tr, tr_text, tr_err = transcribe_via_backend(
                     path_file,
                     language=stt_language,
                 )
                 if ok_tr:
                     return "" if _is_whisper_hallucination(tr_text, stt_prompt) else _finish(tr_text)
+                err_low = (tr_err or "").lower()
+                if any(tok in err_low for tok in ("daily_limit_reached", "daily limit", "429", "quota")):
+                    membership_quota_hit = True
         except Exception:
             pass
+
+    if membership_quota_hit and eff_stt_mode == "subscription" and not whisper_local_ok:
+        raise STTNotConfiguredError(
+            "وصلت للحد اليومي للطلبات في باقتك الحالية. يمكنك الترقية إلى GENO Echo "
+            "أو التحويل إلى On this device أو In the cloud من Settings Voice Processing."
+        )
 
     # 3. Local Ollama mode prefers Offline Whisper when not explicitly set to Cloud
     if eff_stt_mode != "cloud" and ai_mode == "local" and whisper_local_ok:
