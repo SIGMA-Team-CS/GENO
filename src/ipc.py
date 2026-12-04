@@ -155,7 +155,7 @@ class GenoIPCServer:
         try:
             conn.settimeout(5.0)
             data = b""
-            while b"\n" not in data and len(data) < 65536:
+            while b"\n" not in data and len(data) < 1048576:
                 chunk = conn.recv(4096)
                 if not chunk:
                     break
@@ -259,7 +259,7 @@ class GenoIPCClient:
             sock.connect(str(self.socket_path))
             sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
             data = b""
-            while b"\n" not in data and len(data) < 65536:
+            while b"\n" not in data and len(data) < 1048576:
                 chunk = sock.recv(4096)
                 if not chunk:
                     break
@@ -331,6 +331,45 @@ class GenoIPCClient:
 
     def revive_services(self, *, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
         return self.request({"cmd": "revive_services"}, timeout=timeout)
+
+    def get_mcp_status(self, *, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
+        return self.request({"cmd": "mcp_status"}, timeout=timeout)
+
+    def list_mcp_tools(
+        self,
+        server_id: Optional[str] = None,
+        *,
+        timeout: float = 3.0,
+    ) -> Optional[Dict[str, Any]]:
+        payload: Dict[str, Any] = {"cmd": "mcp_list_tools"}
+        if server_id:
+            payload["server_id"] = str(server_id)
+        return self.request(payload, timeout=timeout)
+
+    def test_mcp_server(
+        self,
+        server: Optional[Dict[str, Any]] = None,
+        *,
+        server_id: Optional[str] = None,
+        timeout: float = 12.0,
+    ) -> Optional[Dict[str, Any]]:
+        payload: Dict[str, Any] = {"cmd": "mcp_test_server", "timeout": float(timeout)}
+        if server is not None:
+            payload["server"] = dict(server)
+        if server_id:
+            payload["server_id"] = str(server_id)
+        return self.request(payload, timeout=timeout + 2.0)
+
+    def reconnect_mcp_server(
+        self,
+        server_id: Optional[str] = None,
+        *,
+        timeout: float = 15.0,
+    ) -> Optional[Dict[str, Any]]:
+        payload: Dict[str, Any] = {"cmd": "mcp_reconnect"}
+        if server_id:
+            payload["server_id"] = str(server_id)
+        return self.request(payload, timeout=timeout + 2.0)
 
     @staticmethod
     def _pid_alive(pid: int) -> bool:

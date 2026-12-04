@@ -51,7 +51,7 @@ DEFAULT_LANGUAGE = "ar"
 class _DaemonLogBridge(logging.Handler):
     """Forward concise runtime progress logs from agent/tools directly into GUI IPC logs."""
 
-    _ALLOWED_PREFIXES = ("geno.agent", "geno.tools", "geno.audio")
+    _ALLOWED_PREFIXES = ("geno.agent", "geno.tools", "geno.audio", "geno.mcp")
 
     def __init__(self, emit_fn) -> None:
         super().__init__(level=logging.INFO)
@@ -92,6 +92,7 @@ class GenoBackgroundService:
         socket_path: Optional[Path] = None,
         pid_path: Optional[Path] = None,
         language: str = DEFAULT_LANGUAGE,
+        mcp_manager: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.enable_voice = enable_voice
@@ -146,6 +147,8 @@ class GenoBackgroundService:
         self._log_bridge: Optional[_DaemonLogBridge] = None
         self._current_job_speak: bool = True
         self._current_user_text: str = ""
+        self._mcp_manager: Optional[Any] = mcp_manager
+        self._mcp_sync_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # State, structured logs & IPC broadcasting
@@ -604,6 +607,180 @@ class GenoBackgroundService:
             self._speak(response)
 
     # ------------------------------------------------------------------
+    # External MCP Client lifecycle & hot-reload
+    # ------------------------------------------------------------------
+
+    def _get_mcp_manager(self) -> Any:
+        if self._mcp_manager is None:
+            from mcp_client.manager import get_mcp_client_manager
+
+            self._mcp_manager = get_mcp_client_manager()
+        if getattr(self._mcp_manager, "_on_tools_changed", None) is None:
+            self._mcp_manager._on_tools_changed = self._on_mcp_tools_changed
+        return self._mcp_manager
+
+    def _is_screen_locked_for_mcp(self) -> bool:
+        try:
+            from device_identity import is_screen_locked_or_gdm
+
+            return bool(is_screen_locked_or_gdm())
+        except Exception:
+            return False
+
+    def _refresh_agent_mcp_tools(self) -> None:
+        with self._controller_lock:
+            ctrl = self._controller
+        agent = getattr(ctrl, "agent", None) if ctrl is not None else None
+        refresh_fn = getattr(agent, "refresh_tools", None)
+        if callable(refresh_fn):
+            try:
+                refresh_fn()
+            except Exception as exc:
+                log.debug("Could not refresh agent MCP tools: %s", exc)
+
+    def _on_mcp_tools_changed(self) -> None:
+        if self._stop_event.is_set():
+            return
+        self._refresh_agent_mcp_tools()
+        self._notify_gui_refresh(scope=["mcp"], reason="mcp_tools_changed")
+
+    def _sync_mcp_servers(self, *, reason: str = "startup") -> Dict[str, Any]:
+        """Load persisted external MCP servers, sync live connections, and refresh agent tools."""
+        if self._stop_event.is_set():
+            return {}
+        if self._is_screen_locked_for_mcp():
+            log.info("Skipping external MCP sync (%s) because screen is locked.", reason)
+            return {}
+
+        with self._mcp_sync_lock:
+            if self._stop_event.is_set():
+                return {}
+            try:
+                from mcp_client.config_store import get_config_store
+                from mcp_client.models import ConnectionState
+
+                configs = get_config_store().load_configs()
+                mgr = self._get_mcp_manager()
+                statuses = mgr.sync_configs(configs)
+                self._refresh_agent_mcp_tools()
+
+                connected = sum(1 for s in statuses.values() if s.state == ConnectionState.CONNECTED)
+                tool_total = sum(s.tool_count for s in statuses.values() if s.state == ConnectionState.CONNECTED)
+                if configs or statuses:
+                    self._emit_log(
+                        "OK",
+                        f"MCP Client synced ({reason}): {connected}/{len(configs)} connected, {tool_total} tool(s)",
+                    )
+                serialized = {sid: st.model_dump(mode="json") for sid, st in statuses.items()}
+                self._broadcast({"event": "mcp_status", "servers": serialized, "tool_count": tool_total})
+                self._notify_gui_refresh(scope=["mcp"], reason=reason)
+                return serialized
+            except Exception as exc:
+                log.warning("External MCP sync (%s) failed: %s", reason, exc)
+                self._emit_log("ERR", f"MCP Client sync failed: {exc}")
+                return {}
+
+    def _shutdown_mcp(self) -> None:
+        mgr = self._mcp_manager
+        self._mcp_manager = None
+        if mgr is not None:
+            try:
+                mgr.shutdown(timeout=4.0)
+            except Exception as exc:
+                log.debug("MCPClientManager shutdown error: %s", exc)
+
+    def _handle_mcp_ipc(self, cmd: str, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Handle `mcp_*` IPC commands from GUI or CLI."""
+        from mcp_client.config_store import get_config_store
+        from mcp_client.models import ConnectionState, MCPServerConfig, MCPServerStatus
+        from mcp_client.permissions import classify_tool_risk, get_permission_engine
+
+        if self._is_screen_locked_for_mcp():
+            return {"ok": False, "error": "screen_locked"}
+
+        mgr = self._get_mcp_manager()
+
+        if cmd == "mcp_status":
+            configs = get_config_store().load_configs()
+            live = mgr.get_all_statuses()
+            servers_out: List[Dict[str, Any]] = []
+            seen: set[str] = set()
+            for cfg in configs:
+                seen.add(cfg.id)
+                st = live.get(cfg.id)
+                if st is None:
+                    st = MCPServerStatus(
+                        server_id=cfg.id,
+                        server_name=cfg.name,
+                        transport=cfg.transport,
+                        state=ConnectionState.DISABLED if not cfg.enabled else ConnectionState.DISCONNECTED,
+                        enabled=cfg.enabled,
+                    )
+                servers_out.append(st.model_dump(mode="json"))
+            for sid, st in live.items():
+                if sid not in seen:
+                    servers_out.append(st.model_dump(mode="json"))
+            tool_total = sum(int(s.get("tool_count") or 0) for s in servers_out if s.get("state") == "connected")
+            return {"ok": True, "servers": servers_out, "tool_count": tool_total}
+
+        if cmd == "mcp_list_tools":
+            filter_sid = str(request.get("server_id") or "").strip()
+            perm_engine = get_permission_engine()
+            descs = mgr.list_server_tools(filter_sid) if filter_sid else mgr.list_all_tools()
+            tools_out: List[Dict[str, Any]] = []
+            for d in descs:
+                cfg = mgr.get_server_config(d.server_id)
+                if cfg is not None and not perm_engine.is_tool_exposed(cfg, d):
+                    continue
+                risk_level, _ = classify_tool_risk(d)
+                tools_out.append(
+                    {
+                        "server_id": d.server_id,
+                        "server_name": d.server_name,
+                        "remote_name": d.remote_name,
+                        "qualified_name": d.qualified_name,
+                        "description": d.description,
+                        "risk_level": risk_level,
+                        "annotations": d.annotations.model_dump(mode="json"),
+                    }
+                )
+            return {"ok": True, "tools": tools_out}
+
+        if cmd == "mcp_test_server":
+            timeout_s = float(request.get("timeout") or 10.0)
+            raw_srv = request.get("server")
+            sid = str(request.get("server_id") or "").strip()
+            cfg = MCPServerConfig.from_raw(raw_srv) if isinstance(raw_srv, dict) else None
+            if cfg is None and sid:
+                cfg = mgr.get_server_config(sid) or get_config_store().get_config(sid)
+            if cfg is None:
+                return {"ok": False, "error": "invalid_server_config", "detail": "Invalid MCP server configuration"}
+            ok, detail, tools = mgr.test_server_connection(cfg, timeout=timeout_s)
+            return {
+                "ok": ok,
+                "detail": detail,
+                "tool_count": len(tools),
+                "tools": [t.remote_name for t in tools],
+            }
+
+        if cmd == "mcp_reconnect":
+            sid = str(request.get("server_id") or "").strip()
+            if not sid:
+                statuses = self._sync_mcp_servers(reason="ipc_reconnect")
+                return {"ok": True, "servers": statuses}
+            try:
+                cfg = get_config_store().get_config(sid) or mgr.get_server_config(sid)
+                if cfg is None:
+                    return {"ok": False, "error": f"unknown_server: {sid}"}
+                st = mgr.connect_server(cfg, force_reconnect=True)
+                self._refresh_agent_mcp_tools()
+                return {"ok": st.state == ConnectionState.CONNECTED, "status": st.model_dump(mode="json")}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        return {"ok": False, "error": f"unknown_mcp_command: {cmd}"}
+
+    # ------------------------------------------------------------------
     # Thread 2: AI Agent & Tools Worker
     # ------------------------------------------------------------------
 
@@ -623,6 +800,7 @@ class GenoBackgroundService:
         agent = GenoLangChainAgent(
             effective_llm,
             confirm_destructive=self.config.agent.confirm_destructive,
+            mcp_manager=self._get_mcp_manager(),
         )
         parser = LLMIntentParser(effective_llm, agent=agent)
         registry = build_default_registry()
@@ -697,6 +875,12 @@ class GenoBackgroundService:
 
             self._controller = self._init_controller()
             self._emit_log("OK", f"AI Agent ready ({self._active_provider_name} · {self._active_llm_config.model})")
+            threading.Thread(
+                target=self._sync_mcp_servers,
+                kwargs={"reason": "startup"},
+                name="geno-mcp-startup-sync",
+                daemon=True,
+            ).start()
             start_reminder_watcher(
                 on_due=self._on_reminders_due,
                 is_busy=self._is_busy_for_reminder,
@@ -1167,7 +1351,19 @@ class GenoBackgroundService:
                     name="geno-llm-reload",
                     daemon=True,
                 ).start()
+            if changed_dict and any(
+                k in changed_dict for k in ("mcp_client_servers", "mcp_reconfigure")
+            ):
+                threading.Thread(
+                    target=self._sync_mcp_servers,
+                    kwargs={"reason": "settings_reload"},
+                    name="geno-mcp-reload",
+                    daemon=True,
+                ).start()
             return {"ok": True, "settings": prefs}
+
+        if cmd in ("mcp_status", "mcp_list_tools", "mcp_test_server", "mcp_reconnect"):
+            return self._handle_mcp_ipc(cmd, request)
 
         if cmd == "revive_services":
             self._logged_tray_unavailable = False
@@ -1459,6 +1655,7 @@ class GenoBackgroundService:
             stop_reminder_watcher()
         except Exception:
             pass
+        self._shutdown_mcp()
         try:
             from database.db_manager import DatabaseManager
             if DatabaseManager.is_connected():

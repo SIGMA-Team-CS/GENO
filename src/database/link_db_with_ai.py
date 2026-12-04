@@ -345,6 +345,9 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
         extractor_llm: Optional[Runnable] = None,
         confirm_destructive: bool = True,
         max_model_calls: int = 8,
+        agent_mode: Optional[str] = None,
+        mcp_manager: Optional[Any] = None,
+        permission_engine: Optional[Any] = None,
     ) -> None:
         super().__init__(
             config,
@@ -353,6 +356,9 @@ class DatabaseBackedGenoAgent(_OriginalGenoLangChainAgent):
             max_history_messages=max_history_messages,
             confirm_destructive=confirm_destructive,
             max_model_calls=max_model_calls,
+            agent_mode=agent_mode,
+            mcp_manager=mcp_manager,
+            permission_engine=permission_engine,
         )
         self.memory_manager = get_shared_memory_manager()
         self.recent_history_limit = (
