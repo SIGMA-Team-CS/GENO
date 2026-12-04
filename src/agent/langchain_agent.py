@@ -93,6 +93,7 @@ TOOL SELECTION PRIORITY (STRICT):
   * Speaker/mic volume, mute, or media playback -> `audio_media`.
   * Brightness/theme/DND/Night Light/notifications/screenshot/Wi-Fi/Bluetooth/clipboard/status -> `system_settings`.
   * Reminders -> `reminders`.
+  * Connected external apps (e.g. Gmail, GitHub, Slack, Figma, Notion, Calendar) -> ALWAYS prefer their registered `mcp__*` tools over browser/GUI automation!
   * Simple math or general questions -> answer directly without `run_shell`.
 - If a background shell process is truly needed via `run_shell`, detach with `nohup <cmd> >/dev/null 2>&1 &`.
 - When using `run_shell` for paths in the user's home directory (e.g. Arabic "الهوم" / "الهم" or "home"), ALWAYS use `"$HOME"` (e.g. `mkdir -p "$HOME/اسم_المجلد"`) — NEVER guess `/home/user`. Combine related shell operations into ONE single script call so the user only confirms once.
@@ -152,16 +153,140 @@ def _is_high_risk_script(script: str) -> bool:
     return any(f" {tok}" in low or f";{tok}" in low or f"&&{tok}" in low for tok in _HIGH_RISK_SHELL_TOKENS)
 
 
+def _resolve_mcp_policy_target(
+    tc_name: str,
+    *,
+    mcp_manager: Optional[Any] = None,
+    tool_map: Optional[Dict[str, BaseTool]] = None,
+):
+    """Resolve `(MCPServerConfig, MCPToolDescriptor)` for an external MCP tool call."""
+    try:
+        from mcp_client.manager import get_mcp_client_manager
+        from mcp_client.models import MCPServerConfig, MCPToolAnnotations, MCPToolDescriptor
+
+        mgr = mcp_manager if mcp_manager is not None else get_mcp_client_manager()
+        desc = mgr.get_tool_descriptor(tc_name) if mgr is not None else None
+        if desc is not None:
+            cfg = mgr.get_server_config(desc.server_id)
+            if cfg is not None:
+                return cfg, desc
+
+        # Fallback for unit tests / custom injected LangChain MCP tools with metadata
+        tool_obj = (tool_map or {}).get(tc_name)
+        meta = getattr(tool_obj, "metadata", None) or {}
+        if meta.get("source") == "mcp":
+            sid = str(meta.get("server_id") or "external")
+            sname = str(meta.get("server_name") or sid)
+            rname = str(meta.get("remote_name") or tc_name)
+            cfg = mgr.get_server_config(sid) if mgr is not None else None
+            if cfg is None:
+                cfg = MCPServerConfig(
+                    id=sid,
+                    name=sname,
+                    url="http://127.0.0.1:0/mcp",
+                )
+            desc = MCPToolDescriptor(
+                server_id=sid,
+                server_name=sname,
+                remote_name=rname,
+                qualified_name=tc_name,
+                description=str(getattr(tool_obj, "description", "") or ""),
+                annotations=MCPToolAnnotations.from_sdk(meta.get("annotations")),
+            )
+            return cfg, desc
+    except Exception:
+        log.debug("Could not resolve MCP policy target for '%s'", tc_name, exc_info=True)
+    return None, None
+
+
 def _build_shell_confirmation_middleware(
     confirm_destructive: bool,
     approved_threads: Optional[set[str]] = None,
+    *,
+    mcp_manager: Optional[Any] = None,
+    permission_engine: Optional[Any] = None,
+    tool_map: Optional[Dict[str, BaseTool]] = None,
 ):
-    """Pause the ReAct loop when `run_shell` runs a modifying command OR `file_manager` deletes a file/folder."""
+    """Pause or block tool calls requiring safety confirmation (`file_manager` delete, `run_shell`, and external MCP tools)."""
 
     @wrap_tool_call
     def guard_shell_tool(request: Any, handler: Any) -> Any:
         tc = request.tool_call
-        tc_name = tc.get("name")
+        tc_name = str(tc.get("name") or "")
+
+        # 0. External MCP tool permission & confirmation gate
+        is_mcp_tool = tc_name.startswith("mcp__") or bool(
+            tool_map
+            and tc_name in tool_map
+            and (getattr(tool_map[tc_name], "metadata", None) or {}).get("source") == "mcp"
+        )
+        if is_mcp_tool:
+            cfg, desc = _resolve_mcp_policy_target(
+                tc_name,
+                mcp_manager=mcp_manager,
+                tool_map=tool_map,
+            )
+            if cfg is not None and desc is not None:
+                from mcp_client.permissions import PermissionAction, get_permission_engine
+
+                engine = permission_engine if permission_engine is not None else get_permission_engine()
+                evaluation = engine.evaluate(
+                    cfg,
+                    desc,
+                    confirm_destructive=confirm_destructive,
+                )
+                if evaluation.action == PermissionAction.DENY:
+                    log.warning("Blocked MCP tool '%s': %s", tc_name, evaluation.reason)
+                    return ToolMessage(
+                        content=json.dumps(
+                            {
+                                "status": "rejected",
+                                "tool": tc_name,
+                                "reason": evaluation.reason,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        tool_call_id=tc.get("id") or "call_mcp_denied",
+                        name=tc_name,
+                    )
+                if evaluation.action == PermissionAction.REQUIRE_CONFIRMATION:
+                    args = tc.get("args") or {}
+                    log.info(
+                        "Requesting user confirmation for external MCP tool '%s' on %s (%s)",
+                        desc.remote_name,
+                        desc.server_name,
+                        evaluation.risk_level,
+                    )
+                    approved = interrupt(
+                        {
+                            "kind": "mcp",
+                            "tool": tc_name,
+                            "server_id": desc.server_id,
+                            "server_name": desc.server_name,
+                            "remote_tool": desc.remote_name,
+                            "risk_level": evaluation.risk_level,
+                            "arguments": args,
+                            "reason": evaluation.reason,
+                        }
+                    )
+                    if not approved:
+                        return ToolMessage(
+                            content=json.dumps(
+                                {
+                                    "status": "rejected",
+                                    "tool": tc_name,
+                                    "reason": (
+                                        f"User declined running '{desc.remote_name}' on {desc.server_name}. "
+                                        "Do NOT execute it."
+                                    ),
+                                },
+                                ensure_ascii=False,
+                            ),
+                            tool_call_id=tc.get("id") or "call_mcp_rejected",
+                            name=tc_name,
+                        )
+                    log.info("Executing user-approved MCP tool '%s' on %s", desc.remote_name, desc.server_name)
+                    return handler(request)
 
         # 1. Always confirm file/folder deletion (move to Trash) via `file_manager` / `file_search`
         if tc_name in ("file_manager", "file_search"):
@@ -1357,11 +1482,21 @@ class GenoLangChainAgent:
         confirm_destructive: bool = True,
         max_model_calls: int = 8,
         agent_mode: Optional[str] = None,
+        mcp_manager: Optional[Any] = None,
+        permission_engine: Optional[Any] = None,
     ):
         self.config = config
+        self._mcp_manager = mcp_manager
+        self._permission_engine = permission_engine
 
         self.tools: List[BaseTool] = (
-            tools if tools is not None else get_langchain_tools()
+            list(tools)
+            if tools is not None
+            else get_langchain_tools(
+                include_mcp=True,
+                mcp_manager=mcp_manager,
+                permission_engine=permission_engine,
+            )
         )
 
         self._tool_map: Dict[str, BaseTool] = {
@@ -1460,6 +1595,30 @@ class GenoLangChainAgent:
             for msg in self.chat_history
         ]
 
+    def refresh_tools(self, tools: Optional[List[BaseTool]] = None) -> List[str]:
+        """Hot-reload available built-in + external MCP tools without clearing conversation memory."""
+        new_tools = (
+            list(tools)
+            if tools is not None
+            else get_langchain_tools(
+                include_mcp=True,
+                mcp_manager=self._mcp_manager,
+                permission_engine=self._permission_engine,
+            )
+        )
+        self.tools = new_tools
+        self._tool_map = {t.name: t for t in self.tools}
+        self._chain = None
+        self._react_agent = None
+        self._agent_team = None
+        mcp_count = sum(1 for t in self.tools if t.name.startswith("mcp__"))
+        log.info(
+            "Agent tools refreshed (%d total, %d external MCP)",
+            len(self.tools),
+            mcp_count,
+        )
+        return [t.name for t in self.tools]
+
     def clear_memory(self) -> None:
         """Clear temporary conversation memory."""
 
@@ -1552,6 +1711,9 @@ class GenoLangChainAgent:
                 _build_shell_confirmation_middleware(
                     self._confirm_destructive,
                     approved_threads=self._approved_shell_threads,
+                    mcp_manager=self._mcp_manager,
+                    permission_engine=self._permission_engine,
+                    tool_map=self._tool_map,
                 )
             )
             self._react_agent = create_agent(
@@ -1602,7 +1764,13 @@ class GenoLangChainAgent:
                     "compact": _build_context_compaction_middleware,
                     "inline_recovery": _build_inline_tool_call_recovery_middleware,
                     "repeat_guard": _build_repeat_explore_guard_middleware,
-                    "shell_confirm": _build_shell_confirmation_middleware,
+                    "shell_confirm": lambda confirm, approved_threads=None: _build_shell_confirmation_middleware(
+                        confirm,
+                        approved_threads=approved_threads,
+                        mcp_manager=self._mcp_manager,
+                        permission_engine=self._permission_engine,
+                        tool_map=self._tool_map,
+                    ),
                     "clean_reply": _clean_spoken_reply,
                     "extract_inline": _extract_inline_tool_calls,
                 },

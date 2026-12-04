@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from langchain_core.tools import BaseTool, tool
 
@@ -212,36 +212,184 @@ def resolve_tool_alias(name: str) -> str:
     return _TOOL_NAME_ALIASES.get(key, key)
 
 
-def get_parent_tool_catalog() -> str:
+def get_mcp_langchain_tools(
+    *,
+    mcp_manager: Optional[Any] = None,
+    permission_engine: Optional[Any] = None,
+) -> List[BaseTool]:
+    """Return adapted LangChain tools from all currently connected external MCP servers."""
+    try:
+        from mcp_client.manager import get_mcp_client_manager
+        from mcp_client.tool_adapter import build_langchain_tools_for_manager
+
+        mgr = mcp_manager if mcp_manager is not None else get_mcp_client_manager()
+        tools, _descs, _docs = build_langchain_tools_for_manager(
+            mgr,
+            permission_engine=permission_engine,
+        )
+        return tools
+    except Exception:
+        return []
+
+
+def get_mcp_tool_docs(
+    *,
+    mcp_manager: Optional[Any] = None,
+    permission_engine: Optional[Any] = None,
+) -> Dict[str, str]:
+    """Return on-demand parameter documentation for currently connected external MCP tools."""
+    try:
+        from mcp_client.manager import get_mcp_client_manager
+        from mcp_client.tool_adapter import build_langchain_tools_for_manager
+
+        mgr = mcp_manager if mcp_manager is not None else get_mcp_client_manager()
+        _tools, _descs, docs = build_langchain_tools_for_manager(
+            mgr,
+            permission_engine=permission_engine,
+        )
+        return docs
+    except Exception:
+        return {}
+
+
+def _format_extra_tool_doc(tool_obj: BaseTool) -> str:
+    """Synthesize concise parameter documentation from a LangChain tool's metadata & args_schema."""
+    meta = getattr(tool_obj, "metadata", None) or {}
+    srv = meta.get("server_name") or meta.get("server_id") or "MCP"
+    remote = meta.get("remote_name") or tool_obj.name
+    risk = meta.get("risk_level") or ""
+    risk_tag = f" · {risk}" if risk else ""
+    lines = [f"{tool_obj.name} (External MCP: {srv} · remote '{remote}'{risk_tag})"]
+    if tool_obj.description:
+        lines.append(tool_obj.description)
+    args_schema = getattr(tool_obj, "args_schema", None)
+    if args_schema is not None and hasattr(args_schema, "model_json_schema"):
+        try:
+            schema = args_schema.model_json_schema()
+            props = schema.get("properties") or {}
+            req = set(schema.get("required") or [])
+            if props:
+                parts: List[str] = []
+                for pname, pspec in props.items():
+                    if not isinstance(pspec, dict):
+                        continue
+                    ptype = pspec.get("type") or "any"
+                    req_tag = "required" if pname in req else "optional"
+                    pdesc = str(pspec.get("description") or "").strip()
+                    item = f"{pname} ({ptype}, {req_tag})"
+                    if pdesc:
+                        item = f"{item}: {pdesc[:90]}"
+                    parts.append(item)
+                if parts:
+                    lines.append("Params: " + "; ".join(parts))
+        except Exception:
+            pass
+    return "\n".join(lines)
+
+
+def get_parent_tool_catalog(
+    extra_tools: Optional[Sequence[BaseTool]] = None,
+    *,
+    include_mcp: bool = True,
+) -> str:
     """Return a concise 1-line-per-tool catalog for the Parent Orchestrator (low token cost)."""
-    return "\n".join(f"- {name}: {desc}" for name, desc in _PARENT_TOOL_CATALOG.items())
+    lines = [f"- {name}: {desc}" for name, desc in _PARENT_TOOL_CATALOG.items()]
+    seen = set(_PARENT_TOOL_CATALOG.keys()) | {"tool_help"}
+
+    candidates: List[BaseTool] = []
+    if extra_tools is not None:
+        candidates = list(extra_tools)
+    elif include_mcp:
+        candidates = get_mcp_langchain_tools()
+
+    for t in candidates:
+        tname = getattr(t, "name", "")
+        if not tname or tname in seen:
+            continue
+        seen.add(tname)
+        desc = (getattr(t, "description", "") or "").strip()
+        if len(desc) > 120:
+            desc = desc[:119].rstrip() + "…"
+        lines.append(f"- {tname}: {desc or 'External MCP tool'}")
+    return "\n".join(lines)
 
 
-def get_tool_docs_for(tool_names: Any) -> str:
+def get_tool_docs_for(
+    tool_names: Any,
+    *,
+    extra_docs: Optional[Dict[str, str]] = None,
+    extra_tools: Optional[Sequence[BaseTool]] = None,
+) -> str:
     """Return full parameter documentation ONLY for the requested tool names (auto-injected into Sub-Agents)."""
     blocks: List[str] = []
     seen: set[str] = set()
+    extra_tool_map: Dict[str, BaseTool] = {
+        t.name: t for t in (extra_tools or []) if getattr(t, "name", "")
+    }
+    mcp_docs_cache: Optional[Dict[str, str]] = None
+
     for raw in tool_names or []:
-        canonical = resolve_tool_alias(str(raw))
-        if canonical in seen or canonical not in _TOOL_DOCS:
+        raw_str = str(raw or "").strip()
+        if not raw_str:
             continue
-        seen.add(canonical)
-        blocks.append(_TOOL_DOCS[canonical])
+        canonical = resolve_tool_alias(raw_str)
+        if canonical in _TOOL_DOCS:
+            if canonical not in seen:
+                seen.add(canonical)
+                blocks.append(_TOOL_DOCS[canonical])
+            continue
+
+        # Check external / MCP docs (preserve original case first, then lowercase)
+        key_match = raw_str if raw_str not in seen else None
+        if key_match is None:
+            continue
+
+        if extra_docs and raw_str in extra_docs:
+            seen.add(raw_str)
+            blocks.append(extra_docs[raw_str])
+            continue
+
+        if raw_str.startswith("mcp__") or raw_str in extra_tool_map:
+            if mcp_docs_cache is None:
+                mcp_docs_cache = get_mcp_tool_docs()
+            if raw_str in mcp_docs_cache:
+                seen.add(raw_str)
+                blocks.append(mcp_docs_cache[raw_str])
+                continue
+            if raw_str in extra_tool_map:
+                seen.add(raw_str)
+                blocks.append(_format_extra_tool_doc(extra_tool_map[raw_str]))
+                continue
+
     return "\n\n".join(blocks)
 
 
 def get_tool_help(tool_name: str = "") -> str:
     """Return full documentation for one tool, or list all tool names if omitted."""
-    key = (tool_name or "").strip().lower()
+    mcp_docs = get_mcp_tool_docs()
+    all_docs: Dict[str, str] = {**_TOOL_DOCS, **mcp_docs}
+
+    raw = (tool_name or "").strip()
+    key = raw.lower()
     if not key:
+<<<<<<< HEAD
         return "Available tools: " + ", ".join(_TOOL_DOCS.keys())
     resolved = resolve_tool_alias(key)
     if resolved in _TOOL_DOCS:
         return _TOOL_DOCS[resolved]
     for name, doc in _TOOL_DOCS.items():
         if key in name or name in key:
+=======
+        return "Available tools: " + ", ".join(all_docs.keys())
+    if raw in all_docs:
+        return all_docs[raw]
+    if key in all_docs:
+        return all_docs[key]
+    for name, doc in all_docs.items():
+        if key == name.lower() or key in name.lower() or name.lower() in key:
+>>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
             return doc
-    return f"Unknown tool '{tool_name}'. Available tools: {', '.join(_TOOL_DOCS.keys())}"
+    return f"Unknown tool '{tool_name}'. Available tools: {', '.join(all_docs.keys())}"
 
 
 _SHELL_CONFIRMED: ContextVar[bool] = ContextVar("_SHELL_CONFIRMED", default=False)
@@ -369,10 +517,21 @@ clipboard_tool = system_settings_tool
 clipboard_manager_tool = system_settings_tool
 
 
+<<<<<<< HEAD
 def get_langchain_tools() -> List[BaseTool]:
     """Return the lean, consolidated list of LangChain tools available to the Geno agent."""
     return [
         browser_tool,
+=======
+def get_langchain_tools(
+    *,
+    include_mcp: bool = True,
+    mcp_manager: Optional[Any] = None,
+    permission_engine: Optional[Any] = None,
+) -> List[BaseTool]:
+    """Return built-in GENO LangChain tools plus any connected external MCP tools."""
+    builtin_tools: List[BaseTool] = [
+>>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
         desktop_app_tool,
         screen_gui_tool,
         vision_ocr_tool,
@@ -385,10 +544,30 @@ def get_langchain_tools() -> List[BaseTool]:
         run_shell_tool,
         tool_help_tool,
     ]
+    if not include_mcp:
+        return builtin_tools
+
+    builtin_names = {t.name for t in builtin_tools}
+    mcp_tools = [
+        t
+        for t in get_mcp_langchain_tools(
+            mcp_manager=mcp_manager,
+            permission_engine=permission_engine,
+        )
+        if t.name not in builtin_names
+    ]
+    return builtin_tools + mcp_tools
 
 
 def tool_call_to_intent_parts(tool_name: str, tool_args: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     """Convert a LangChain tool call (name, args) into a Geno (intent_name, entities) pair."""
-    intent_name = TOOL_TO_INTENT.get(tool_name, tool_name)
+    if tool_name and tool_name.startswith("mcp__"):
+        parts = tool_name.split("__", 2)
+        if len(parts) == 3:
+            intent_name = f"mcp.{parts[1]}.{parts[2]}"
+        else:
+            intent_name = f"mcp.{tool_name}"
+    else:
+        intent_name = TOOL_TO_INTENT.get(tool_name, tool_name)
     entities = dict(tool_args or {})
     return intent_name, entities

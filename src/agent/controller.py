@@ -168,13 +168,24 @@ class GenoController:
             self._pending_interrupt = payload
 
             tool_name_int = str(payload.get("tool") or "").strip().lower()
+            kind_int = str(payload.get("kind") or "").strip().lower()
             action_int = str(payload.get("action") or "").strip().lower()
             target_path = str(payload.get("path") or "").strip()
             script = payload.get("script") or payload.get("value") or ""
             reason = payload.get("reason") or "modifying system state"
 
             is_ar = (self.current_language or "ar").lower().startswith("ar")
-            if tool_name_int in ("file_manager", "file_search") and action_int == "delete":
+            if kind_int == "mcp" or tool_name_int.startswith("mcp__"):
+                server_name = str(payload.get("server_name") or payload.get("server_id") or "external app").strip()
+                remote_tool = str(payload.get("remote_tool") or tool_name_int).strip()
+                friendly_action = remote_tool.replace("_", " ").replace("-", " ").strip() or "this action"
+                question = (
+                    f"هَلْ أَنْتَ مُتَأَكِّدٌ أَنَّكَ تُرِيدُ تَنْفِيذَ {friendly_action} عَلَى {server_name}؟ قُلْ نَعَمْ لِلتَّأْكِيدِ أَوْ لَا لِلْإِلْغَاءِ"
+                    if is_ar
+                    else f"Are you sure you want to run {friendly_action} on {server_name}? Say yes to confirm or no to cancel."
+                )
+                log.info("awaiting confirmation for external MCP action: %s on %s", remote_tool, server_name)
+            elif tool_name_int in ("file_manager", "file_search") and action_int == "delete":
                 short_name = os.path.basename(target_path.rstrip("/\\")) or target_path or "this item"
                 question = (
                     f"هَلْ أَنْتَ مُتَأَكِّدٌ أَنَّكَ تُرِيدُ نَقْلَ {short_name} إِلَى سَلَّةِ الْمَحْذُوفَاتِ؟ قُلْ نَعَمْ لِلتَّأْكِيدِ أَوْ لَا لِلْإِلْغَاءِ"
@@ -560,13 +571,19 @@ class GenoController:
                 self._reset()
                 return
 
-            pending_script = (self._pending_interrupt or {}).get("script", "")
+            pending = self._pending_interrupt or {}
+            if str(pending.get("kind") or "").lower() == "mcp":
+                srv_name = str(pending.get("server_name") or "external app")
+                rem_action = str(pending.get("remote_tool") or "action").replace("_", " ")
+                pending_desc = f"Pending external action '{rem_action}' on {srv_name}."
+            else:
+                pending_desc = f"Pending shell command: {pending.get('script', '')}."
             response = self._llm_response(
                 tool_name="confirmation",
                 tool_result=(
-                    f"Pending shell command: {pending_script}. "
+                    f"{pending_desc} "
                     f"The user replied '{text}', which was unclear. "
-                    "Briefly ask them to answer yes or no to run this command. "
+                    "Briefly ask them to answer yes or no to proceed. "
                     "Do not execute any action or invent new details."
                 ),
             )
@@ -617,13 +634,19 @@ class GenoController:
 
         else:
 
-            pending_script = (self._pending_interrupt or {}).get("script", "")
+            pending = self._pending_interrupt or {}
+            if str(pending.get("kind") or "").lower() == "mcp":
+                srv_name = str(pending.get("server_name") or "external app")
+                rem_action = str(pending.get("remote_tool") or "action").replace("_", " ")
+                pending_desc = f"Pending external action '{rem_action}' on {srv_name}."
+            else:
+                pending_desc = f"Pending shell command: {pending.get('script', '')}."
             response = self._llm_response(
                 tool_name="confirmation",
                 tool_result=(
-                    f"Pending shell command: {pending_script}. "
+                    f"{pending_desc} "
                     f"The user replied '{text}', which was unclear. "
-                    "Briefly ask them to answer yes or no to run this command. "
+                    "Briefly ask them to answer yes or no to proceed. "
                     "Do not execute any action or invent new details."
                 ),
             )

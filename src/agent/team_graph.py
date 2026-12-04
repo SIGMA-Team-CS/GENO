@@ -378,8 +378,41 @@ _PURE_CHAT_PAT = re.compile(
 )
 
 
+<<<<<<< HEAD
 def classify_route(user_text: str) -> str:
     """Direct Orchestrator-first routing for `Agent Team` mode.
+=======
+_KNOWN_MCP_APP_ALIASES: Dict[str, tuple[str, ...]] = {
+    "gmail": ("gmail", "email", "emails", "inbox", "جيميل", "الايميل", "الإيميل", "البريد", "رسائلي"),
+    "github": ("github", "pull request", "pull requests", "repo", "repository", "جيت هاب", "جيتهاب"),
+    "slack": ("slack", "سلاك"),
+    "figma": ("figma", "فيجما"),
+    "notion": ("notion", "نوشن"),
+    "calendar": ("google calendar", "calendar", "event", "events", "التقويم", "جوجل كالندر", "كالندر"),
+}
+
+
+def _matches_mcp_hints(user_text: str, mcp_hints: Optional[Sequence[str]]) -> bool:
+    """Return True if `user_text` references any connected external MCP server/app."""
+    if not user_text or not mcp_hints:
+        return False
+    low = user_text.lower()
+    for raw_hint in mcp_hints:
+        hint = str(raw_hint or "").strip().lower()
+        if len(hint) < 2:
+            continue
+        # Match ASCII tokens at word boundaries and non-ASCII (e.g. Arabic) substrings directly
+        if hint.isascii():
+            if re.search(rf"\b{re.escape(hint)}\b", low):
+                return True
+        elif hint in low:
+            return True
+    return False
+
+
+def classify_route(user_text: str, *, mcp_hints: Optional[Sequence[str]] = None) -> str:
+    """Zero-token deterministic triage for `Agent Team` mode.
+>>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
 
     Every non-empty user request goes directly to the Parent Orchestrator (`"parent"`),
     with ZERO hardcoded keyword/regex domain traps. The Orchestrator understands natural
@@ -388,6 +421,46 @@ def classify_route(user_text: str) -> str:
     """
     text = (user_text or "").strip()
     if not text:
+<<<<<<< HEAD
+=======
+        return "chat"
+
+    # Connected external MCP apps always route to Parent so it can delegate the exact `mcp__*` tools
+    if _matches_mcp_hints(text, mcp_hints):
+        return "parent"
+
+    domains: List[str] = []
+    if _SYSTEM_PAT.search(text):
+        domains.append("system")
+    if _BROWSER_PAT.search(text):
+        domains.append("browser")
+    if _DESKTOP_PAT.search(text):
+        domains.append("desktop")
+    if _INFO_PAT.search(text):
+        domains.append("info")
+
+    # 1. Pure conversational query (no action/device/browser/info tools needed)
+    if not domains:
+        if len(text) >= 180:
+            return "chat_120b"
+        return "chat"
+
+    # 2. Complex multi-step or cross-domain workflow -> 120B Parent orchestrates 20B sub-agents
+    if len(domains) >= 2:
+        # Exception: browser + web_search ("ابحث في كروم / يوتيوب") is purely browser_agent unless multi-step
+        if set(domains) == {"browser", "info"} and not _COMPLEX_CONNECTOR_PAT.search(text) and not _COMPLEX_WORKFLOW_PAT.search(text):
+            return "browser"
+        # Exception: pure local file/document lookup ("ابحثلي عن ملف geno" / "search for file ...")
+        # ONLY when NOT asking for live info (news/weather) or creating/saving files!
+        if (
+            set(domains) == {"desktop", "info"}
+            and not _COMPLEX_CONNECTOR_PAT.search(text)
+            and not _COMPLEX_WORKFLOW_PAT.search(text)
+            and _LOCAL_FILE_SEARCH_ONLY_PAT.search(text)
+            and not _LIVE_OR_CREATE_PAT.search(text)
+        ):
+            return "desktop"
+>>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
         return "parent"
     return "parent"
 
@@ -854,9 +927,16 @@ class GenoAgentTeam:
         middleware.append(self._mw["compact"]())
         middleware.append(self._mw["inline_recovery"](tool_names))
         middleware.append(self._mw["repeat_guard"]())
+<<<<<<< HEAD
         if tool_names & {"browser", "web_search"}:
             middleware.append(self._build_verified_domain_guard())
         if tool_names & {"run_shell", "run_shell_script", "file_manager", "file_search", "system_power"}:
+=======
+        if (
+            tool_names & {"run_shell", "run_shell_script", "file_manager", "file_search"}
+            or any(n.startswith("mcp__") for n in tool_names)
+        ):
+>>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
             middleware.append(
                 self._mw["shell_confirm"](
                     self._confirm_destructive,
@@ -864,7 +944,7 @@ class GenoAgentTeam:
                 )
             )
 
-        docs_block = get_tool_docs_for(tool_names_tuple)
+        docs_block = get_tool_docs_for(tool_names_tuple, extra_tools=spec_tools)
         sys_prompt = (
             "You are a focused GENO Specialist Sub-Agent on Linux. "
             "Complete the ENTIRE assigned subtask using ONLY your assigned tool(s) below — do NOT stop after only opening or exploring a page! "
@@ -909,9 +989,18 @@ class GenoAgentTeam:
         elif isinstance(tools, (list, tuple, set)):
             raw_list = [str(x) for x in tools]
 
+        lower_tool_map = {k.lower(): k for k in self._tool_map}
         resolved: List[str] = []
         for item in raw_list:
-            canon = resolve_tool_alias(item)
+            raw_item = str(item or "").strip()
+            if not raw_item:
+                continue
+            if raw_item in self._tool_map:
+                canon = raw_item
+            elif raw_item.lower() in lower_tool_map:
+                canon = lower_tool_map[raw_item.lower()]
+            else:
+                canon = resolve_tool_alias(raw_item)
             if canon in self._tool_map and canon not in resolved:
                 resolved.append(canon)
         return tuple(resolved[:4])
@@ -1027,6 +1116,75 @@ class GenoAgentTeam:
         wanted = tuple(n for n in SPECIALIST_TOOL_NAMES.get(domain, ()) if n != "tool_help")
         return self._run_scoped_subagent(task, wanted)
 
+    def _extract_mcp_hints(self) -> tuple[str, ...]:
+        """Collect connected external MCP server names/ids & known bilingual aliases for routing."""
+        hints: List[str] = []
+        seen: set[str] = set()
+
+        def _add(val: str) -> None:
+            clean = (val or "").strip().lower()
+            if len(clean) >= 2 and clean not in seen:
+                seen.add(clean)
+                hints.append(clean)
+
+        for tname, tobj in self._tool_map.items():
+            meta = getattr(tobj, "metadata", None) or {}
+            if not (tname.startswith("mcp__") or meta.get("source") == "mcp"):
+                continue
+            sid = str(meta.get("server_id") or "").strip().lower()
+            sname = str(meta.get("server_name") or "").strip().lower()
+            if not sid and tname.startswith("mcp__"):
+                parts = tname.split("__", 2)
+                if len(parts) >= 2:
+                    sid = parts[1].lower()
+            for token in (sid, sname):
+                if not token:
+                    continue
+                _add(token)
+                for piece in re.split(r"[\s_\-]+", token):
+                    if len(piece) >= 3 and piece not in ("mcp", "server", "local", "remote", "custom"):
+                        _add(piece)
+                for app_key, aliases in _KNOWN_MCP_APP_ALIASES.items():
+                    if app_key == token or app_key in token:
+                        for alias in aliases:
+                            _add(alias)
+        return tuple(hints)
+
+    def _build_parent_supervisor_prompt(self) -> str:
+        """Build Parent Supervisor prompt dynamically including any connected external MCP tools."""
+        dynamic_catalog = get_parent_tool_catalog(extra_tools=list(self._tool_map.values()))
+        has_mcp = any(
+            k.startswith("mcp__") or (getattr(v, "metadata", None) or {}).get("source") == "mcp"
+            for k, v in self._tool_map.items()
+        )
+        mcp_rule = (
+            "\n6. For connected external apps listed with `mcp__*` tools above (e.g. Gmail, GitHub, Slack, Figma, Notion, Calendar), "
+            "ALWAYS delegate the matching `mcp__*` tool(s) directly instead of opening a browser."
+            if has_mcp
+            else ""
+        )
+        return (
+            "You are GENO's Parent Orchestrator (Supervisor) on Linux.\n"
+            "You have ONE delegation tool: `delegate_subagent(task, tools)`.\n"
+            "Pick ONLY the 1-3 exact tool names needed for each subtask from this catalog — "
+            "the system automatically equips the Sub-Agent with ONLY those tools plus their full parameter documentation!\n\n"
+            "Available Tools:\n"
+            + dynamic_catalog
+            + "\n\nRules:\n"
+            "1. Pass a clear, concrete `task` (exact URLs, names, panel names, values) AND the minimal `tools` list (1-3 tool names). NEVER pass a bare tool name as `task`.\n"
+            "   For ALL local file/folder tasks (creating folders, creating/writing/appending/reading files, listing, moving, copying, deleting, or fuzzy searching), use `tools=['file_manager']` (or `['web_search', 'file_manager']` to fetch info and save to files) — NEVER use `run_shell` for simple file/folder tasks!\n"
+            "2. For YouTube search+play, give the direct URL `https://www.youtube.com/results?search_query=<query>` with `tools=['chrome_browser']` (add `'screen_gui'` only if DOM fails).\n"
+            "3. When the user says 'الإعدادات' or 'Settings' WITHOUT explicitly naming Chrome/Firefox/browser, ALWAYS mean Ubuntu GNOME System Settings (`gnome-control-center`) — NEVER Chrome (`chrome://settings`) or Google websites! "
+            "Use `tools=['desktop_app', 'screen_gui']` and instruct `desktop_app(action='open', app_name='gnome-control-center', text_data='system')` (Region & Language is inside 'system'). "
+            "If the user says 'تغيير اللغة العربي / للعربي / إلى العربية', the target language is ARABIC (switch TO Arabic). "
+            "Note: On Ubuntu GNOME, to actually change 'Your Account -> Language' via shell (if UI clicking fails), use `gdbus call --system --dest org.freedesktop.Accounts --object-path /org/freedesktop/Accounts/User$(id -u) --method org.freedesktop.Accounts.User.SetLanguage <locale>` (pick an installed locale from `locale -a`, e.g. `ar_EG.UTF-8` or `en_US.UTF-8`) — `localectl` alone does NOT change Your Account language!\n"
+            "4. Keep delegations concise (1-2 focused sub-agent calls max per turn). Check the `[Executed: ...]` trace returned by each sub-agent: if it stopped early, delegate the remaining step(s) with adjusted instructions — NEVER repeat the exact same failed delegation or jump to Chrome for local system settings.\n"
+            "5. Synthesize the final answer based ONLY on actual executed tool results."
+            + mcp_rule
+            + " "
+            + _SPOKEN_STYLE_RULE
+        )
+
     def _build_parent_agent(self) -> Any:
         if self._parent_agent is not None:
             return self._parent_agent
@@ -1063,7 +1221,7 @@ class GenoAgentTeam:
         self._parent_agent = create_agent(
             model=self.parent_model,
             tools=delegation_tools,
-            system_prompt=PARENT_SUPERVISOR_PROMPT,
+            system_prompt=self._build_parent_supervisor_prompt(),
             middleware=middleware,
         )
         return self._parent_agent
@@ -1078,9 +1236,58 @@ class GenoAgentTeam:
         all_tool_names = set(self._tool_map.keys())
 
         def auto_router_node(state: TeamGraphState) -> Dict[str, Any]:
+<<<<<<< HEAD
             # Always route straight to the Parent Orchestrator — NO hardcoded keyword/regex traps.
             # The Orchestrator plans, delegates to Scoped Sub-Agents when tools are needed,
             # or replies directly for pure conversation.
+=======
+            user_text = state.get("user_text", "")
+            tid = state.get("thread_id", "")
+            route = classify_route(user_text, mcp_hints=self._extract_mcp_hints())
+            prev_msgs = list(state.get("messages") or [])[-6:-1]
+
+            with self._state_lock:
+                snap = dict(self._session_state.get(tid) or {})
+            has_recent_state = bool(snap) and (time.monotonic() - float(snap.get("updated_at") or 0.0)) <= 300.0
+
+            # If user is correcting a previous tool turn (e.g. "أنا ذكرت أسامة الزيرو وليس أسامة البيرو"
+            # or "أنت حاليا شغلت ... أنا أريد ..."), NEVER trap in `chat` or `info` — continue the last tool route!
+            if has_recent_state and route in ("chat", "chat_120b", "info") and _CORRECTION_FOLLOWUP_PAT.search(user_text or ""):
+                last_r = str(snap.get("last_route") or "")
+                if snap.get("active_browser"):
+                    route = "parent" if last_r == "parent" else "browser"
+                elif last_r in ("browser", "desktop", "system", "parent"):
+                    route = last_r
+                else:
+                    route = "parent"
+
+            # If user is accepting or following up on an action GENO just offered/failed
+            # (e.g. "استخدم التحكم البصري" / "آه جربها" / "yes do it"), never trap in `chat`!
+            if route == "chat" and prev_msgs and _CHAT_FOLLOWUP_ACTION_PAT.search(user_text or ""):
+                last_prev = _msg_to_text(getattr(prev_msgs[-1], "content", ""))
+                if _PREV_OFFERED_TOOL_PAT.search(last_prev):
+                    route = "parent"
+            # If this looks like a retry/follow-up turn and recent context mentions another domain
+            # (e.g. previous turn/memory asked for live news + files), escalate to Parent (120B)
+            # so a single-domain specialist is never trapped without a needed tool like `web_search`.
+            if route in ("desktop", "browser", "system", "info") and _FOLLOWUP_RETRY_PAT.search(user_text or ""):
+                recent_blob = " ".join(
+                    _msg_to_text(getattr(m, "content", ""))
+                    for m in prev_msgs
+                )
+                if recent_blob:
+                    ctx_domains = set()
+                    if _SYSTEM_PAT.search(recent_blob):
+                        ctx_domains.add("system")
+                    if _BROWSER_PAT.search(recent_blob):
+                        ctx_domains.add("browser")
+                    if _DESKTOP_PAT.search(recent_blob):
+                        ctx_domains.add("desktop")
+                    if _INFO_PAT.search(recent_blob):
+                        ctx_domains.add("info")
+                    if ctx_domains - {route}:
+                        route = "parent"
+>>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
             log.info(
                 "Agent Team -> parent Orchestrator (Parent=%s | Sub=%s)",
                 self.parent_model_name,
