@@ -46,10 +46,24 @@ from mcp_client.oauth import (
     OAuthInteractionRequiredError,
     build_oauth_provider,
 )
+from mcp_client.permissions import (
+    MCPPermissionEngine,
+    PermissionAction,
+    PermissionEvaluation,
+    classify_tool_risk,
+    get_permission_engine,
+)
 from mcp_client.session import (
     MCPServerConnection,
     make_qualified_tool_name,
     probe_mcp_server_once,
+)
+from mcp_client.tool_adapter import (
+    build_langchain_tool,
+    build_langchain_tools_for_manager,
+    format_mcp_parent_catalog,
+    format_mcp_tool_doc,
+    json_schema_to_pydantic_model,
 )
 
 __all__ = [
@@ -62,6 +76,7 @@ __all__ = [
     "MCPClientManager",
     "MCPConfigStore",
     "MCPCredentialStore",
+    "MCPPermissionEngine",
     "MCPServerConfig",
     "MCPServerConnection",
     "MCPServerStatus",
@@ -69,16 +84,25 @@ __all__ = [
     "MCPToolCallResult",
     "MCPToolDescriptor",
     "OAuthInteractionRequiredError",
+    "PermissionAction",
+    "PermissionEvaluation",
     "PermissionMode",
     "TransportType",
+    "build_langchain_tool",
+    "build_langchain_tools_for_manager",
     "build_oauth_provider",
+    "classify_tool_risk",
     "derive_mcp_name",
+    "format_mcp_parent_catalog",
+    "format_mcp_tool_doc",
     "get_config_store",
     "get_credential_store",
     "get_mcp_client_manager",
+    "get_permission_engine",
     "is_sensitive_key_name",
     "is_valid_mcp_url",
     "is_valid_server_id",
+    "json_schema_to_pydantic_model",
     "make_qualified_tool_name",
     "probe_mcp_server_once",
     "redact_secrets",
