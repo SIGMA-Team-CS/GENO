@@ -196,6 +196,11 @@ def _mcp_client_account(server_id: str) -> str:
     return f"mcp_client::{clean}"
 
 
+def _mcp_client_bundle_account(server_id: str) -> str:
+    clean = (server_id or "").strip().lower()
+    return f"mcp_client_bundle::{clean}"
+
+
 def get_mcp_client_secret(server_id: str) -> str:
     """Read an external MCP server API key / OAuth token from OS Keyring."""
     if not server_id or not is_keyring_available():
@@ -220,14 +225,72 @@ def set_mcp_client_secret(server_id: str, secret: str) -> bool:
         if clean:
             keyring.set_password(SERVICE_NAME, _mcp_client_account(server_id), clean)
         else:
-            delete_mcp_client_secret(server_id)
+            from keyring.errors import PasswordDeleteError
+
+            try:
+                keyring.delete_password(SERVICE_NAME, _mcp_client_account(server_id))
+            except PasswordDeleteError:
+                pass
         return True
     except Exception:
         return False
 
 
+def get_mcp_client_secret_bundle(server_id: str) -> dict:
+    """Read a structured secret bundle (OAuth tokens, headers, env vars) from OS Keyring."""
+    if not server_id or not is_keyring_available():
+        return {}
+    try:
+        import keyring
+
+        raw = keyring.get_password(SERVICE_NAME, _mcp_client_bundle_account(server_id))
+        if not raw:
+            return {}
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception as exc:
+        log.debug("Keyring MCP secret bundle read failed for %s: %s", server_id, exc)
+        return {}
+
+
+def set_mcp_client_secret_bundle(server_id: str, bundle: dict) -> bool:
+    """Store (or delete if empty) a structured MCP secret bundle strictly in OS Keyring."""
+    if not server_id or not is_keyring_available():
+        return False
+    if not isinstance(bundle, dict):
+        return False
+    try:
+        import keyring
+
+        if not bundle:
+            delete_mcp_client_secret_bundle(server_id)
+            return True
+        payload = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"))
+        keyring.set_password(SERVICE_NAME, _mcp_client_bundle_account(server_id), payload)
+        return True
+    except Exception as exc:
+        log.debug("Keyring MCP secret bundle write failed for %s: %s", server_id, exc)
+        return False
+
+
+def delete_mcp_client_secret_bundle(server_id: str) -> None:
+    """Delete an external MCP server secret bundle from OS Keyring (no-op if absent)."""
+    if not server_id or not is_keyring_available():
+        return
+    try:
+        import keyring
+        from keyring.errors import PasswordDeleteError
+
+        try:
+            keyring.delete_password(SERVICE_NAME, _mcp_client_bundle_account(server_id))
+        except PasswordDeleteError:
+            pass
+    except Exception:
+        pass
+
+
 def delete_mcp_client_secret(server_id: str) -> None:
-    """Delete an external MCP server secret from OS Keyring (no-op if absent)."""
+    """Delete all external MCP server secrets (API key & structured bundle) from OS Keyring."""
     if not server_id or not is_keyring_available():
         return
     try:
@@ -240,6 +303,7 @@ def delete_mcp_client_secret(server_id: str) -> None:
             pass
     except Exception:
         pass
+    delete_mcp_client_secret_bundle(server_id)
 
 
 def get_auth_token() -> str:

@@ -268,6 +268,12 @@ SYSTEM_PREFERENCE_SPECS: dict[str, SystemPreferenceSpec] = {
         default="geno_mcp_7f3a91c2d84e5b06",
         description="Local MCP server API key.",
     ),
+    "mcp_client_servers": SystemPreferenceSpec(
+        key="mcp_client_servers",
+        kind="str",
+        default="[]",
+        description="JSON array of configured external MCP client servers (non-secret metadata only).",
+    ),
     "name": SystemPreferenceSpec(
         key="name",
         kind="str",

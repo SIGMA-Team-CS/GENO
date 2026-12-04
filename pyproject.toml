@@ -46,6 +46,10 @@ agent = [
     "numpy>=1.26.0",
     "cryptography>=42.0.0",
     "keyring>=24.0.0",
+    "mcp>=1.9.0",
+]
+mcp = [
+    "mcp>=1.9.0",
 ]
 voice = [
     "groq>=1.0.0",
@@ -58,7 +62,7 @@ voice = [
     "webrtcvad-wheels>=2.0.14",
 ]
 all = [
-    "geno[gui,ui,agent,voice]",
+    "geno[gui,ui,agent,voice,mcp]",
 ]
 
 [project.scripts]
@@ -90,6 +94,7 @@ include = [
     "audio*",
     "database*",
     "gui*",
+    "mcp_client*",
     "nlu*",
     "safety*",
     "tools*",
