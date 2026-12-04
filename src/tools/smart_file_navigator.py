@@ -405,6 +405,68 @@ def _is_protected_delete_target(target: Path) -> bool:
     return False
 
 
+def _move_to_trash(target: Path) -> Tuple[bool, str]:
+    """Move a file or folder to the Linux Desktop Trash (never permanently deletes).
+
+    1. Uses `gio trash` on GNOME/Ubuntu (handles `$HOME` and external mounts cleanly).
+    2. Falls back to Freedesktop.org Trash spec (`$XDG_DATA_HOME/Trash/{files,info}`
+       with valid `.trashinfo` metadata so File Manager Restore works everywhere).
+    """
+    import subprocess
+    import urllib.parse
+
+    resolved = target.resolve()
+    xdg_data_override = (os.environ.get("XDG_DATA_HOME") or "").strip()
+
+    # Prefer `gio trash` on normal desktop sessions unless XDG_DATA_HOME is overridden (e.g. isolated tests)
+    if not xdg_data_override and shutil.which("gio"):
+        try:
+            proc = subprocess.run(
+                ["gio", "trash", "--", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and not target.exists():
+                return True, "gio trash"
+        except Exception:
+            pass
+
+    # Freedesktop Trash specification fallback (~/.local/share/Trash)
+    trash_root = Path(xdg_data_override or (Path.home() / ".local" / "share")) / "Trash"
+    files_dir = trash_root / "files"
+    info_dir = trash_root / "info"
+    try:
+        files_dir.mkdir(parents=True, exist_ok=True)
+        info_dir.mkdir(parents=True, exist_ok=True)
+
+        base_name = target.name
+        candidate = base_name
+        counter = 1
+        while (files_dir / candidate).exists() or (info_dir / f"{candidate}.trashinfo").exists():
+            stem = target.stem if target.is_file() else base_name
+            suffix = target.suffix if target.is_file() else ""
+            candidate = f"{stem}_{counter}{suffix}"
+            counter += 1
+
+        dst_file = files_dir / candidate
+        info_file = info_dir / f"{candidate}.trashinfo"
+        del_date = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        encoded_path = urllib.parse.quote(str(resolved), safe="/")
+        info_content = f"[Trash Info]\nPath={encoded_path}\nDeletionDate={del_date}\n"
+
+        info_file.write_text(info_content, encoding="utf-8")
+        try:
+            shutil.move(str(target), str(dst_file))
+        except Exception:
+            info_file.unlink(missing_ok=True)
+            raise
+        return True, str(dst_file)
+    except OSError as exc:
+        return False, str(exc)
+
+
 # Public GENO tool entrypoint for full local File & Folder Management (search, list, create, read, write, move, copy, delete).
 def file_manager(
     action: str = "search",
@@ -583,20 +645,18 @@ def file_manager(
         except OSError as exc:
             return f"Error: Could not copy '{src}' to '{dst}': {exc}"
 
-    if act in ("delete", "remove", "rm", "del"):
+    if act in ("delete", "remove", "rm", "del", "trash"):
         target = _resolve_user_path(path)
         if target is None or not target.exists():
             return f"Error: Path '{path}' does not exist."
         if _is_protected_delete_target(target):
             return f"Error: Refusing to delete protected directory '{target}'."
-        try:
-            if target.is_dir() and not target.is_symlink():
-                shutil.rmtree(target)
-                return f"Deleted folder: {target}"
-            target.unlink()
-            return f"Deleted file: {target}"
-        except OSError as exc:
-            return f"Error: Could not delete '{target}': {exc}"
+        kind = "folder" if (target.is_dir() and not target.is_symlink()) else "file"
+        ok, detail = _move_to_trash(target)
+        if ok:
+            return f"Moved {kind} to Trash: {target}"
+        return f"Error: Could not move '{target}' to Trash: {detail}"
+
 
     if act in ("info", "stat", "exists"):
         target = _resolve_user_path(path)

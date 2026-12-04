@@ -191,6 +191,57 @@ def set_mcp_api_key(api_key: str) -> bool:
         return False
 
 
+def _mcp_client_account(server_id: str) -> str:
+    clean = (server_id or "").strip().lower()
+    return f"mcp_client::{clean}"
+
+
+def get_mcp_client_secret(server_id: str) -> str:
+    """Read an external MCP server API key / OAuth token from OS Keyring."""
+    if not server_id or not is_keyring_available():
+        return ""
+    try:
+        import keyring
+
+        val = keyring.get_password(SERVICE_NAME, _mcp_client_account(server_id))
+        return (val or "").strip()
+    except Exception:
+        return ""
+
+
+def set_mcp_client_secret(server_id: str, secret: str) -> bool:
+    """Store (or clear) an external MCP server secret strictly in OS Keyring."""
+    if not server_id or not is_keyring_available():
+        return False
+    try:
+        import keyring
+
+        clean = (secret or "").strip()
+        if clean:
+            keyring.set_password(SERVICE_NAME, _mcp_client_account(server_id), clean)
+        else:
+            delete_mcp_client_secret(server_id)
+        return True
+    except Exception:
+        return False
+
+
+def delete_mcp_client_secret(server_id: str) -> None:
+    """Delete an external MCP server secret from OS Keyring (no-op if absent)."""
+    if not server_id or not is_keyring_available():
+        return
+    try:
+        import keyring
+        from keyring.errors import PasswordDeleteError
+
+        try:
+            keyring.delete_password(SERVICE_NAME, _mcp_client_account(server_id))
+        except PasswordDeleteError:
+            pass
+    except Exception:
+        pass
+
+
 def get_auth_token() -> str:
     """Read the signed session JWT from OS Keyring (never stored in SQLite or JSON)."""
     if not is_keyring_available():

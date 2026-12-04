@@ -47,6 +47,13 @@ class TestAgentTeamAndReplies(unittest.TestCase):
         self.assertEqual(classify_route("open YouTube search Osama Zero and play the latest video"), "parent")
         self.assertEqual(classify_route("تشغل لآخر فيديو من بلاي لست نزل لأسامة Zero على يوتيوب"), "parent")
 
+        self.assertEqual(
+            classify_route("في الصفحة الحالية اللي مفتوح على فاير فاكس افتح لي اول فيديو ظاهر فيها"),
+            "parent",
+        )
+        self.assertEqual(classify_route("استخدم التحكم الوطري"), "desktop")
+        self.assertEqual(classify_route("استخدم التحكم البصري"), "desktop")
+
     def test_resolve_team_models_defaults_to_model_name(self) -> None:
         prev_p = os.environ.pop("GENO_PARENT_MODEL", None)
         prev_s = os.environ.pop("GENO_SUBAGENT_MODEL", None)
@@ -520,9 +527,12 @@ class TestNewTools(unittest.TestCase):
             r_info = file_manager(action="info", path=str(f3))
             self.assertIn("File:", r_info)
 
-            r_del = file_manager(action="delete", path=str(f3))
-            self.assertIn("Deleted file", r_del)
-            self.assertFalse(f3.exists())
+            with patch.dict(os.environ, {"XDG_DATA_HOME": str(base / "_xdg_data")}):
+                r_del = file_manager(action="delete", path=str(f3))
+                self.assertIn("Moved file to Trash", r_del)
+                self.assertFalse(f3.exists())
+                self.assertTrue((base / "_xdg_data" / "Trash" / "files" / "renamed.txt").is_file())
+                self.assertTrue((base / "_xdg_data" / "Trash" / "info" / "renamed.txt.trashinfo").is_file())
 
             # Safety guard: refuse deleting $HOME or /
             self.assertIn("Refusing to delete protected", file_manager(action="delete", path=str(Path.home())))
@@ -683,6 +693,16 @@ class TestNewTools(unittest.TestCase):
             self.assertEqual(r3["source"], "local_regex")
             self.assertEqual(r3["password"], "1234")
 
+        # Tier 3 rescue even when GAS returns HTTP 200 safe default `{is_login: False, password: ""}`
+        with patch.object(sl, "_extract_password_via_local_ollama", return_value=None), \
+             patch.object(bc, "prelogin_llm_extract_password", return_value=(True, {"is_login": False, "password": "", "reply": ""}, "")):
+            r4 = sl.resolve_prelogin_voice_login("سجل بكلمة سر 123", language="ar")
+            self.assertEqual(r4["source"], "local_regex")
+            self.assertEqual(r4["password"], "123")
+            r5 = sl.resolve_prelogin_voice_login("my password 123", language="en")
+            self.assertEqual(r5["source"], "local_regex")
+            self.assertEqual(r5["password"], "123")
+
     def test_portaudio_loader_system_deps_and_daemon_exit_signal(self) -> None:
         import ctypes.util
         import threading
@@ -796,6 +816,133 @@ class TestNewTools(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             mw.wrap_model_call(object(), _fail_quota)
         self.assertEqual(calls["n"], 1)
+
+    def test_delete_confirmation_guard_for_file_manager_and_shell(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import json
+
+        from agent import langchain_agent as la
+
+        # 1) High-risk shell delete tokens must ALWAYS be detected
+        self.assertTrue(la._is_high_risk_script("rm -rf /tmp/foo"))
+        self.assertTrue(la._is_high_risk_script("rmdir /tmp/bar"))
+        self.assertTrue(la._is_high_risk_script("unlink /tmp/baz"))
+        self.assertTrue(la._is_high_risk_script("shred -u /tmp/secret"))
+        self.assertFalse(la._is_high_risk_script("mkdir -p /tmp/newdir"))
+
+        mw = la._build_shell_confirmation_middleware(confirm_destructive=True, approved_threads={"t1"})
+
+        # 2) Non-delete file_manager action must execute without interrupt
+        ran = {"n": 0}
+        req_list = SimpleNamespace(
+            tool_call={"name": "file_manager", "id": "c1", "args": {"action": "list", "path": "/tmp"}}
+        )
+        res_list = mw.wrap_tool_call(req_list, lambda _r: (ran.__setitem__("n", ran["n"] + 1) or "LIST_OK"))
+        self.assertEqual(res_list, "LIST_OK")
+        self.assertEqual(ran["n"], 1)
+
+        # 3) file_manager(action='delete') rejected -> must NOT call handler!
+        deleted = {"n": 0}
+        captured_payload: dict = {}
+        req_del = SimpleNamespace(
+            tool_call={"name": "file_manager", "id": "c2", "args": {"action": "delete", "path": "/home/cobra/test_dir"}}
+        )
+
+        def _fake_interrupt_reject(payload):
+            captured_payload.update(payload)
+            return False
+
+        with patch.object(la, "interrupt", side_effect=_fake_interrupt_reject):
+            res_rej = mw.wrap_tool_call(req_del, lambda _r: (deleted.__setitem__("n", deleted["n"] + 1) or "DELETED"))
+
+        self.assertEqual(deleted["n"], 0)
+        self.assertEqual(captured_payload.get("tool"), "file_manager")
+        self.assertEqual(captured_payload.get("action"), "delete")
+        self.assertEqual(captured_payload.get("path"), "/home/cobra/test_dir")
+        rej_body = json.loads(res_rej.content)
+        self.assertEqual(rej_body["status"], "rejected")
+
+        # 4) file_manager(action='delete') approved -> executes handler!
+        with patch.object(la, "interrupt", return_value=True):
+            res_ok = mw.wrap_tool_call(req_del, lambda _r: (deleted.__setitem__("n", deleted["n"] + 1) or "DELETED"))
+        self.assertEqual(deleted["n"], 1)
+        self.assertEqual(res_ok, "DELETED")
+
+        # 5) GenoController._handle_react_turn must format Arabic/English delete confirmation cleanly
+        from agent.controller import GenoController, State
+        from config import load_config
+
+        spoken: list[str] = []
+        ctrl = GenoController(
+            load_config(),
+            parser=None,
+            registry=None,
+            on_result=lambda _intent, *, message=None, **_kw: spoken.append(str(message or "")),
+            language="ar",
+        )
+        fake_turn = la.AgentTurnResult(
+            interrupted=True,
+            interrupt_payload={"tool": "file_manager", "action": "delete", "path": "~/Egypt_latest_news.txt"},
+            thread_id="t-del",
+        )
+        ctrl._handle_react_turn("احذف ملف", fake_turn)
+        self.assertEqual(ctrl.state, State.CONFIRMING)
+        self.assertTrue(spoken and "Egypt_latest_news.txt" in spoken[0])
+
+    def test_mcp_client_registry_persistence_and_keyring_isolation(self) -> None:
+        from unittest.mock import patch
+        import mcp_registry as mr
+        import secrets_store
+        from database.db_manager import DatabaseManager
+
+        self.assertTrue(mr.is_valid_mcp_url("https://mcp.gmail.example/mcp"))
+        self.assertTrue(mr.is_valid_mcp_url("http://127.0.0.1:8000/mcp"))
+        self.assertFalse(mr.is_valid_mcp_url("ftp://bad.example"))
+        self.assertFalse(mr.is_valid_mcp_url("not-a-url"))
+        self.assertEqual(len(mr.MCP_APP_CATALOG), 6)
+
+        stored_secrets: dict[str, str] = {}
+        prev_db = DatabaseManager._db_path
+        was_conn = DatabaseManager.is_connected()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test_mcp.db"
+            try:
+                if DatabaseManager.is_connected():
+                    DatabaseManager.close()
+                DatabaseManager.configure(db_path)
+                DatabaseManager.connect()
+                with patch.object(secrets_store, "set_mcp_client_secret", side_effect=lambda sid, sec: (stored_secrets.__setitem__(sid, sec) or True)), \
+                     patch.object(secrets_store, "delete_mcp_client_secret", side_effect=lambda sid: stored_secrets.pop(sid, None)):
+                    ok, rec, err = mr.upsert_mcp_server(
+                        name="Notion",
+                        url="https://mcp.notion.example/mcp",
+                        server_id="notion",
+                        auth_type="api_key",
+                        api_key="secret_tok_999",
+                        custom=False,
+                    )
+                    self.assertTrue(ok, err)
+                    self.assertEqual(rec["id"], "notion")
+                    self.assertEqual(stored_secrets.get("notion"), "secret_tok_999")
+
+                    loaded = mr.load_mcp_servers()
+                    self.assertEqual(len(loaded), 1)
+                    self.assertEqual(loaded[0]["name"], "Notion")
+                    self.assertNotIn("secret_tok_999", str(loaded))
+
+                    ok_t, msg_t = mr.test_mcp_server_connection(loaded[0])
+                    self.assertTrue(ok_t, msg_t)
+
+                    self.assertTrue(mr.remove_mcp_server("notion"))
+                    self.assertEqual(mr.load_mcp_servers(), [])
+                    self.assertNotIn("notion", stored_secrets)
+            finally:
+                if DatabaseManager.is_connected():
+                    DatabaseManager.close()
+                DatabaseManager.configure(prev_db)
+                if was_conn:
+                    DatabaseManager.connect()
 
 
 if __name__ == "__main__":

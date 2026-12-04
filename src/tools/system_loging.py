@@ -426,20 +426,24 @@ _SPOKEN_DIGIT_MAP = {
 }
 
 _VOICE_LOGIN_PATTERNS = (
-    # Arabic: "سجل دخول بكلمة سر 1234", "سجلي دخول بالباسورد ...", "افتح الجهاز بكلمة السر ...", "كلمة السر 1234"
+    # Arabic: "سجل دخول بكلمة سر 1234", "سجل بكلمة سر 1234", "سجلي دخول بالباسورد ...", "افتح الجهاز بكلمة السر ..."
     re.compile(
-        r"(?:سج[ّ]?ل(?:ي)?\s*(?:ال)?دخول|افتح\s*(?:لي\s*)?(?:الجهاز|الكمبيوتر|الشاشة|القفل)|فك\s*(?:ال)?قفل|ادخل\s*(?:على\s*الجهاز)?)\s*"
-        r"(?:ب(?:كلمة|كلمه)\s*(?:ال)?(?:سر|مرور)|ب(?:ال)?(?:باسورد|باسوورد|باس\s*وورد)|(?:كلمة|كلمه)\s*(?:ال)?(?:سر|مرور)|(?:ال)?(?:باسورد|باسوورد))\s*[:：]?\s*(.+)$",
+        r"(?:سج[ّ]?ل(?:ي)?(?:\s*(?:ال)?دخول)?|افتح\s*(?:لي\s*)?(?:الجهاز|الكمبيوتر|الشاشة|القفل)|فك\s*(?:ال)?قفل|ادخل\s*(?:على\s*الجهاز)?)\s*"
+        r"(?:ب(?:كلمة|كلمه)\s*(?:ال)?(?:سر|مرور)|ب(?:ال)?(?:باسورد|باسوورد|باس\s*وورد|باس)|(?:كلمة|كلمه)\s*(?:ال)?(?:سر|مرور)|(?:ال)?(?:باسورد|باسوورد|باس\s*وورد))\s*(?:هي|هو)?\s*[:：]?\s*(.+)$",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^(?:كلمة|كلمه)\s*(?:ال)?(?:سر|مرور)\s*(?:هي|هو)?\s*[:：]?\s*(.+)$",
+        r"^(?:(?:كلمة|كلمه)\s*(?:ال)?(?:سر|مرور)|(?:ال)?(?:باسورد|باسوورد|باس\s*وورد))\s*(?:هي|هو|بتاعتي|بتاعي)?\s*[:：]?\s*(.+)$",
         re.IGNORECASE,
     ),
-    # English: "log in with password 1234", "unlock with password ...", "sign in password ..."
+    # English: "log in with password 1234", "unlock with password ...", "my password is 1234", "password 1234"
     re.compile(
         r"(?:log\s*in|sign\s*in|unlock(?:\s+(?:the\s+)?(?:screen|device|computer|pc))?|enter\s+password)\s*"
-        r"(?:with\s+)?(?:password\s*(?:is)?\s*)?[:：]?\s*(.+)$",
+        r"(?:with\s+)?(?:(?:my\s+)?password\s*(?:is)?\s*)?[:：]?\s*(.+)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:my\s+)?password\s*(?:is)?\s*[:：]?\s*(.+)$",
         re.IGNORECASE,
     ),
 )
@@ -606,30 +610,50 @@ def resolve_prelogin_voice_login(transcript: str, *, language: str = "ar") -> di
         return {"is_login": False, "password": "", "reply": "", "source": "none"}
 
     # Tier 1: Local Ollama FIRST
+    fallback_reply = ""
+    fallback_source = "none"
+    tier_err = ""
     local_res = _extract_password_via_local_ollama(clean)
     if local_res is not None:
-        return local_res
+        if bool(local_res.get("is_login")) and str(local_res.get("password") or "").strip():
+            return local_res
+        fallback_reply = str(local_res.get("reply") or "").strip()
+        fallback_source = "local_ollama"
 
     # Tier 2: Pre-Login Membership LLM via GAS (device-bound low-limit token)
     try:
         from backend_client import prelogin_llm_extract_password
 
-        ok_pre, pre_res, _pre_err = prelogin_llm_extract_password(clean, language=language)
+        ok_pre, pre_res, pre_err = prelogin_llm_extract_password(clean, language=language)
+        if pre_err:
+            tier_err = str(pre_err)
         if ok_pre and isinstance(pre_res, dict):
-            return {
-                "is_login": bool(pre_res.get("is_login")),
-                "password": str(pre_res.get("password") or ""),
-                "reply": str(pre_res.get("reply") or "").strip(),
-                "source": "prelogin_membership",
-            }
-    except Exception:
-        pass
+            pre_pw = str(pre_res.get("password") or "").strip()
+            if bool(pre_res.get("is_login")) and pre_pw:
+                return {
+                    "is_login": True,
+                    "password": pre_pw,
+                    "reply": str(pre_res.get("reply") or "").strip(),
+                    "source": "prelogin_membership",
+                }
+            if not fallback_reply:
+                fallback_reply = str(pre_res.get("reply") or "").strip()
+            fallback_source = "prelogin_membership"
+    except Exception as exc:
+        tier_err = str(exc)
 
-    # Tier 3: Deterministic local regex fallback (works offline even without Ollama)
+    # Tier 3: Deterministic local regex fallback (ALWAYS rescues clear login commands even if
+    # GAS/Ollama returned safe-default `is_login: false` or failed!)
     pw = parse_voice_login_password(clean)
     if pw:
         return {"is_login": True, "password": pw, "reply": "", "source": "local_regex"}
-    return {"is_login": False, "password": "", "reply": "", "source": "none"}
+    return {
+        "is_login": False,
+        "password": "",
+        "reply": fallback_reply,
+        "source": fallback_source,
+        "error": tier_err,
+    }
 
 
 def send_system_login_password(

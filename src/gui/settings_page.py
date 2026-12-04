@@ -1457,6 +1457,7 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._build_speech_processing_card()
         self._build_top_cards()
         self._build_interactive_hub()
+        self._build_mcp_client_section()
         self._build_mcp_section()
         self._last_whisper_ui_sig = self._current_whisper_ui_sig()
         self._refresh_local_status_async(force_redraw=False)
@@ -4025,8 +4026,8 @@ class GenoSettingsPage(ctk.CTkFrame):
             err = str(res.get("error") or "Download interrupted")[:90]
             self.show_toast(f"Local LLM stopped: {err} (see Logs)", accent=ACCENT_RED, duration_ms=5500)
 
-# ==========================================================================
-    #  SECTION 3: CONNECT AS MCP
+    # ==========================================================================
+    #  SECTION 3: MCP CLIENT + CONNECT AS MCP (SERVER)
     # ==========================================================================
     def _build_mcp_section(self):
         card = self._make_card(self.content)
@@ -4040,6 +4041,593 @@ class GenoSettingsPage(ctk.CTkFrame):
         if not self._mcp_click_bound:
             self.winfo_toplevel().bind("<Button-1>", self._on_mcp_outside_click, add="+")
             self._mcp_click_bound = True
+
+    def _build_mcp_client_section(self):
+        """MCP Client card: collapsible Add form, Connected apps (Test/Edit/Delete), and 2-col App Catalog."""
+        from mcp_registry import load_mcp_servers
+
+        self._mcp_client_servers = load_mcp_servers()
+        self._mcp_client_adding = False
+        self._mcp_client_add_auth = "API Key"
+        self._mcp_client_add_error = ""
+        self._mcp_client_editing_id = None
+        self._mcp_client_edit_error = ""
+        self._mcp_client_confirm_delete_id = None
+        self._mcp_client_tests: dict[str, tuple[str, str]] = {}  # id -> ("testing"|"ok"|"err", detail)
+
+        self._mcp_client_card = self._make_card(self.content)
+        self._mcp_client_card.pack(fill="x", pady=(0, 14))
+        self._render_mcp_client_card()
+
+    def _render_mcp_client_card(self):
+        card = getattr(self, "_mcp_client_card", None)
+        if card is None or not card.winfo_exists():
+            return
+        for child in card.winfo_children():
+            child.destroy()
+
+        from mcp_registry import MCP_APP_CATALOG
+
+        # --- Header row: "M C P   C L I E N T" + coral "Add" pill button ---
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.pack(fill="x", padx=18, pady=(16, 10))
+        ctk.CTkLabel(
+            head,
+            text="M C P   C L I E N T",
+            font=(FONT_FAMILY, 10, "bold"),
+            text_color=TEXT_SECONDARY,
+        ).pack(side="left")
+
+        if not self._mcp_client_adding:
+            ctk.CTkButton(
+                head,
+                text="Add",
+                width=66,
+                height=30,
+                corner_radius=15,
+                fg_color=ACCENT_RED,
+                hover_color=ACCENT_RED_HOV,
+                text_color=TEXT_DARK,
+                font=(FONT_FAMILY, 12, "bold"),
+                command=self._mcp_client_open_add_form,
+            ).pack(side="right")
+
+        # --- Collapsible Add Server Form ---
+        if self._mcp_client_adding:
+            form = ctk.CTkFrame(card, fg_color="transparent")
+            form.pack(fill="x", padx=18, pady=(4, 6))
+
+            # Row 1: Name
+            r_name = ctk.CTkFrame(form, fg_color="transparent")
+            r_name.pack(fill="x", pady=(0, 8))
+            r_name.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(
+                r_name, text="NAME", width=84, anchor="w",
+                font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+            ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+            self._mcp_add_name_entry = ctk.CTkEntry(
+                r_name, height=38, corner_radius=10,
+                fg_color=BG_INPUT, border_width=1, border_color=BORDER_INPUT,
+                font=(FONT_FAMILY, 12), text_color=TEXT_PRIMARY,
+                placeholder_text="e.g. Files, Calendar",
+                placeholder_text_color="#5A5A63",
+            )
+            self._mcp_add_name_entry.grid(row=0, column=1, sticky="ew")
+
+            # Row 2: Base URL
+            r_url = ctk.CTkFrame(form, fg_color="transparent")
+            r_url.pack(fill="x", pady=(0, 8))
+            r_url.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(
+                r_url, text="BASE URL", width=84, anchor="w",
+                font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+            ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+            self._mcp_add_url_entry = ctk.CTkEntry(
+                r_url, height=38, corner_radius=10,
+                fg_color=BG_INPUT, border_width=1,
+                border_color=ACCENT_RED if self._mcp_client_add_error else BORDER_INPUT,
+                font=(FONT_MONO, 12), text_color=TEXT_PRIMARY,
+                placeholder_text="http://127.0.0.1:8000/mcp",
+                placeholder_text_color="#5A5A63",
+            )
+            self._mcp_add_url_entry.grid(row=0, column=1, sticky="ew")
+
+            # Row 3: Auth method switcher (API Key | OAuth | None) — makes OAuth wiring effortless later
+            r_auth = ctk.CTkFrame(form, fg_color="transparent")
+            r_auth.pack(fill="x", pady=(0, 8))
+            r_auth.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(
+                r_auth, text="AUTH", width=84, anchor="w",
+                font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+            ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+            auth_holder = ctk.CTkFrame(r_auth, fg_color="transparent")
+            auth_holder.grid(row=0, column=1, sticky="w")
+            VoiceSegmentedControl(
+                auth_holder,
+                values=["API Key", "OAuth", "None"],
+                initial=self._mcp_client_add_auth,
+                command=self._mcp_client_on_auth_mode_change,
+            ).pack(side="left")
+
+            # Row 4: API Key (when API Key auth) or OAuth hint + Connect / Cancel actions
+            r_key = ctk.CTkFrame(form, fg_color="transparent")
+            r_key.pack(fill="x", pady=(0, 4))
+            r_key.grid_columnconfigure(1, weight=1)
+            self._mcp_add_key_entry = None
+            if self._mcp_client_add_auth == "API Key":
+                ctk.CTkLabel(
+                    r_key, text="API KEY", width=84, anchor="w",
+                    font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+                ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+                self._mcp_add_key_entry = ctk.CTkEntry(
+                    r_key, height=38, corner_radius=10, show="•",
+                    fg_color=BG_INPUT, border_width=1, border_color=BORDER_INPUT,
+                    font=(FONT_MONO, 12), text_color=TEXT_PRIMARY,
+                    placeholder_text="Optional",
+                    placeholder_text_color="#5A5A63",
+                )
+                self._mcp_add_key_entry.grid(row=0, column=1, sticky="ew", padx=(0, 12))
+            elif self._mcp_client_add_auth == "OAuth":
+                ctk.CTkLabel(
+                    r_key, text="OAUTH 2.0", width=84, anchor="w",
+                    font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+                ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+                ctk.CTkLabel(
+                    r_key,
+                    text="Browser OAuth PKCE sign-in will launch when connecting.",
+                    anchor="w",
+                    font=(FONT_FAMILY, 11),
+                    text_color=TEXT_SECONDARY,
+                ).grid(row=0, column=1, sticky="w", padx=(0, 12))
+            else:
+                ctk.CTkLabel(
+                    r_key, text="", width=84,
+                ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+
+            btn_box = ctk.CTkFrame(r_key, fg_color="transparent")
+            btn_box.grid(row=0, column=2, sticky="e")
+            ctk.CTkButton(
+                btn_box, text="Connect", width=86, height=36, corner_radius=18,
+                fg_color=ACCENT_RED, hover_color=ACCENT_RED_HOV, text_color=TEXT_DARK,
+                font=(FONT_FAMILY, 12, "bold"),
+                command=self._mcp_client_submit_add_form,
+            ).pack(side="left", padx=(0, 8))
+            ctk.CTkButton(
+                btn_box, text="Cancel", width=76, height=36, corner_radius=18,
+                fg_color=BG_CARD, hover_color="#232329",
+                border_width=1, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
+                font=(FONT_FAMILY, 12, "bold"),
+                command=self._mcp_client_close_add_form,
+            ).pack(side="left")
+
+            if self._mcp_client_add_error:
+                ctk.CTkLabel(
+                    form, text=self._mcp_client_add_error, anchor="w",
+                    font=(FONT_FAMILY, 11, "bold"), text_color=ACCENT_RED,
+                ).pack(fill="x", pady=(6, 0))
+
+            self.after(20, lambda: self._mcp_add_name_entry.focus_set() if self._mcp_add_name_entry.winfo_exists() else None)
+
+        # --- Divider ---
+        tk.Frame(card, height=1, bg=BORDER_SUBTLE, bd=0, highlightthickness=0).pack(
+            fill="x", padx=18, pady=(8, 12)
+        )
+
+        # --- Connected Apps Section ---
+        ctk.CTkLabel(
+            card, text="CONNECTED APPS", anchor="w",
+            font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+        ).pack(fill="x", padx=18, pady=(0, 8))
+
+        if not self._mcp_client_servers:
+            ctk.CTkLabel(
+                card,
+                text="Nothing connected yet. Pick an app below or add a server above.",
+                anchor="w",
+                font=(FONT_FAMILY, 12),
+                text_color="#6E6E77",
+            ).pack(fill="x", padx=18, pady=(0, 14))
+        else:
+            list_wrap = ctk.CTkFrame(card, fg_color="transparent")
+            list_wrap.pack(fill="x", padx=18, pady=(0, 14))
+            for srv in self._mcp_client_servers:
+                self._render_mcp_connected_row(list_wrap, srv)
+
+        # --- Add an App (2-column catalog grid) ---
+        connected_ids = {s["id"] for s in self._mcp_client_servers}
+        available = [a for a in MCP_APP_CATALOG if a["id"] not in connected_ids]
+        if available:
+            ctk.CTkLabel(
+                card, text="ADD AN APP", anchor="w",
+                font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+            ).pack(fill="x", padx=18, pady=(4, 8))
+
+            grid_wrap = ctk.CTkFrame(card, fg_color="transparent")
+            grid_wrap.pack(fill="x", padx=18, pady=(0, 18))
+            grid_wrap.grid_columnconfigure(0, weight=1, uniform="mcp_cat")
+            grid_wrap.grid_columnconfigure(1, weight=1, uniform="mcp_cat")
+
+            for idx, app_item in enumerate(available):
+                row_i, col_i = divmod(idx, 2)
+                tile = ctk.CTkFrame(
+                    grid_wrap,
+                    fg_color=BG_INPUT,
+                    border_width=1,
+                    border_color=BORDER_SUBTLE,
+                    corner_radius=10,
+                )
+                tile.grid(
+                    row=row_i,
+                    column=col_i,
+                    sticky="ew",
+                    padx=(0, 5) if col_i == 0 else (5, 0),
+                    pady=4,
+                )
+                tile.grid_columnconfigure(0, weight=1)
+
+                info_box = ctk.CTkFrame(tile, fg_color="transparent")
+                info_box.grid(row=0, column=0, sticky="ew", padx=(12, 8), pady=10)
+                ctk.CTkLabel(
+                    info_box, text=app_item["name"], anchor="w",
+                    font=(FONT_FAMILY, 13, "bold"), text_color=TEXT_PRIMARY,
+                ).pack(anchor="w")
+                ctk.CTkLabel(
+                    info_box, text=app_item["hint"], anchor="w",
+                    font=(FONT_FAMILY, 11), text_color=TEXT_SECONDARY,
+                ).pack(anchor="w")
+
+                ctk.CTkButton(
+                    tile,
+                    text="Connect",
+                    width=78,
+                    height=30,
+                    corner_radius=15,
+                    fg_color=BG_CARD,
+                    hover_color="#232329",
+                    border_width=1,
+                    border_color=BORDER_INPUT,
+                    text_color=TEXT_PRIMARY,
+                    font=(FONT_FAMILY, 11, "bold"),
+                    command=lambda item=app_item: self._mcp_client_connect_catalog_app(item),
+                ).grid(row=0, column=1, sticky="e", padx=(0, 10), pady=10)
+        else:
+            ctk.CTkFrame(card, fg_color="transparent", height=6).pack()
+
+    def _render_mcp_connected_row(self, parent, srv: dict):
+        sid = srv["id"]
+        is_editing = self._mcp_client_editing_id == sid
+        is_confirming = self._mcp_client_confirm_delete_id == sid
+
+        row_card = ctk.CTkFrame(
+            parent,
+            fg_color=BG_INPUT,
+            border_width=1,
+            border_color=ACCENT_RED if is_editing else BORDER_SUBTLE,
+            corner_radius=10,
+        )
+        row_card.pack(fill="x", pady=4)
+
+        if is_editing:
+            edit_row = ctk.CTkFrame(row_card, fg_color="transparent")
+            edit_row.pack(fill="x", padx=12, pady=10)
+            edit_row.grid_columnconfigure(0, weight=1)
+            edit_row.grid_columnconfigure(1, weight=2)
+
+            name_ent = ctk.CTkEntry(
+                edit_row, height=34, corner_radius=9,
+                fg_color="#0B0B0D", border_width=1, border_color=BORDER_INPUT,
+                font=(FONT_FAMILY, 12), text_color=TEXT_PRIMARY,
+            )
+            name_ent.insert(0, srv["name"])
+            name_ent.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+
+            url_ent = ctk.CTkEntry(
+                edit_row, height=34, corner_radius=9,
+                fg_color="#0B0B0D", border_width=1, border_color=BORDER_INPUT,
+                font=(FONT_MONO, 11), text_color=TEXT_PRIMARY,
+            )
+            url_ent.insert(0, srv["url"])
+            url_ent.grid(row=0, column=1, sticky="ew", padx=(0, 10))
+
+            act_box = ctk.CTkFrame(edit_row, fg_color="transparent")
+            act_box.grid(row=0, column=2, sticky="e")
+            ctk.CTkButton(
+                act_box, text="Save", width=62, height=32, corner_radius=16,
+                fg_color=ACCENT_RED, hover_color=ACCENT_RED_HOV, text_color=TEXT_DARK,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=lambda s=srv, ne=name_ent, ue=url_ent: self._mcp_client_save_edit(s, ne.get(), ue.get()),
+            ).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(
+                act_box, text="Cancel", width=66, height=32, corner_radius=16,
+                fg_color=BG_CARD, hover_color="#232329",
+                border_width=1, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=self._mcp_client_cancel_edit,
+            ).pack(side="left")
+
+            if self._mcp_client_edit_error:
+                ctk.CTkLabel(
+                    row_card, text=self._mcp_client_edit_error, anchor="w",
+                    font=(FONT_FAMILY, 11, "bold"), text_color=ACCENT_RED,
+                ).pack(fill="x", padx=12, pady=(0, 8))
+            return
+
+        row_card.grid_columnconfigure(0, weight=1)
+
+        info_box = ctk.CTkFrame(row_card, fg_color="transparent")
+        info_box.grid(row=0, column=0, sticky="ew", padx=(12, 10), pady=9)
+
+        auth_tag = {"oauth": "OAuth", "api_key": "API Key", "none": "Open"}.get(srv.get("auth_type", "api_key"), "MCP")
+        ctk.CTkLabel(
+            info_box, text=f"{srv['name']}  ·  {auth_tag}", anchor="w",
+            font=(FONT_FAMILY, 13, "bold"), text_color=TEXT_PRIMARY,
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            info_box, text=srv["url"], anchor="w",
+            font=(FONT_MONO, 11), text_color=TEXT_SECONDARY,
+        ).pack(anchor="w")
+
+        # Status badge
+        test_state = self._mcp_client_tests.get(sid)
+        if srv.get("status") == "connecting":
+            st_txt, st_col = "CONNECTING…", TEXT_SECONDARY
+        elif test_state and test_state[0] == "testing":
+            st_txt, st_col = "TESTING…", TEXT_SECONDARY
+        elif test_state and test_state[0] == "ok":
+            st_txt, st_col = "TEST PASSED", TEXT_GREEN
+        elif test_state and test_state[0] == "err":
+            st_txt, st_col = "TEST FAILED", ACCENT_RED
+        else:
+            st_txt, st_col = "CONNECTED", ACCENT_RED
+
+        ctk.CTkLabel(
+            row_card, text=st_txt,
+            font=(FONT_FAMILY, 10, "bold"), text_color=st_col,
+        ).grid(row=0, column=1, sticky="e", padx=(4, 12))
+
+        actions = ctk.CTkFrame(row_card, fg_color="transparent")
+        actions.grid(row=0, column=2, sticky="e", padx=(0, 10), pady=8)
+
+        if is_confirming:
+            ctk.CTkButton(
+                actions, text=f"Delete {srv['name']}", height=30, corner_radius=15,
+                fg_color=ACCENT_RED_BG, hover_color="#3D1A1C",
+                border_width=1, border_color=ACCENT_RED, text_color=ACCENT_RED,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=lambda s_id=sid, s_name=srv["name"]: self._mcp_client_confirm_delete(s_id, s_name),
+            ).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(
+                actions, text="Keep", width=58, height=30, corner_radius=15,
+                fg_color=BG_CARD, hover_color="#232329",
+                border_width=1, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=self._mcp_client_cancel_delete,
+            ).pack(side="left")
+        else:
+            busy_test = srv.get("status") == "connecting" or bool(test_state and test_state[0] == "testing")
+            ctk.CTkButton(
+                actions, text="Test", width=54, height=30, corner_radius=15,
+                fg_color=BG_CARD, hover_color="#232329",
+                border_width=1, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
+                font=(FONT_FAMILY, 11, "bold"),
+                state="disabled" if busy_test else "normal",
+                command=lambda s=srv: self._mcp_client_test_server(s),
+            ).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(
+                actions, text="Edit", width=52, height=30, corner_radius=15,
+                fg_color=BG_CARD, hover_color="#232329",
+                border_width=1, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=lambda s_id=sid: self._mcp_client_start_edit(s_id),
+            ).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(
+                actions, text="Delete", width=62, height=30, corner_radius=15,
+                fg_color=BG_CARD, hover_color="#232329",
+                border_width=1, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=lambda s_id=sid: self._mcp_client_ask_delete(s_id),
+            ).pack(side="left")
+
+    # --- MCP Client UI Actions ---
+    def _mcp_client_open_add_form(self):
+        self._mcp_client_adding = True
+        self._mcp_client_add_error = ""
+        self._mcp_client_editing_id = None
+        self._mcp_client_confirm_delete_id = None
+        self._render_mcp_client_card()
+
+    def _mcp_client_close_add_form(self):
+        self._mcp_client_adding = False
+        self._mcp_client_add_error = ""
+        self._render_mcp_client_card()
+
+    def _mcp_client_on_auth_mode_change(self, val: str):
+        # Preserve typed Name & Base URL when switching Auth mode
+        cur_name = self._mcp_add_name_entry.get() if getattr(self, "_mcp_add_name_entry", None) and self._mcp_add_name_entry.winfo_exists() else ""
+        cur_url = self._mcp_add_url_entry.get() if getattr(self, "_mcp_add_url_entry", None) and self._mcp_add_url_entry.winfo_exists() else ""
+        self._mcp_client_add_auth = val
+        self._render_mcp_client_card()
+        if getattr(self, "_mcp_add_name_entry", None) and self._mcp_add_name_entry.winfo_exists() and cur_name:
+            self._mcp_add_name_entry.insert(0, cur_name)
+        if getattr(self, "_mcp_add_url_entry", None) and self._mcp_add_url_entry.winfo_exists() and cur_url:
+            self._mcp_add_url_entry.insert(0, cur_url)
+
+    def _mcp_client_submit_add_form(self):
+        from mcp_registry import derive_mcp_name, is_valid_mcp_url, upsert_mcp_server
+
+        raw_name = self._mcp_add_name_entry.get().strip() if getattr(self, "_mcp_add_name_entry", None) else ""
+        raw_url = self._mcp_add_url_entry.get().strip() if getattr(self, "_mcp_add_url_entry", None) else ""
+        raw_key = self._mcp_add_key_entry.get().strip() if getattr(self, "_mcp_add_key_entry", None) else ""
+
+        if not is_valid_mcp_url(raw_url):
+            self._mcp_client_add_error = "Enter a Base URL starting with http:// or https://"
+            self._render_mcp_client_card()
+            if getattr(self, "_mcp_add_name_entry", None) and self._mcp_add_name_entry.winfo_exists() and raw_name:
+                self._mcp_add_name_entry.insert(0, raw_name)
+            if getattr(self, "_mcp_add_url_entry", None) and self._mcp_add_url_entry.winfo_exists() and raw_url:
+                self._mcp_add_url_entry.insert(0, raw_url)
+            return
+
+        auth_map = {"API Key": "api_key", "OAuth": "oauth", "None": "none"}
+        auth_type = auth_map.get(self._mcp_client_add_auth, "api_key")
+        sid = f"custom-{int(time.time() * 1000)}"
+        label = derive_mcp_name(raw_name, raw_url)
+
+        self._mcp_client_adding = False
+        self._mcp_client_add_error = ""
+        pending = {
+            "id": sid,
+            "name": label,
+            "url": raw_url,
+            "auth_type": auth_type,
+            "custom": True,
+            "enabled": True,
+            "has_secret": bool(raw_key),
+            "status": "connecting",
+        }
+        self._mcp_client_servers.append(pending)
+        self._render_mcp_client_card()
+
+        def _persist():
+            upsert_mcp_server(
+                name=label,
+                url=raw_url,
+                server_id=sid,
+                auth_type=auth_type,
+                api_key=raw_key if auth_type == "api_key" else None,
+                custom=True,
+            )
+
+        threading.Thread(target=_persist, name="geno-mcp-save", daemon=True).start()
+        self.after(700, lambda s_id=sid: self._mcp_client_finish_connecting(s_id))
+
+    def _mcp_client_connect_catalog_app(self, item: dict):
+        from mcp_registry import upsert_mcp_server
+
+        sid = item["id"]
+        if any(s["id"] == sid for s in self._mcp_client_servers):
+            return
+        pending = {
+            "id": sid,
+            "name": item["name"],
+            "url": item["url"],
+            "auth_type": item.get("auth_type", "oauth"),
+            "custom": False,
+            "enabled": True,
+            "has_secret": False,
+            "status": "connecting",
+        }
+        self._mcp_client_servers.append(pending)
+        self._render_mcp_client_card()
+
+        def _persist():
+            upsert_mcp_server(
+                name=item["name"],
+                url=item["url"],
+                server_id=sid,
+                auth_type=item.get("auth_type", "oauth"),
+                custom=False,
+            )
+
+        threading.Thread(target=_persist, name="geno-mcp-save", daemon=True).start()
+        self.after(700, lambda s_id=sid: self._mcp_client_finish_connecting(s_id))
+
+    def _mcp_client_finish_connecting(self, server_id: str):
+        for s in self._mcp_client_servers:
+            if s["id"] == server_id:
+                s["status"] = "connected"
+                break
+        if self.winfo_exists():
+            self._render_mcp_client_card()
+
+    def _mcp_client_test_server(self, srv: dict):
+        sid = srv["id"]
+        self._mcp_client_tests[sid] = ("testing", "")
+        self._render_mcp_client_card()
+
+        def _worker():
+            from mcp_registry import test_mcp_server_connection
+
+            ok, detail = test_mcp_server_connection(srv)
+
+            def _done():
+                if not self.winfo_exists():
+                    return
+                self._mcp_client_tests[sid] = ("ok" if ok else "err", detail)
+                self._render_mcp_client_card()
+                self.show_toast(
+                    f"{srv['name']}: {detail}",
+                    accent=TEXT_GREEN if ok else ACCENT_RED,
+                    duration_ms=3500,
+                )
+
+            if self.winfo_exists():
+                self.after(0, _done)
+
+        threading.Thread(target=_worker, name="geno-mcp-test", daemon=True).start()
+
+    def _mcp_client_start_edit(self, server_id: str):
+        self._mcp_client_editing_id = server_id
+        self._mcp_client_confirm_delete_id = None
+        self._mcp_client_edit_error = ""
+        self._render_mcp_client_card()
+
+    def _mcp_client_cancel_edit(self):
+        self._mcp_client_editing_id = None
+        self._mcp_client_edit_error = ""
+        self._render_mcp_client_card()
+
+    def _mcp_client_save_edit(self, srv: dict, new_name: str, new_url: str):
+        from mcp_registry import is_valid_mcp_url, upsert_mcp_server
+
+        clean_name = (new_name or "").strip()
+        clean_url = (new_url or "").strip()
+        if not clean_name or not is_valid_mcp_url(clean_url):
+            self._mcp_client_edit_error = "Add a name and a Base URL starting with http:// or https://"
+            self._render_mcp_client_card()
+            return
+
+        sid = srv["id"]
+        srv["name"] = clean_name
+        srv["url"] = clean_url
+        self._mcp_client_tests.pop(sid, None)
+        self._mcp_client_editing_id = None
+        self._mcp_client_edit_error = ""
+        self._render_mcp_client_card()
+
+        def _persist():
+            upsert_mcp_server(
+                name=clean_name,
+                url=clean_url,
+                server_id=sid,
+                auth_type=srv.get("auth_type", "api_key"),
+                custom=bool(srv.get("custom", True)),
+            )
+
+        threading.Thread(target=_persist, name="geno-mcp-edit", daemon=True).start()
+
+    def _mcp_client_ask_delete(self, server_id: str):
+        self._mcp_client_confirm_delete_id = server_id
+        self._mcp_client_editing_id = None
+        self._render_mcp_client_card()
+
+    def _mcp_client_cancel_delete(self):
+        self._mcp_client_confirm_delete_id = None
+        self._render_mcp_client_card()
+
+    def _mcp_client_confirm_delete(self, server_id: str, server_name: str):
+        from mcp_registry import remove_mcp_server
+
+        self._mcp_client_servers = [s for s in self._mcp_client_servers if s["id"] != server_id]
+        self._mcp_client_tests.pop(server_id, None)
+        self._mcp_client_confirm_delete_id = None
+        self._render_mcp_client_card()
+        threading.Thread(
+            target=lambda: remove_mcp_server(server_id),
+            name="geno-mcp-del",
+            daemon=True,
+        ).start()
+        self.show_toast(f"Removed {server_name} from MCP Client.", accent=TEXT_SECONDARY, duration_ms=2600)
 
     def _on_mcp_outside_click(self, event):
         if not self.winfo_exists():

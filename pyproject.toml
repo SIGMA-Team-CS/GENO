@@ -76,6 +76,7 @@ py-modules = [
     "ipc",
     "llm_providers",
     "local_models",
+    "mcp_registry",
     "paths",
     "secrets_store",
     "system_deps",

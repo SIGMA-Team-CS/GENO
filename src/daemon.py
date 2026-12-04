@@ -828,6 +828,12 @@ class GenoBackgroundService:
                                 continue
 
                             # Screen is locked and command wasn't a login password
+                            tier_err = str(resolved.get("error") or "").strip()
+                            log.info(
+                                "Locked-screen command did not yield a login password (source=%s%s)",
+                                src_tag,
+                                f", backend_err={tier_err}" if tier_err else "",
+                            )
                             hint = (
                                 str(resolved.get("reply") or "").strip()
                                 or (

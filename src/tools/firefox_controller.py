@@ -231,14 +231,37 @@ def _get_or_launch_firefox(profile_dir: Optional[str | Path] = None) -> Any:
     prof_path = Path(profile_dir).expanduser() if profile_dir else _default_profile_dir()
     prof_path.mkdir(parents=True, exist_ok=True)
 
+    # Clear stale profile lock files if GENO's own profile is no longer running
+    for lock_name in ("parent.lock", ".parentlock", "lock"):
+        lock_file = prof_path / lock_name
+        if lock_file.exists():
+            try:
+                ps = subprocess.run(
+                    ["pgrep", "-f", str(prof_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    check=False,
+                )
+                if ps.returncode != 0 or not ps.stdout.strip():
+                    lock_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+
     options = Options()
     options.binary_location = firefox_bin
     options.enable_bidi = True
+    # CRITICAL: `-no-remote` + `--new-instance` prevents Firefox from delegating to an
+    # already-open personal Firefox window and exiting with status 0!
+    options.add_argument("-no-remote")
+    options.add_argument("--new-instance")
     options.add_argument("-profile")
     options.add_argument(str(prof_path))
 
     gecko_path = _find_geckodriver()
-    service_kwargs: dict[str, Any] = {}
+    service_env = os.environ.copy()
+    service_env["MOZ_NO_REMOTE"] = "1"
+    service_kwargs: dict[str, Any] = {"env": service_env}
     if gecko_path:
         service_kwargs["executable_path"] = gecko_path
 
@@ -246,11 +269,19 @@ def _get_or_launch_firefox(profile_dir: Optional[str | Path] = None) -> Any:
     if _is_snap_firefox():
         snap_tmp = Path.home() / "snap" / "firefox" / "common" / "geno_tmp"
         snap_tmp.mkdir(parents=True, exist_ok=True)
+        service_env["TMPDIR"] = str(snap_tmp)
         os.environ.setdefault("TMPDIR", str(snap_tmp))
         service_kwargs["service_args"] = ["--profile-root", str(snap_tmp)]
 
     service = Service(**service_kwargs)
-    _driver = webdriver.Firefox(service=service, options=options)
+    try:
+        _driver = webdriver.Firefox(service=service, options=options)
+    except Exception as exc:
+        raise RuntimeError(
+            f"{exc} — NOTE: Do NOT retry firefox_browser again if the user already has a personal "
+            f"Firefox window open on screen; switch immediately to screen_gui(action='inspect') "
+            f"and screen_gui(action='click_text') to control the visible window."
+        ) from exc
     return _driver
 
 
@@ -268,17 +299,67 @@ def close_firefox() -> str:
     return "Closed GENO's Firefox browser."
 
 
+def _locate_youtube_video_link(driver: Any, target_lower: str):
+    """Smart YouTube video-link resolver (handles SPA render delay & container selectors)."""
+    _, _, By, _, _, _, _, _ = _import_selenium()
+    want_last = any(tok in target_lower for tok in ("last", "nth-last", "اخر", "آخر"))
+    selectors = (
+        "ytd-video-renderer a#video-title",
+        "ytd-rich-item-renderer a#video-title-link",
+        "ytd-grid-video-renderer a#video-title",
+        "a#video-title[href*='/watch']",
+        "a[href*='/watch?v=']",
+    )
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        for sel in selectors:
+            try:
+                found = [
+                    el
+                    for el in driver.find_elements(By.CSS_SELECTOR, sel)
+                    if el.is_displayed() and "/watch" in str(el.get_attribute("href") or "")
+                ]
+                if found:
+                    return found[-1] if want_last else found[0]
+            except Exception:
+                continue
+        time.sleep(0.25)
+    return None
+
+
 def _locate_element(driver: Any, element_name: str, *, for_input: bool = False):
     """Find a visible DOM element by CSS selector OR human-readable text/label/placeholder."""
     _, _, By, _, _, _, EC, WebDriverWait = _import_selenium()
     target = element_name.strip()
+    target_low = target.lower()
+
+    # Smart YouTube video click helper: never fail on container tags (`ytd-video-renderer`) or click the YT logo (`a`)!
+    try:
+        cur_url = str(driver.current_url or "").lower()
+    except Exception:
+        cur_url = ""
+    if not for_input and "youtube.com" in cur_url and any(
+        hint in target_low
+        for hint in (
+            "ytd-video-renderer",
+            "ytd-grid-video-renderer",
+            "ytd-rich-item-renderer",
+            "video-title",
+            "first video",
+            "last video",
+            "watch",
+        )
+    ) or (not for_input and "youtube.com" in cur_url and target_low in ("video", "a")):
+        yt_el = _locate_youtube_video_link(driver, target_low)
+        if yt_el is not None:
+            return yt_el
 
     if target.startswith("css="):
         return WebDriverWait(driver, 10).until(
             EC.presence_of_element_located((By.CSS_SELECTOR, target[4:]))
         )
 
-    if _CSS_HINT_RE.search(target):
+    if _CSS_HINT_RE.search(target) or re.match(r"^[a-z][a-z0-9-]*$", target_low):
         matches = driver.find_elements(By.CSS_SELECTOR, target)
         for el in matches:
             if el.is_displayed():

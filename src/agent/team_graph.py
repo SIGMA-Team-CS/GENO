@@ -25,8 +25,10 @@ import logging
 import os
 import re
 import threading
+import time
 from contextvars import ContextVar
 from dataclasses import replace
+from datetime import datetime
 from typing import Annotated, Any, Dict, List, Optional, Sequence, TypedDict
 
 from langchain.agents import create_agent
@@ -189,28 +191,31 @@ _SYSTEM_PAT = re.compile(
     r"clipboard|paste|copy|lock\s+screen|sleep|suspend|shutdown|reboot|restart|minimize|maximize|workspace"
     r")\b|"
     r"(الصوت|صوت|اعلي|علي|وطي|اكتم|كتم|السطوع|سطوع|اضاءة|إضاءة|نور\s+الشاش|"
-    r"واي\s*فاي|الواي\s*فاي|بلوتوث|البلوتوث|البطارية|بطارية|الشحن|الساعة\s*كام|الساعه\s*كام|"
+    r"واي\s*فاي|الواي\s*فاي|بلوتوث|البلوتوث|البطارية|بطارية|الشحن|"
+    r"الساع[ةه]\s*(?:كام|الآن|الان|دلوقتي|الحالية)|(?:كم|ما)\s+الساع[ةه]|الوقت\s*(?:الآن|الان|كام|دلوقتي)|"
     r"شغل\s+الموسيقى|وقف\s+الموسيقى|الاغنية|الأغنية|الميديا|كليب\s*بورد|الحافظة|انسخ|اقفل\s+الشاشة|طفي\s+الجهاز|اعادة\s+تشغيل)",
     re.IGNORECASE,
 )
 
 _BROWSER_PAT = re.compile(
     r"\b("
-    r"chrome|chromium|firefox|browser|youtube|google\.com|gmail|whatsapp\s+web|github|groq|"
+    r"chrome|chromium|firefox|browser|youtube|video|current\s+page|google\.com|gmail|whatsapp\s+web|github|groq|"
     r"tab|tabs|website|webpage|http://|https://|www\.|url|console\.groq"
     r")\b|"
-    r"(كروم|جوجل\s*كروم|فايرفوكس|المتصفح|متصفح|يوتيوب|اليوتيوب|جيميل|واتساب\s+ويب|تاب|تبويب|موقع|صفحة\s+الويب|جروك)",
+    r"(كروم|جوجل\s*كروم|فاير\s*ف[اآو]كس|المتصفح|متصفح|يوتيوب|اليوتيوب|فيديو|الفيديو|جيميل|واتساب\s+ويب|"
+    r"تاب|تبويب|موقع|صفحة\s+الويب|الصفحة\s+الحالية|الصفحه\s+الحاليه|جروك)",
     re.IGNORECASE,
 )
 
 _DESKTOP_PAT = re.compile(
     r"\b("
-    r"screen|mouse|cursor|click|double\s+click|right\s+click|scroll|screenshot|ocr|"
+    r"screen|visual\s+control|mouse|cursor|click|double\s+click|right\s+click|left\s+click|scroll|screenshot|ocr|"
     r"camera|webcam|photo|pdf|word|docx|document|"
     r"terminal|bash|shell|script|folder|directory|file|files|mkdir|notepad|gedit|vscode|code|"
     r"calculator|nautilus|settings|language\s+settings|region\s*&\s*language|libreoffice|vlc|telegram|discord|window|app|application"
     r")\b|"
-    r"(الشاشة|الشاشه|الماوس|ماوس|المؤشر|اضغط|دوس|انقر|اسكرين|سكرين|لقطة\s+شاشة|"
+    r"(الشاشة|الشاشه|التحكم\s+(?:ال)?(?:بصري|وطري|مرئي)|تحكم\s+بصري|الماوس|ماوس|المؤشر|اضغط|دوس|انقر|كليك|"
+    r"اسكرين|سكرين|لقطة\s+شاشة|"
     r"كاميرا|الكاميرا|صورني|صورة\s+من\s+الكاميرا|بي\s*دي\s*اف|وورد|مستند|"
     r"تيرمينال|ملف|مجلد|فولدر|الألة\s+الحاسبة|الآلة\s+الحاسبة|حاسبة|"
     r"(?:ال)?إعدادات|(?:ال)?اعدادات|لغة\s+النظام|المنطقة\s+واللغة|(?:غي[ّ]?ر|تغيير|بد[ّ]?ل|حو[ّ]?ل)\s+(?:ال)?لغة|"
@@ -267,6 +272,23 @@ _FOLLOWUP_RETRY_PAT = re.compile(
     r"\b(try|again|retry|instead|still|also|now)\b|(تاني|جرب|حاول|برضو|لسه|بدل|دلوقتي)",
     re.IGNORECASE,
 )
+_CHAT_FOLLOWUP_ACTION_PAT = re.compile(
+    r"\b(yes|yeah|ok|okay|sure|do\s+it|go\s+ahead|try|use|proceed|continue)\b|"
+    r"(استخدم|جرب|جرّب|نفذ|نفّذ|اعمل|شغل|شغّل|افتح|آه|اه|أيوه|ايوه|نعم|تمام|ماشي|يلا)",
+    re.IGNORECASE,
+)
+_PREV_OFFERED_TOOL_PAT = re.compile(
+    r"(فشلت|فشل|أجرب|التحكم\s+البصري|البصري|فايرفوكس|المتصفح|النقر|الفيديو|الضغط|"
+    r"firefox|chrome|browser|screen_gui|visual|click|failed|try\s+again|retry)",
+    re.IGNORECASE,
+)
+_CORRECTION_FOLLOWUP_PAT = re.compile(
+    r"(وليس|مش\s+|أنا\s+ذكرت|انا\s+ذكرت|أنا\s+قلت|انا\s+قلت|قصدت|أقصد|اقصد|أنا\s+أريد|انا\s+اريد|انا\s+عايز|أنا\s+عايز|"
+    r"غلط|خطأ|لم\s+يتم|مشتغلش|مفتحش|ما\s+فتحش|ما\s+شتغلش|بدل|غيره|غيّره|أنت\s+حاليا\s+شغلت|انت\s+حاليا\s+شغلت|"
+    r"\b(?:i\s+meant|i\s+said|not\s+that|wrong|didn't\s+(?:open|click|play)|did\s+not\s+(?:open|click|play)|instead\s+of)\b)",
+    re.IGNORECASE,
+)
+_URL_EXTRACT_RE = re.compile(r"https?://[^\s)'\"<>]+")
 
 
 def classify_route(user_text: str) -> str:
@@ -335,7 +357,7 @@ def resolve_team_models(
     On non-Groq providers:
       - Both default to the user's configured model unless env overrides are set.
     """
-    is_groq = "groq.com" in (config.base_url or "").lower()
+    is_groq = any(h in (config.base_url or "").lower() for h in ("groq.com", "script.google.com"))
     env_parent = (os.getenv("GENO_PARENT_MODEL") or "").strip()
     env_sub = (os.getenv("GENO_SUBAGENT_MODEL") or "").strip()
     db_sub = ""
@@ -383,6 +405,7 @@ class TeamGraphState(TypedDict):
     route: str
     user_text: str
     language: str
+    thread_id: str
     final_text: str
     executed_records: List[Dict[str, Any]]
 
@@ -507,6 +530,8 @@ class GenoAgentTeam:
         self._scoped_specialists: Dict[tuple[str, ...], Any] = {}
         self._parent_agent: Any = None
         self._graph: Any = None
+        self._session_state: Dict[str, Dict[str, Any]] = {}
+        self._state_lock = threading.Lock()
 
         log.info(
             "GenoAgentTeam initialized (Parent=%s | Sub-Agents=%s)",
@@ -545,7 +570,7 @@ class GenoAgentTeam:
         middleware.append(self._mw["compact"]())
         middleware.append(self._mw["inline_recovery"](tool_names))
         middleware.append(self._mw["repeat_guard"]())
-        if "run_shell" in tool_names:
+        if tool_names & {"run_shell", "run_shell_script", "file_manager", "file_search"}:
             middleware.append(
                 self._mw["shell_confirm"](
                     self._confirm_destructive,
@@ -596,7 +621,7 @@ class GenoAgentTeam:
         middleware.append(self._mw["compact"]())
         middleware.append(self._mw["inline_recovery"](tool_names))
         middleware.append(self._mw["repeat_guard"]())
-        if "run_shell" in tool_names:
+        if tool_names & {"run_shell", "run_shell_script", "file_manager", "file_search"}:
             middleware.append(
                 self._mw["shell_confirm"](
                     self._confirm_destructive,
@@ -784,14 +809,38 @@ class GenoAgentTeam:
 
         def auto_router_node(state: TeamGraphState) -> Dict[str, Any]:
             user_text = state.get("user_text", "")
+            tid = state.get("thread_id", "")
             route = classify_route(user_text)
+            prev_msgs = list(state.get("messages") or [])[-6:-1]
+
+            with self._state_lock:
+                snap = dict(self._session_state.get(tid) or {})
+            has_recent_state = bool(snap) and (time.monotonic() - float(snap.get("updated_at") or 0.0)) <= 300.0
+
+            # If user is correcting a previous tool turn (e.g. "أنا ذكرت أسامة الزيرو وليس أسامة البيرو"
+            # or "أنت حاليا شغلت ... أنا أريد ..."), NEVER trap in `chat` or `info` — continue the last tool route!
+            if has_recent_state and route in ("chat", "chat_120b", "info") and _CORRECTION_FOLLOWUP_PAT.search(user_text or ""):
+                last_r = str(snap.get("last_route") or "")
+                if snap.get("active_browser"):
+                    route = "parent" if last_r == "parent" else "browser"
+                elif last_r in ("browser", "desktop", "system", "parent"):
+                    route = last_r
+                else:
+                    route = "parent"
+
+            # If user is accepting or following up on an action GENO just offered/failed
+            # (e.g. "استخدم التحكم البصري" / "آه جربها" / "yes do it"), never trap in `chat`!
+            if route == "chat" and prev_msgs and _CHAT_FOLLOWUP_ACTION_PAT.search(user_text or ""):
+                last_prev = _msg_to_text(getattr(prev_msgs[-1], "content", ""))
+                if _PREV_OFFERED_TOOL_PAT.search(last_prev):
+                    route = "parent"
             # If this looks like a retry/follow-up turn and recent context mentions another domain
             # (e.g. previous turn/memory asked for live news + files), escalate to Parent (120B)
             # so a single-domain specialist is never trapped without a needed tool like `web_search`.
             if route in ("desktop", "browser", "system", "info") and _FOLLOWUP_RETRY_PAT.search(user_text or ""):
                 recent_blob = " ".join(
                     _msg_to_text(getattr(m, "content", ""))
-                    for m in list(state.get("messages") or [])[-6:-1]
+                    for m in prev_msgs
                 )
                 if recent_blob:
                     ctx_domains = set()
@@ -815,14 +864,19 @@ class GenoAgentTeam:
 
         _CHAT_HALLUCINATED_TOOL_RE = re.compile(
             r"(?:\"action\"\s*:|\"steps\"\s*:|\"element_name\"\s*:|\"app_name\"\s*:|"
-            r"\b(?:browser_web_app|chrome_browser|firefox_browser|desktop_app|screen_gui|delegate_subagent|run_shell)\b)",
+            r"\b(?:browser_web_app|chrome_browser|firefox_browser|desktop_app|screen_gui|delegate_subagent|run_shell)\b|"
+            r"(?:تَمَّ|تمّ|تم)\s+(?:النقر|النّقر|الضغط|فتح|تشغيل|حذف|إنشاء|انشاء|تغيير|إيقاف|ايقاف)|"
+            r"(?:فُتِحَ|فتحت|شغلت|شغّلت|أوقفت|أُوقِفُ|اوقفت|نفذت|نفّذت|قمت\s+ب(?:فتح|النقر|الضغط|تشغيل|إيقاف))|"
+            r"\b(?:successfully\s+(?:opened|clicked|launched|closed|played|stopped)|(?:opened|clicked|played)\s+.+\s+successfully)\b)",
             re.IGNORECASE,
         )
 
         def _make_direct_chat_node(use_parent_model: bool):
             def chat_node(state: TeamGraphState) -> Dict[str, Any]:
                 mdl = self.parent_model if use_parent_model else self.subagent_model
-                msgs = [SystemMessage(content=DIRECT_CHAT_PROMPT), *list(state.get("messages") or [])]
+                now_local = datetime.now().strftime("%A, %Y-%m-%d %H:%M (%I:%M %p)")
+                chat_sys = f"{DIRECT_CHAT_PROMPT}\nCurrent local date & time: {now_local}."
+                msgs = [SystemMessage(content=chat_sys), *list(state.get("messages") or [])]
                 try:
                     resp = mdl.invoke(msgs)
                 except Exception:
@@ -933,6 +987,63 @@ class GenoAgentTeam:
         self._graph = builder.compile(checkpointer=self._checkpointer)
         return self._graph
 
+    def _format_session_state_prompt(self, thread_id: str) -> str:
+        with self._state_lock:
+            snap = dict(self._session_state.get(thread_id) or {})
+        if not snap:
+            return ""
+        if (time.monotonic() - float(snap.get("updated_at") or 0.0)) > 600.0:
+            return ""
+        parts: List[str] = []
+        if snap.get("active_browser"):
+            parts.append(f"active_browser={snap['active_browser']}")
+        if snap.get("last_url"):
+            parts.append(f"last_url={snap['last_url'][:160]}")
+        if snap.get("last_app"):
+            parts.append(f"last_app={snap['last_app']}")
+        if snap.get("last_steps"):
+            parts.append(f"last_steps={snap['last_steps']}")
+        if not parts:
+            return ""
+        browser_rule = ""
+        if snap.get("active_browser"):
+            ab = snap["active_browser"]
+            other = "chrome_browser" if ab == "firefox_browser" else "firefox_browser"
+            browser_rule = (
+                f" STAY in `{ab}` (do NOT switch to `{other}` unless the user explicitly asks for it). "
+                "When correcting a search or opening another video, continue directly from this open session."
+            )
+        return "[LIVE SESSION STATE — KNOW WHERE YOU ARE BEFORE ACTING]: " + " | ".join(parts) + "." + browser_rule
+
+    def _update_session_state(self, thread_id: str, res: Dict[str, Any], user_text: str) -> None:
+        recs = list((res or {}).get("executed_records") or [])
+        if not recs:
+            return
+        with self._state_lock:
+            snap = dict(self._session_state.get(thread_id) or {})
+        step_tags: List[str] = []
+        for rec in recs:
+            tname = str(rec.get("tool") or "").strip()
+            args = rec.get("args") if isinstance(rec.get("args"), dict) else {}
+            out = str(rec.get("output") or "")
+            ok = bool(rec.get("success", True))
+            act = str(args.get("action") or "")
+            step_tags.append(f"{tname}({act})" if act else tname)
+            if ok and tname in ("firefox_browser", "chrome_browser"):
+                snap["active_browser"] = tname
+            if ok and tname == "desktop_app" and args.get("app_name"):
+                snap["last_app"] = str(args.get("app_name"))
+            if ok:
+                m_url = _URL_EXTRACT_RE.search(out) or _URL_EXTRACT_RE.search(str(args.get("url") or args.get("text_data") or ""))
+                if m_url:
+                    snap["last_url"] = m_url.group(0)
+        snap["last_route"] = str((res or {}).get("route") or snap.get("last_route") or "parent")
+        snap["last_steps"] = " -> ".join(step_tags[-3:])
+        snap["last_user_text"] = (user_text or "")[:120]
+        snap["updated_at"] = time.monotonic()
+        with self._state_lock:
+            self._session_state[thread_id] = snap
+
     def invoke_turn(
         self,
         messages: List[BaseMessage],
@@ -941,17 +1052,29 @@ class GenoAgentTeam:
         thread_id: str,
         language: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self.graph.invoke(
+        in_messages = list(messages)
+        now_local = datetime.now().strftime("%A, %Y-%m-%d %H:%M (%I:%M %p)")
+        state_hint = self._format_session_state_prompt(thread_id)
+        ctx_line = f"[CURRENT LOCAL DATE & TIME]: {now_local}."
+        if state_hint:
+            ctx_line = f"{ctx_line}\n{state_hint}"
+        # Insert right before the current user turn so Parent, Specialists & Chat all know the exact real clock & live state
+        insert_at = max(0, len(in_messages) - 1)
+        in_messages.insert(insert_at, SystemMessage(content=ctx_line))
+        res = self.graph.invoke(
             {
-                "messages": messages,
+                "messages": in_messages,
                 "route": "",
                 "user_text": user_text,
                 "language": language or "",
+                "thread_id": thread_id,
                 "final_text": "",
                 "executed_records": [],
             },
             config={"configurable": {"thread_id": thread_id}},
         )
+        self._update_session_state(thread_id, res, user_text)
+        return res
 
     def resume_turn(self, approved: bool, *, thread_id: str) -> Dict[str, Any]:
         return self.graph.invoke(

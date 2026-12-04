@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -166,24 +167,44 @@ class GenoController:
             self._pending_thread_id = str(getattr(turn, "thread_id", "") or "")
             self._pending_interrupt = payload
 
+            tool_name_int = str(payload.get("tool") or "").strip().lower()
+            action_int = str(payload.get("action") or "").strip().lower()
+            target_path = str(payload.get("path") or "").strip()
             script = payload.get("script") or payload.get("value") or ""
             reason = payload.get("reason") or "modifying system state"
-            question = self._llm_response(
-                tool_name="confirmation",
-                tool_result=(
-                    f"The assistant wants to run a shell command: {script} "
-                    f"(Reason: {reason}). "
-                    "Ask the user briefly in plain language whether they want to run it. "
-                    "Do not execute anything yet."
-                ),
-            )
+
+            is_ar = (self.current_language or "ar").lower().startswith("ar")
+            if tool_name_int in ("file_manager", "file_search") and action_int == "delete":
+                short_name = os.path.basename(target_path.rstrip("/\\")) or target_path or "this item"
+                question = (
+                    f"هَلْ أَنْتَ مُتَأَكِّدٌ أَنَّكَ تُرِيدُ نَقْلَ {short_name} إِلَى سَلَّةِ الْمَحْذُوفَاتِ؟ قُلْ نَعَمْ لِلتَّأْكِيدِ أَوْ لَا لِلْإِلْغَاءِ"
+                    if is_ar
+                    else f"Are you sure you want to move {short_name} to Trash? Say yes to confirm or no to cancel."
+                )
+                log.info("awaiting confirmation for file_manager delete (move to Trash): %s", target_path)
+            else:
+                question = self._llm_response(
+                    tool_name="confirmation",
+                    tool_result=(
+                        f"The assistant wants to run a shell command: {script} "
+                        f"(Reason: {reason}). "
+                        "Ask the user briefly in plain language whether they want to run it. "
+                        "Do not execute anything yet."
+                    ),
+                )
+                if not (question or "").strip():
+                    question = (
+                        "هَلْ أَنْتَ مُتَأَكِّدٌ أَنَّكَ تُرِيدُ تَنْفِيذَ هَذَا الْأَمْرِ؟ قُلْ نَعَمْ لِلتَّأْكِيدِ أَوْ لَا لِلْإِلْغَاءِ"
+                        if is_ar
+                        else "Are you sure you want to run this command? Say yes to confirm or no to cancel."
+                    )
+                log.info("awaiting confirmation for shell command: %s", script)
 
             self.on_result(
                 None,
                 awaiting_confirmation=True,
                 message=question,
             )
-            log.info("awaiting confirmation for shell command: %s", script)
             return
 
         executed_records = list(getattr(turn, "executed_records", None) or [])

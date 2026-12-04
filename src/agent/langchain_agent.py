@@ -108,7 +108,7 @@ class AgentTurnResult:
 _ACTIVE_REACT_THREAD_ID: ContextVar[str] = ContextVar("_ACTIVE_REACT_THREAD_ID", default="")
 
 _HIGH_RISK_SHELL_TOKENS = (
-    "rm ", "rm\t", "rmdir ", "sudo ", "su ", "kill ", "pkill ", "killall ",
+    "rm ", "rm\t", "rmdir ", "unlink ", "shred ", "sudo ", "su ", "kill ", "pkill ", "killall ",
     "chmod ", "chown ", "chgrp ", "shutdown", "reboot", "poweroff",
     "apt ", "apt-get ", "dpkg ", "mount ", "umount ", "passwd", "userdel",
 )
@@ -123,12 +123,45 @@ def _build_shell_confirmation_middleware(
     confirm_destructive: bool,
     approved_threads: Optional[set[str]] = None,
 ):
-    """Pause the ReAct loop ONLY when `run_shell_script` runs a modifying command."""
+    """Pause the ReAct loop when `run_shell` runs a modifying command OR `file_manager` deletes a file/folder."""
 
     @wrap_tool_call
     def guard_shell_tool(request: Any, handler: Any) -> Any:
         tc = request.tool_call
         tc_name = tc.get("name")
+
+        # 1. Always confirm permanent file/folder deletion via `file_manager` / `file_search`
+        if tc_name in ("file_manager", "file_search"):
+            args = tc.get("args") or {}
+            act = str(args.get("action") or "").strip().lower()
+            if act in ("delete", "remove", "rm", "unlink", "rmdir", "trash") and confirm_destructive:
+                target_path = str(args.get("path") or args.get("query") or "").strip()
+                log.info("Requesting user confirmation before deleting path: %s", target_path)
+                approved = interrupt(
+                    {
+                        "tool": tc_name,
+                        "action": "delete",
+                        "path": target_path,
+                        "script": f"trash {target_path}",
+                        "reason": f"moving '{target_path}' to Trash",
+                    }
+                )
+                if not approved:
+                    return ToolMessage(
+                        content=json.dumps(
+                            {
+                                "status": "rejected",
+                                "reason": f"User declined deleting '{target_path}'. Do NOT delete it.",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        tool_call_id=tc.get("id") or "call_delete_rejected",
+                        name=tc_name,
+                    )
+                log.info("Executing user-approved delete for path: %s", target_path)
+                return handler(request)
+
+        # 2. Confirm modifying/destructive shell commands via `run_shell` / `run_shell_script`
         if tc_name in ("run_shell", "run_shell_script"):
             args = tc.get("args") or {}
             script = str(args.get("script") or "")
@@ -786,10 +819,23 @@ def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
                     time.sleep(sleep_s)
                     continue
 
-                # Transient network / 5xx / generic 429 without explicit delay
+                # Transient network / 5xx / generic 429 / Groq Harmony output_parse_failed
                 is_transient = any(
                     tok in low
-                    for tok in ("429", "rate limit", "rate_limit", "timeout", "timed out", "502", "503", "504", "connection", "overloaded")
+                    for tok in (
+                        "429",
+                        "rate limit",
+                        "rate_limit",
+                        "timeout",
+                        "timed out",
+                        "502",
+                        "503",
+                        "504",
+                        "connection",
+                        "overloaded",
+                        "output_parse_failed",
+                        "tool_use_failed",
+                    )
                 )
                 if not is_transient:
                     raise

@@ -2384,20 +2384,51 @@ def _run_single_screen_action(
         items = find_ocr_matches(target_text, line_boxes, word_boxes) if target_text.strip() else [
             b for b in line_boxes if _is_meaningful_ocr_text(b.text)
         ]
-        # Never let a small model blind itself with tiny max_elements (e.g. 10) that only show the top OS bar
-        effective_max = max(40, min(int(max_elements or 60), 80)) if not target_text.strip() else max(1, int(max_elements or 60))
+        # Detect video thumbnails on YouTube / video pages via duration badges (`12:34`, `1:05:20`)
+        # sitting in the bottom-right corner of 16:9 thumbnails inside the browser content area.
+        video_entries: list[str] = []
+        if not target_text.strip():
+            dur_re = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+            seen_vids: list[tuple[int, int]] = []
+            for cand_box in list(word_boxes) + list(line_boxes):
+                txt_c = (cand_box.text or "").strip()
+                if not dur_re.match(txt_c):
+                    continue
+                bx, by = cand_box.center
+                # Exclude OS top clock bar (`by < 140`) and narrow left sidebar (`bx < 240`)
+                if by < 140 or bx < 240:
+                    continue
+                # Shift from bottom-right duration badge into the center of the video thumbnail
+                vx = max(260, bx - 120)
+                vy = max(180, by - 55)
+                if any(abs(vx - sx) < 90 and abs(vy - sy) < 90 for sx, sy in seen_vids):
+                    continue
+                seen_vids.append((vx, vy))
+                video_entries.append(
+                    f"[VIDEO] ({vx}, {vy}) Video thumbnail #{len(seen_vids)} (duration {txt_c} — single left-click to open)"
+                )
+                if len(video_entries) >= 8:
+                    break
+
+        # Never let a small model blind itself with tiny max_elements (e.g. 10) that only show the top OS bar / sidebar
+        effective_max = max(65, min(int(max_elements or 80), 95)) if not target_text.strip() else max(1, int(max_elements or 60))
         shown = items[:effective_max]
         header = (
             f"Screen {dims[0]}x{dims[1]} via {backend} ({len(items)} matches, showing {len(shown)}) "
-            "[Tags: BUTTON/INPUT/ROW=clickable, LABEL/TEXT=read-only]:"
+            "[Tags: VIDEO=video thumbnail (single left-click!), BUTTON/INPUT/ROW=UI control, TEXT/LABEL=text or web link/title (single left-click in browsers; avoid left sidebar x<230)]:"
         )
-        if not shown:
+        if not shown and not video_entries:
             return True, header + "\n(No readable text detected on screen.)"
         lines_out = [header]
-        for i, box in enumerate(shown, start=1):
+        idx_num = 1
+        for ve in video_entries:
+            lines_out.append(f"{idx_num}. {ve}")
+            idx_num += 1
+        for box in shown:
             cx, cy = box.center
             role_tag = getattr(box, "role", "TEXT") or "TEXT"
-            lines_out.append(f"{i}. [{role_tag}] ({cx}, {cy}) {box.text}")
+            lines_out.append(f"{idx_num}. [{role_tag}] ({cx}, {cy}) {box.text}")
+            idx_num += 1
         return True, "\n".join(lines_out)
 
     if act in ("move", "move_to"):

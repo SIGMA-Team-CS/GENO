@@ -127,7 +127,7 @@ def provider_supports_reasoning_effort(base_url: str, model: str) -> bool:
     """Return True only when the target OpenAI-compatible provider/model accepts `reasoning_effort`."""
     low_url = (base_url or "").strip().lower()
     low_model = (model or "").strip().lower()
-    if "groq.com" in low_url:
+    if "groq.com" in low_url or "script.google.com" in low_url:
         return "gpt-oss" in low_model or "qwen" in low_model
     if "api.openai.com" in low_url:
         return any(low_model.startswith(prefix) for prefix in ("o1", "o3", "o4", "gpt-5", "gpt-6"))
@@ -273,13 +273,23 @@ def get_active_ai_context(base_llm_config: Any) -> Dict[str, Any]:
                 or PROVIDERS[0].default_model
             )
             if backend_url and auth_tok:
+                sub_reasoning = (
+                    getattr(base_llm_config, "reasoning_effort", "low") or "low"
+                    if provider_supports_reasoning_effort(backend_url, sub_model)
+                    else None
+                )
+                sub_max_tokens = max(
+                    int(getattr(base_llm_config, "max_tokens", 1200) or 1200),
+                    2048 if "gpt-oss" in sub_model.lower() else 1200,
+                )
                 sub_cfg = replace(
                     base_llm_config,
                     base_url=backend_url,
                     model=sub_model,
                     api_key=auth_tok,
                     timeout=max(float(getattr(base_llm_config, "timeout", 45.0) or 45.0), 45.0),
-                    reasoning_effort=None,
+                    max_tokens=sub_max_tokens,
+                    reasoning_effort=sub_reasoning,
                 )
                 return {
                     "ai_mode": "subscription",
