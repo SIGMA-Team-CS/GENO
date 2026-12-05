@@ -4043,21 +4043,94 @@ class GenoSettingsPage(ctk.CTkFrame):
             self._mcp_click_bound = True
 
     def _build_mcp_client_section(self):
-        """MCP Client card: collapsible Add form, Connected apps (Test/Edit/Delete), and 2-col App Catalog."""
+        """MCP Client card: HTTP/stdio Add form, Connected apps (Live Status/OAuth/Test/Edit/Toggle/Delete), and App Catalog."""
         from mcp_registry import load_mcp_servers
 
         self._mcp_client_servers = load_mcp_servers()
         self._mcp_client_adding = False
+        self._mcp_client_add_transport = "HTTP"
         self._mcp_client_add_auth = "API Key"
+        self._mcp_client_add_perm = "Ask Writes"
         self._mcp_client_add_error = ""
         self._mcp_client_editing_id = None
+        self._mcp_client_edit_perm = "Ask Writes"
         self._mcp_client_edit_error = ""
         self._mcp_client_confirm_delete_id = None
-        self._mcp_client_tests: dict[str, tuple[str, str]] = {}  # id -> ("testing"|"ok"|"err", detail)
+        self._mcp_client_tests: dict[str, tuple[str, str]] = {}  # id -> ("testing"|"ok"|"err"|"oauth", detail)
+        self._mcp_client_live_status: dict[str, dict] = {}  # id -> daemon mcp_status entry
 
         self._mcp_client_card = self._make_card(self.content)
         self._mcp_client_card.pack(fill="x", pady=(0, 14))
         self._render_mcp_client_card()
+        self._mcp_client_refresh_live_status()
+
+    @staticmethod
+    def _mcp_perm_label_to_mode(label: str) -> str:
+        return {
+            "Ask Writes": "ask_write",
+            "Ask All": "ask",
+            "Allow All": "allow",
+            "Deny": "deny",
+        }.get((label or "").strip(), "ask_write")
+
+    @staticmethod
+    def _mcp_perm_mode_to_label(mode: str) -> str:
+        return {
+            "ask_write": "Ask Writes",
+            "ask": "Ask All",
+            "allow": "Allow All",
+            "deny": "Deny",
+        }.get((mode or "ask_write").strip().lower(), "Ask Writes")
+
+    @staticmethod
+    def _mcp_parse_env_pairs(raw: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for chunk in (raw or "").replace("\n", ",").split(","):
+            item = chunk.strip()
+            if not item or "=" not in item:
+                continue
+            k, _, v = item.partition("=")
+            ck = k.strip()
+            cv = v.strip()
+            if ck and cv:
+                out[ck] = cv
+        return out
+
+    @staticmethod
+    def _mcp_format_endpoint(srv: dict) -> str:
+        if str(srv.get("transport") or "streamable_http").lower() == "stdio":
+            cmd = str(srv.get("command") or "").strip()
+            args = srv.get("args") or []
+            arg_str = " ".join(str(a) for a in args).strip()
+            return f"stdio://{cmd} {arg_str}".strip()
+        return str(srv.get("url") or "").strip()
+
+    def _mcp_client_refresh_live_status(self):
+        def _worker():
+            try:
+                from ipc import GenoIPCClient
+
+                reply = GenoIPCClient().get_mcp_status(timeout=1.5)
+                if not reply or not reply.get("ok"):
+                    return
+                live_map = {
+                    str(item.get("server_id") or ""): item
+                    for item in (reply.get("servers") or [])
+                    if isinstance(item, dict) and item.get("server_id")
+                }
+
+                def _apply():
+                    if not self.winfo_exists():
+                        return
+                    self._mcp_client_live_status = live_map
+                    self._render_mcp_client_card()
+
+                if self.winfo_exists():
+                    self.after(0, _apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="geno-mcp-status", daemon=True).start()
 
     def _render_mcp_client_card(self):
         card = getattr(self, "_mcp_client_card", None)
@@ -4068,7 +4141,7 @@ class GenoSettingsPage(ctk.CTkFrame):
 
         from mcp_registry import MCP_APP_CATALOG
 
-        # --- Header row: "M C P   C L I E N T" + coral "Add" pill button ---
+        # --- Header row: "M C P   C L I E N T" + Refresh & Add buttons ---
         head = ctk.CTkFrame(card, fg_color="transparent")
         head.pack(fill="x", padx=18, pady=(16, 10))
         ctk.CTkLabel(
@@ -4078,9 +4151,26 @@ class GenoSettingsPage(ctk.CTkFrame):
             text_color=TEXT_SECONDARY,
         ).pack(side="left")
 
+        head_actions = ctk.CTkFrame(head, fg_color="transparent")
+        head_actions.pack(side="right")
+        ctk.CTkButton(
+            head_actions,
+            text="Refresh",
+            width=70,
+            height=30,
+            corner_radius=15,
+            fg_color=BG_CARD,
+            hover_color="#232329",
+            border_width=1,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self._mcp_client_refresh_live_status,
+        ).pack(side="left", padx=(0, 8))
+
         if not self._mcp_client_adding:
             ctk.CTkButton(
-                head,
+                head_actions,
                 text="Add",
                 width=66,
                 height=30,
@@ -4090,12 +4180,29 @@ class GenoSettingsPage(ctk.CTkFrame):
                 text_color=TEXT_DARK,
                 font=(FONT_FAMILY, 12, "bold"),
                 command=self._mcp_client_open_add_form,
-            ).pack(side="right")
+            ).pack(side="left")
 
         # --- Collapsible Add Server Form ---
         if self._mcp_client_adding:
             form = ctk.CTkFrame(card, fg_color="transparent")
             form.pack(fill="x", padx=18, pady=(4, 6))
+
+            # Row 0: Transport switcher (HTTP | Local (stdio))
+            r_tr = ctk.CTkFrame(form, fg_color="transparent")
+            r_tr.pack(fill="x", pady=(0, 8))
+            r_tr.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(
+                r_tr, text="TRANSPORT", width=84, anchor="w",
+                font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+            ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+            tr_holder = ctk.CTkFrame(r_tr, fg_color="transparent")
+            tr_holder.grid(row=0, column=1, sticky="w")
+            VoiceSegmentedControl(
+                tr_holder,
+                values=["HTTP", "Local (stdio)"],
+                initial=self._mcp_client_add_transport,
+                command=self._mcp_client_on_transport_change,
+            ).pack(side="left")
 
             # Row 1: Name
             r_name = ctk.CTkFrame(form, fg_color="transparent")
@@ -4109,82 +4216,157 @@ class GenoSettingsPage(ctk.CTkFrame):
                 r_name, height=38, corner_radius=10,
                 fg_color=BG_INPUT, border_width=1, border_color=BORDER_INPUT,
                 font=(FONT_FAMILY, 12), text_color=TEXT_PRIMARY,
-                placeholder_text="e.g. Files, Calendar",
+                placeholder_text="e.g. GitHub, Slack, Files",
                 placeholder_text_color="#5A5A63",
             )
             self._mcp_add_name_entry.grid(row=0, column=1, sticky="ew")
 
-            # Row 2: Base URL
-            r_url = ctk.CTkFrame(form, fg_color="transparent")
-            r_url.pack(fill="x", pady=(0, 8))
-            r_url.grid_columnconfigure(1, weight=1)
-            ctk.CTkLabel(
-                r_url, text="BASE URL", width=84, anchor="w",
-                font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
-            ).grid(row=0, column=0, sticky="w", padx=(0, 12))
-            self._mcp_add_url_entry = ctk.CTkEntry(
-                r_url, height=38, corner_radius=10,
-                fg_color=BG_INPUT, border_width=1,
-                border_color=ACCENT_RED if self._mcp_client_add_error else BORDER_INPUT,
-                font=(FONT_MONO, 12), text_color=TEXT_PRIMARY,
-                placeholder_text="http://127.0.0.1:8000/mcp",
-                placeholder_text_color="#5A5A63",
-            )
-            self._mcp_add_url_entry.grid(row=0, column=1, sticky="ew")
-
-            # Row 3: Auth method switcher (API Key | OAuth | None) — makes OAuth wiring effortless later
-            r_auth = ctk.CTkFrame(form, fg_color="transparent")
-            r_auth.pack(fill="x", pady=(0, 8))
-            r_auth.grid_columnconfigure(1, weight=1)
-            ctk.CTkLabel(
-                r_auth, text="AUTH", width=84, anchor="w",
-                font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
-            ).grid(row=0, column=0, sticky="w", padx=(0, 12))
-            auth_holder = ctk.CTkFrame(r_auth, fg_color="transparent")
-            auth_holder.grid(row=0, column=1, sticky="w")
-            VoiceSegmentedControl(
-                auth_holder,
-                values=["API Key", "OAuth", "None"],
-                initial=self._mcp_client_add_auth,
-                command=self._mcp_client_on_auth_mode_change,
-            ).pack(side="left")
-
-            # Row 4: API Key (when API Key auth) or OAuth hint + Connect / Cancel actions
-            r_key = ctk.CTkFrame(form, fg_color="transparent")
-            r_key.pack(fill="x", pady=(0, 4))
-            r_key.grid_columnconfigure(1, weight=1)
+            is_stdio = self._mcp_client_add_transport == "Local (stdio)"
+            self._mcp_add_url_entry = None
             self._mcp_add_key_entry = None
-            if self._mcp_client_add_auth == "API Key":
+            self._mcp_add_cmd_entry = None
+            self._mcp_add_args_entry = None
+            self._mcp_add_env_entry = None
+
+            if not is_stdio:
+                # Row 2 (HTTP): Base URL
+                r_url = ctk.CTkFrame(form, fg_color="transparent")
+                r_url.pack(fill="x", pady=(0, 8))
+                r_url.grid_columnconfigure(1, weight=1)
                 ctk.CTkLabel(
-                    r_key, text="API KEY", width=84, anchor="w",
+                    r_url, text="BASE URL", width=84, anchor="w",
                     font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
                 ).grid(row=0, column=0, sticky="w", padx=(0, 12))
-                self._mcp_add_key_entry = ctk.CTkEntry(
-                    r_key, height=38, corner_radius=10, show="•",
-                    fg_color=BG_INPUT, border_width=1, border_color=BORDER_INPUT,
+                self._mcp_add_url_entry = ctk.CTkEntry(
+                    r_url, height=38, corner_radius=10,
+                    fg_color=BG_INPUT, border_width=1,
+                    border_color=ACCENT_RED if self._mcp_client_add_error else BORDER_INPUT,
                     font=(FONT_MONO, 12), text_color=TEXT_PRIMARY,
-                    placeholder_text="Optional",
+                    placeholder_text="https://mcp.example.com/mcp",
                     placeholder_text_color="#5A5A63",
                 )
-                self._mcp_add_key_entry.grid(row=0, column=1, sticky="ew", padx=(0, 12))
-            elif self._mcp_client_add_auth == "OAuth":
+                self._mcp_add_url_entry.grid(row=0, column=1, sticky="ew")
+
+                # Row 3 (HTTP): Auth method switcher (API Key | OAuth | None)
+                r_auth = ctk.CTkFrame(form, fg_color="transparent")
+                r_auth.pack(fill="x", pady=(0, 8))
+                r_auth.grid_columnconfigure(1, weight=1)
                 ctk.CTkLabel(
-                    r_key, text="OAUTH 2.0", width=84, anchor="w",
+                    r_auth, text="AUTH", width=84, anchor="w",
                     font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
                 ).grid(row=0, column=0, sticky="w", padx=(0, 12))
-                ctk.CTkLabel(
-                    r_key,
-                    text="Browser OAuth PKCE sign-in will launch when connecting.",
-                    anchor="w",
-                    font=(FONT_FAMILY, 11),
-                    text_color=TEXT_SECONDARY,
-                ).grid(row=0, column=1, sticky="w", padx=(0, 12))
-            else:
-                ctk.CTkLabel(
-                    r_key, text="", width=84,
-                ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+                auth_holder = ctk.CTkFrame(r_auth, fg_color="transparent")
+                auth_holder.grid(row=0, column=1, sticky="w")
+                VoiceSegmentedControl(
+                    auth_holder,
+                    values=["API Key", "OAuth", "None"],
+                    initial=self._mcp_client_add_auth,
+                    command=self._mcp_client_on_auth_mode_change,
+                ).pack(side="left")
 
-            btn_box = ctk.CTkFrame(r_key, fg_color="transparent")
+                # Row 4 (HTTP): API Key or OAuth hint
+                if self._mcp_client_add_auth == "API Key":
+                    r_key = ctk.CTkFrame(form, fg_color="transparent")
+                    r_key.pack(fill="x", pady=(0, 8))
+                    r_key.grid_columnconfigure(1, weight=1)
+                    ctk.CTkLabel(
+                        r_key, text="API KEY", width=84, anchor="w",
+                        font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+                    ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+                    self._mcp_add_key_entry = ctk.CTkEntry(
+                        r_key, height=38, corner_radius=10, show="•",
+                        fg_color=BG_INPUT, border_width=1, border_color=BORDER_INPUT,
+                        font=(FONT_MONO, 12), text_color=TEXT_PRIMARY,
+                        placeholder_text="Stored strictly in OS Keyring (optional)",
+                        placeholder_text_color="#5A5A63",
+                    )
+                    self._mcp_add_key_entry.grid(row=0, column=1, sticky="ew")
+                elif self._mcp_client_add_auth == "OAuth":
+                    r_oa = ctk.CTkFrame(form, fg_color="transparent")
+                    r_oa.pack(fill="x", pady=(0, 8))
+                    r_oa.grid_columnconfigure(1, weight=1)
+                    ctk.CTkLabel(
+                        r_oa, text="OAUTH 2.0", width=84, anchor="w",
+                        font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+                    ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+                    ctk.CTkLabel(
+                        r_oa,
+                        text="Browser OAuth 2.0 PKCE sign-in available via 'Sign In' after adding.",
+                        anchor="w",
+                        font=(FONT_FAMILY, 11),
+                        text_color=TEXT_SECONDARY,
+                    ).grid(row=0, column=1, sticky="w")
+            else:
+                # Row 2 (stdio): Command
+                r_cmd = ctk.CTkFrame(form, fg_color="transparent")
+                r_cmd.pack(fill="x", pady=(0, 8))
+                r_cmd.grid_columnconfigure(1, weight=1)
+                ctk.CTkLabel(
+                    r_cmd, text="COMMAND", width=84, anchor="w",
+                    font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+                ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+                self._mcp_add_cmd_entry = ctk.CTkEntry(
+                    r_cmd, height=38, corner_radius=10,
+                    fg_color=BG_INPUT, border_width=1,
+                    border_color=ACCENT_RED if self._mcp_client_add_error else BORDER_INPUT,
+                    font=(FONT_MONO, 12), text_color=TEXT_PRIMARY,
+                    placeholder_text="e.g. npx, uvx, python3",
+                    placeholder_text_color="#5A5A63",
+                )
+                self._mcp_add_cmd_entry.grid(row=0, column=1, sticky="ew")
+
+                # Row 3 (stdio): Args
+                r_args = ctk.CTkFrame(form, fg_color="transparent")
+                r_args.pack(fill="x", pady=(0, 8))
+                r_args.grid_columnconfigure(1, weight=1)
+                ctk.CTkLabel(
+                    r_args, text="ARGS", width=84, anchor="w",
+                    font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+                ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+                self._mcp_add_args_entry = ctk.CTkEntry(
+                    r_args, height=38, corner_radius=10,
+                    fg_color=BG_INPUT, border_width=1, border_color=BORDER_INPUT,
+                    font=(FONT_MONO, 12), text_color=TEXT_PRIMARY,
+                    placeholder_text="e.g. -y @modelcontextprotocol/server-github",
+                    placeholder_text_color="#5A5A63",
+                )
+                self._mcp_add_args_entry.grid(row=0, column=1, sticky="ew")
+
+                # Row 4 (stdio): Env vars (sensitive keys auto-stored in Keyring)
+                r_env = ctk.CTkFrame(form, fg_color="transparent")
+                r_env.pack(fill="x", pady=(0, 8))
+                r_env.grid_columnconfigure(1, weight=1)
+                ctk.CTkLabel(
+                    r_env, text="ENV VARS", width=84, anchor="w",
+                    font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+                ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+                self._mcp_add_env_entry = ctk.CTkEntry(
+                    r_env, height=38, corner_radius=10,
+                    fg_color=BG_INPUT, border_width=1, border_color=BORDER_INPUT,
+                    font=(FONT_MONO, 12), text_color=TEXT_PRIMARY,
+                    placeholder_text="Optional: KEY=VALUE, TOKEN=... (secrets saved to Keyring)",
+                    placeholder_text_color="#5A5A63",
+                )
+                self._mcp_add_env_entry.grid(row=0, column=1, sticky="ew")
+
+            # Row 5: Permission policy + Connect / Cancel buttons
+            r_perm = ctk.CTkFrame(form, fg_color="transparent")
+            r_perm.pack(fill="x", pady=(0, 4))
+            r_perm.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(
+                r_perm, text="SAFETY", width=84, anchor="w",
+                font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+            ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+            perm_holder = ctk.CTkFrame(r_perm, fg_color="transparent")
+            perm_holder.grid(row=0, column=1, sticky="w")
+            VoiceSegmentedControl(
+                perm_holder,
+                values=["Ask Writes", "Ask All", "Allow All"],
+                initial=self._mcp_client_add_perm,
+                command=lambda v: setattr(self, "_mcp_client_add_perm", v),
+            ).pack(side="left")
+
+            btn_box = ctk.CTkFrame(r_perm, fg_color="transparent")
             btn_box.grid(row=0, column=2, sticky="e")
             ctk.CTkButton(
                 btn_box, text="Connect", width=86, height=36, corner_radius=18,
@@ -4297,6 +4479,8 @@ class GenoSettingsPage(ctk.CTkFrame):
         sid = srv["id"]
         is_editing = self._mcp_client_editing_id == sid
         is_confirming = self._mcp_client_confirm_delete_id == sid
+        is_stdio = str(srv.get("transport") or "streamable_http").lower() == "stdio"
+        is_enabled = bool(srv.get("enabled", True))
 
         row_card = ctk.CTkFrame(
             parent,
@@ -4308,8 +4492,11 @@ class GenoSettingsPage(ctk.CTkFrame):
         row_card.pack(fill="x", pady=4)
 
         if is_editing:
-            edit_row = ctk.CTkFrame(row_card, fg_color="transparent")
-            edit_row.pack(fill="x", padx=12, pady=10)
+            edit_wrap = ctk.CTkFrame(row_card, fg_color="transparent")
+            edit_wrap.pack(fill="x", padx=12, pady=10)
+
+            edit_row = ctk.CTkFrame(edit_wrap, fg_color="transparent")
+            edit_row.pack(fill="x", pady=(0, 8))
             edit_row.grid_columnconfigure(0, weight=1)
             edit_row.grid_columnconfigure(1, weight=2)
 
@@ -4321,13 +4508,26 @@ class GenoSettingsPage(ctk.CTkFrame):
             name_ent.insert(0, srv["name"])
             name_ent.grid(row=0, column=0, sticky="ew", padx=(0, 8))
 
-            url_ent = ctk.CTkEntry(
-                edit_row, height=34, corner_radius=9,
-                fg_color="#0B0B0D", border_width=1, border_color=BORDER_INPUT,
-                font=(FONT_MONO, 11), text_color=TEXT_PRIMARY,
-            )
-            url_ent.insert(0, srv["url"])
-            url_ent.grid(row=0, column=1, sticky="ew", padx=(0, 10))
+            if is_stdio:
+                cmd_ent = ctk.CTkEntry(
+                    edit_row, height=34, corner_radius=9,
+                    fg_color="#0B0B0D", border_width=1, border_color=BORDER_INPUT,
+                    font=(FONT_MONO, 11), text_color=TEXT_PRIMARY,
+                    placeholder_text="command args...",
+                )
+                cur_cmd_line = " ".join([str(srv.get("command") or ""), *[str(a) for a in (srv.get("args") or [])]]).strip()
+                cmd_ent.insert(0, cur_cmd_line)
+                cmd_ent.grid(row=0, column=1, sticky="ew", padx=(0, 10))
+                target_ent = cmd_ent
+            else:
+                url_ent = ctk.CTkEntry(
+                    edit_row, height=34, corner_radius=9,
+                    fg_color="#0B0B0D", border_width=1, border_color=BORDER_INPUT,
+                    font=(FONT_MONO, 11), text_color=TEXT_PRIMARY,
+                )
+                url_ent.insert(0, srv.get("url", ""))
+                url_ent.grid(row=0, column=1, sticky="ew", padx=(0, 10))
+                target_ent = url_ent
 
             act_box = ctk.CTkFrame(edit_row, fg_color="transparent")
             act_box.grid(row=0, column=2, sticky="e")
@@ -4335,7 +4535,7 @@ class GenoSettingsPage(ctk.CTkFrame):
                 act_box, text="Save", width=62, height=32, corner_radius=16,
                 fg_color=ACCENT_RED, hover_color=ACCENT_RED_HOV, text_color=TEXT_DARK,
                 font=(FONT_FAMILY, 11, "bold"),
-                command=lambda s=srv, ne=name_ent, ue=url_ent: self._mcp_client_save_edit(s, ne.get(), ue.get()),
+                command=lambda s=srv, ne=name_ent, te=target_ent: self._mcp_client_save_edit(s, ne.get(), te.get()),
             ).pack(side="left", padx=(0, 6))
             ctk.CTkButton(
                 act_box, text="Cancel", width=66, height=32, corner_radius=16,
@@ -4343,6 +4543,19 @@ class GenoSettingsPage(ctk.CTkFrame):
                 border_width=1, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
                 font=(FONT_FAMILY, 11, "bold"),
                 command=self._mcp_client_cancel_edit,
+            ).pack(side="left")
+
+            perm_row = ctk.CTkFrame(edit_wrap, fg_color="transparent")
+            perm_row.pack(fill="x")
+            ctk.CTkLabel(
+                perm_row, text="SAFETY", width=60, anchor="w",
+                font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_SECONDARY,
+            ).pack(side="left", padx=(0, 8))
+            VoiceSegmentedControl(
+                perm_row,
+                values=["Ask Writes", "Ask All", "Allow All", "Deny"],
+                initial=self._mcp_client_edit_perm,
+                command=lambda v: setattr(self, "_mcp_client_edit_perm", v),
             ).pack(side="left")
 
             if self._mcp_client_edit_error:
@@ -4357,33 +4570,57 @@ class GenoSettingsPage(ctk.CTkFrame):
         info_box = ctk.CTkFrame(row_card, fg_color="transparent")
         info_box.grid(row=0, column=0, sticky="ew", padx=(12, 10), pady=9)
 
-        auth_tag = {"oauth": "OAuth", "api_key": "API Key", "none": "Open"}.get(srv.get("auth_type", "api_key"), "MCP")
+        tr_tag = "stdio" if is_stdio else "HTTP"
+        auth_tag = {"oauth": "OAuth", "api_key": "API Key", "bearer": "Bearer", "none": "Open"}.get(
+            str(srv.get("auth_type", "api_key")).lower(), "MCP"
+        )
+        perm_tag = self._mcp_perm_mode_to_label(str(srv.get("permission_mode", "ask_write")))
+        meta_parts = [srv["name"], tr_tag] if is_stdio else [srv["name"], tr_tag, auth_tag]
+        meta_parts.append(perm_tag)
         ctk.CTkLabel(
-            info_box, text=f"{srv['name']}  ·  {auth_tag}", anchor="w",
-            font=(FONT_FAMILY, 13, "bold"), text_color=TEXT_PRIMARY,
+            info_box, text="  ·  ".join(meta_parts), anchor="w",
+            font=(FONT_FAMILY, 13, "bold"), text_color=TEXT_PRIMARY if is_enabled else TEXT_SECONDARY,
         ).pack(anchor="w")
         ctk.CTkLabel(
-            info_box, text=srv["url"], anchor="w",
+            info_box, text=self._mcp_format_endpoint(srv), anchor="w",
             font=(FONT_MONO, 11), text_color=TEXT_SECONDARY,
         ).pack(anchor="w")
 
-        # Status badge
+        # Status badge (transient action > live daemon status > fallback)
         test_state = self._mcp_client_tests.get(sid)
-        if srv.get("status") == "connecting":
+        live_st = self._mcp_client_live_status.get(sid)
+        if not is_enabled:
+            st_txt, st_col = "DISABLED", TEXT_SECONDARY
+        elif srv.get("status") == "connecting":
             st_txt, st_col = "CONNECTING…", TEXT_SECONDARY
         elif test_state and test_state[0] == "testing":
             st_txt, st_col = "TESTING…", TEXT_SECONDARY
+        elif test_state and test_state[0] == "oauth":
+            st_txt, st_col = "SIGNING IN…", TEXT_SECONDARY
         elif test_state and test_state[0] == "ok":
             st_txt, st_col = "TEST PASSED", TEXT_GREEN
         elif test_state and test_state[0] == "err":
             st_txt, st_col = "TEST FAILED", ACCENT_RED
+        elif live_st:
+            lstate = str(live_st.get("state") or "").lower()
+            tcount = int(live_st.get("tool_count") or 0)
+            if lstate == "connected":
+                st_txt, st_col = f"CONNECTED · {tcount} TOOLS", TEXT_GREEN
+            elif lstate == "connecting":
+                st_txt, st_col = "CONNECTING…", TEXT_SECONDARY
+            elif lstate == "error":
+                st_txt, st_col = "ERROR", ACCENT_RED
+            elif lstate == "disabled":
+                st_txt, st_col = "DISABLED", TEXT_SECONDARY
+            else:
+                st_txt, st_col = "READY", TEXT_SECONDARY
         else:
-            st_txt, st_col = "CONNECTED", ACCENT_RED
+            st_txt, st_col = "SAVED", TEXT_SECONDARY
 
         ctk.CTkLabel(
             row_card, text=st_txt,
             font=(FONT_FAMILY, 10, "bold"), text_color=st_col,
-        ).grid(row=0, column=1, sticky="e", padx=(4, 12))
+        ).grid(row=0, column=1, sticky="e", padx=(4, 10))
 
         actions = ctk.CTkFrame(row_card, fg_color="transparent")
         actions.grid(row=0, column=2, sticky="e", padx=(0, 10), pady=8)
@@ -4404,24 +4641,42 @@ class GenoSettingsPage(ctk.CTkFrame):
                 command=self._mcp_client_cancel_delete,
             ).pack(side="left")
         else:
-            busy_test = srv.get("status") == "connecting" or bool(test_state and test_state[0] == "testing")
+            busy = srv.get("status") == "connecting" or bool(test_state and test_state[0] in ("testing", "oauth"))
+            if not is_stdio and str(srv.get("auth_type") or "").lower() == "oauth":
+                ctk.CTkButton(
+                    actions, text="Sign In", width=62, height=30, corner_radius=15,
+                    fg_color=ACCENT_RED_BG, hover_color="#3D1A1C",
+                    border_width=1, border_color=ACCENT_RED, text_color=ACCENT_RED,
+                    font=(FONT_FAMILY, 11, "bold"),
+                    state="disabled" if busy else "normal",
+                    command=lambda s=srv: self._mcp_client_start_oauth(s),
+                ).pack(side="left", padx=(0, 6))
+
             ctk.CTkButton(
-                actions, text="Test", width=54, height=30, corner_radius=15,
+                actions, text="On" if is_enabled else "Off", width=44, height=30, corner_radius=15,
+                fg_color=BG_CARD, hover_color="#232329",
+                border_width=1, border_color=TEXT_GREEN if is_enabled else BORDER_INPUT,
+                text_color=TEXT_GREEN if is_enabled else TEXT_SECONDARY,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=lambda s=srv: self._mcp_client_toggle_enabled(s),
+            ).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(
+                actions, text="Test", width=52, height=30, corner_radius=15,
                 fg_color=BG_CARD, hover_color="#232329",
                 border_width=1, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
                 font=(FONT_FAMILY, 11, "bold"),
-                state="disabled" if busy_test else "normal",
+                state="disabled" if busy else "normal",
                 command=lambda s=srv: self._mcp_client_test_server(s),
             ).pack(side="left", padx=(0, 6))
             ctk.CTkButton(
-                actions, text="Edit", width=52, height=30, corner_radius=15,
+                actions, text="Edit", width=50, height=30, corner_radius=15,
                 fg_color=BG_CARD, hover_color="#232329",
                 border_width=1, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
                 font=(FONT_FAMILY, 11, "bold"),
                 command=lambda s_id=sid: self._mcp_client_start_edit(s_id),
             ).pack(side="left", padx=(0, 6))
             ctk.CTkButton(
-                actions, text="Delete", width=62, height=30, corner_radius=15,
+                actions, text="Delete", width=60, height=30, corner_radius=15,
                 fg_color=BG_CARD, hover_color="#232329",
                 border_width=1, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
                 font=(FONT_FAMILY, 11, "bold"),
@@ -4441,8 +4696,15 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._mcp_client_add_error = ""
         self._render_mcp_client_card()
 
+    def _mcp_client_on_transport_change(self, val: str):
+        cur_name = self._mcp_add_name_entry.get() if getattr(self, "_mcp_add_name_entry", None) and self._mcp_add_name_entry.winfo_exists() else ""
+        self._mcp_client_add_transport = val
+        self._mcp_client_add_error = ""
+        self._render_mcp_client_card()
+        if getattr(self, "_mcp_add_name_entry", None) and self._mcp_add_name_entry.winfo_exists() and cur_name:
+            self._mcp_add_name_entry.insert(0, cur_name)
+
     def _mcp_client_on_auth_mode_change(self, val: str):
-        # Preserve typed Name & Base URL when switching Auth mode
         cur_name = self._mcp_add_name_entry.get() if getattr(self, "_mcp_add_name_entry", None) and self._mcp_add_name_entry.winfo_exists() else ""
         cur_url = self._mcp_add_url_entry.get() if getattr(self, "_mcp_add_url_entry", None) and self._mcp_add_url_entry.winfo_exists() else ""
         self._mcp_client_add_auth = val
@@ -4453,9 +4715,68 @@ class GenoSettingsPage(ctk.CTkFrame):
             self._mcp_add_url_entry.insert(0, cur_url)
 
     def _mcp_client_submit_add_form(self):
+        import shlex
+        from mcp_client.models import validate_stdio_command
         from mcp_registry import derive_mcp_name, is_valid_mcp_url, upsert_mcp_server
 
         raw_name = self._mcp_add_name_entry.get().strip() if getattr(self, "_mcp_add_name_entry", None) else ""
+        perm_mode = self._mcp_perm_label_to_mode(self._mcp_client_add_perm)
+        is_stdio = self._mcp_client_add_transport == "Local (stdio)"
+        sid = f"custom-{int(time.time() * 1000)}"
+
+        if is_stdio:
+            raw_cmd = self._mcp_add_cmd_entry.get().strip() if getattr(self, "_mcp_add_cmd_entry", None) else ""
+            raw_args = self._mcp_add_args_entry.get().strip() if getattr(self, "_mcp_add_args_entry", None) else ""
+            raw_env = self._mcp_add_env_entry.get().strip() if getattr(self, "_mcp_add_env_entry", None) else ""
+            if not validate_stdio_command(raw_cmd):
+                self._mcp_client_add_error = "Enter a valid executable command (e.g. npx, uvx, python3)"
+                self._render_mcp_client_card()
+                return
+            try:
+                parsed_args = shlex.split(raw_args) if raw_args else []
+            except ValueError as exc:
+                self._mcp_client_add_error = f"Invalid arguments: {exc}"
+                self._render_mcp_client_card()
+                return
+            parsed_env = self._mcp_parse_env_pairs(raw_env)
+            label = derive_mcp_name(raw_name, "", raw_cmd)
+
+            self._mcp_client_adding = False
+            self._mcp_client_add_error = ""
+            pending = {
+                "id": sid,
+                "name": label,
+                "transport": "stdio",
+                "url": "",
+                "command": raw_cmd,
+                "args": parsed_args,
+                "auth_type": "none",
+                "permission_mode": perm_mode,
+                "custom": True,
+                "enabled": True,
+                "has_secret": bool(parsed_env),
+                "status": "connecting",
+            }
+            self._mcp_client_servers.append(pending)
+            self._render_mcp_client_card()
+
+            def _persist_stdio():
+                upsert_mcp_server(
+                    name=label,
+                    server_id=sid,
+                    transport="stdio",
+                    command=raw_cmd,
+                    args=parsed_args,
+                    env=parsed_env or None,
+                    auth_type="none",
+                    permission_mode=perm_mode,
+                    custom=True,
+                )
+
+            threading.Thread(target=_persist_stdio, name="geno-mcp-save", daemon=True).start()
+            self.after(900, lambda s_id=sid: self._mcp_client_finish_connecting(s_id))
+            return
+
         raw_url = self._mcp_add_url_entry.get().strip() if getattr(self, "_mcp_add_url_entry", None) else ""
         raw_key = self._mcp_add_key_entry.get().strip() if getattr(self, "_mcp_add_key_entry", None) else ""
 
@@ -4470,7 +4791,6 @@ class GenoSettingsPage(ctk.CTkFrame):
 
         auth_map = {"API Key": "api_key", "OAuth": "oauth", "None": "none"}
         auth_type = auth_map.get(self._mcp_client_add_auth, "api_key")
-        sid = f"custom-{int(time.time() * 1000)}"
         label = derive_mcp_name(raw_name, raw_url)
 
         self._mcp_client_adding = False
@@ -4478,8 +4798,10 @@ class GenoSettingsPage(ctk.CTkFrame):
         pending = {
             "id": sid,
             "name": label,
+            "transport": "streamable_http",
             "url": raw_url,
             "auth_type": auth_type,
+            "permission_mode": perm_mode,
             "custom": True,
             "enabled": True,
             "has_secret": bool(raw_key),
@@ -4488,18 +4810,20 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._mcp_client_servers.append(pending)
         self._render_mcp_client_card()
 
-        def _persist():
+        def _persist_http():
             upsert_mcp_server(
                 name=label,
                 url=raw_url,
                 server_id=sid,
+                transport="streamable_http",
                 auth_type=auth_type,
                 api_key=raw_key if auth_type == "api_key" else None,
+                permission_mode=perm_mode,
                 custom=True,
             )
 
-        threading.Thread(target=_persist, name="geno-mcp-save", daemon=True).start()
-        self.after(700, lambda s_id=sid: self._mcp_client_finish_connecting(s_id))
+        threading.Thread(target=_persist_http, name="geno-mcp-save", daemon=True).start()
+        self.after(900, lambda s_id=sid: self._mcp_client_finish_connecting(s_id))
 
     def _mcp_client_connect_catalog_app(self, item: dict):
         from mcp_registry import upsert_mcp_server
@@ -4507,11 +4831,16 @@ class GenoSettingsPage(ctk.CTkFrame):
         sid = item["id"]
         if any(s["id"] == sid for s in self._mcp_client_servers):
             return
+        transport = str(item.get("transport") or "streamable_http")
+        perm_mode = str(item.get("permission_mode") or "ask_write")
+        auth_type = str(item.get("auth_type") or "oauth")
         pending = {
             "id": sid,
             "name": item["name"],
+            "transport": transport,
             "url": item["url"],
-            "auth_type": item.get("auth_type", "oauth"),
+            "auth_type": auth_type,
+            "permission_mode": perm_mode,
             "custom": False,
             "enabled": True,
             "has_secret": False,
@@ -4525,12 +4854,20 @@ class GenoSettingsPage(ctk.CTkFrame):
                 name=item["name"],
                 url=item["url"],
                 server_id=sid,
-                auth_type=item.get("auth_type", "oauth"),
+                transport=transport,
+                auth_type=auth_type,
+                permission_mode=perm_mode,
                 custom=False,
             )
 
         threading.Thread(target=_persist, name="geno-mcp-save", daemon=True).start()
-        self.after(700, lambda s_id=sid: self._mcp_client_finish_connecting(s_id))
+        if auth_type == "oauth":
+            self.show_toast(
+                f"Added {item['name']} — click Sign In to authorize via OAuth 2.0.",
+                accent=TEXT_SECONDARY,
+                duration_ms=3500,
+            )
+        self.after(900, lambda s_id=sid: self._mcp_client_finish_connecting(s_id))
 
     def _mcp_client_finish_connecting(self, server_id: str):
         for s in self._mcp_client_servers:
@@ -4539,6 +4876,56 @@ class GenoSettingsPage(ctk.CTkFrame):
                 break
         if self.winfo_exists():
             self._render_mcp_client_card()
+            self._mcp_client_refresh_live_status()
+
+    def _mcp_client_toggle_enabled(self, srv: dict):
+        from mcp_registry import set_mcp_server_enabled
+
+        sid = srv["id"]
+        new_val = not bool(srv.get("enabled", True))
+        srv["enabled"] = new_val
+        self._mcp_client_tests.pop(sid, None)
+        self._render_mcp_client_card()
+
+        def _worker():
+            set_mcp_server_enabled(sid, new_val)
+            self._mcp_client_refresh_live_status()
+
+        threading.Thread(target=_worker, name="geno-mcp-toggle", daemon=True).start()
+
+    def _mcp_client_start_oauth(self, srv: dict):
+        sid = srv["id"]
+        self._mcp_client_tests[sid] = ("oauth", "")
+        self._render_mcp_client_card()
+
+        def _worker():
+            from mcp_registry import start_mcp_oauth_flow
+
+            ok, detail = start_mcp_oauth_flow(srv)
+            if ok:
+                try:
+                    from ipc import GenoIPCClient
+
+                    GenoIPCClient().reconnect_mcp_server(server_id=sid, timeout=12.0)
+                except Exception:
+                    pass
+
+            def _done():
+                if not self.winfo_exists():
+                    return
+                self._mcp_client_tests[sid] = ("ok" if ok else "err", detail)
+                self._render_mcp_client_card()
+                self._mcp_client_refresh_live_status()
+                self.show_toast(
+                    f"{srv['name']} OAuth: {detail}",
+                    accent=TEXT_GREEN if ok else ACCENT_RED,
+                    duration_ms=4200,
+                )
+
+            if self.winfo_exists():
+                self.after(0, _done)
+
+        threading.Thread(target=_worker, name="geno-mcp-oauth", daemon=True).start()
 
     def _mcp_client_test_server(self, srv: dict):
         sid = srv["id"]
@@ -4546,15 +4933,30 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._render_mcp_client_card()
 
         def _worker():
-            from mcp_registry import test_mcp_server_connection
+            ok = False
+            detail = ""
+            try:
+                from ipc import GenoIPCClient
 
-            ok, detail = test_mcp_server_connection(srv)
+                ipc_res = GenoIPCClient().test_mcp_server(server=srv, server_id=sid, timeout=10.0)
+                if ipc_res is not None and "detail" in ipc_res:
+                    ok = bool(ipc_res.get("ok"))
+                    detail = str(ipc_res.get("detail") or ("Test passed" if ok else "Test failed"))
+                else:
+                    from mcp_registry import test_mcp_server_connection
+
+                    ok, detail = test_mcp_server_connection(srv, timeout=10.0)
+            except Exception:
+                from mcp_registry import test_mcp_server_connection
+
+                ok, detail = test_mcp_server_connection(srv, timeout=10.0)
 
             def _done():
                 if not self.winfo_exists():
                     return
                 self._mcp_client_tests[sid] = ("ok" if ok else "err", detail)
                 self._render_mcp_client_card()
+                self._mcp_client_refresh_live_status()
                 self.show_toast(
                     f"{srv['name']}: {detail}",
                     accent=TEXT_GREEN if ok else ACCENT_RED,
@@ -4570,6 +4972,10 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._mcp_client_editing_id = server_id
         self._mcp_client_confirm_delete_id = None
         self._mcp_client_edit_error = ""
+        srv = next((s for s in self._mcp_client_servers if s["id"] == server_id), None)
+        self._mcp_client_edit_perm = self._mcp_perm_mode_to_label(
+            str((srv or {}).get("permission_mode") or "ask_write")
+        )
         self._render_mcp_client_card()
 
     def _mcp_client_cancel_edit(self):
@@ -4577,34 +4983,82 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._mcp_client_edit_error = ""
         self._render_mcp_client_card()
 
-    def _mcp_client_save_edit(self, srv: dict, new_name: str, new_url: str):
+    def _mcp_client_save_edit(self, srv: dict, new_name: str, new_target: str):
+        import shlex
+        from mcp_client.models import validate_stdio_command
         from mcp_registry import is_valid_mcp_url, upsert_mcp_server
 
         clean_name = (new_name or "").strip()
-        clean_url = (new_url or "").strip()
-        if not clean_name or not is_valid_mcp_url(clean_url):
+        clean_target = (new_target or "").strip()
+        is_stdio = str(srv.get("transport") or "streamable_http").lower() == "stdio"
+        perm_mode = self._mcp_perm_label_to_mode(self._mcp_client_edit_perm)
+
+        sid = srv["id"]
+        if is_stdio:
+            try:
+                parts = shlex.split(clean_target) if clean_target else []
+            except ValueError as exc:
+                self._mcp_client_edit_error = f"Invalid command line: {exc}"
+                self._render_mcp_client_card()
+                return
+            if not clean_name or not parts or not validate_stdio_command(parts[0]):
+                self._mcp_client_edit_error = "Add a name and a valid stdio command"
+                self._render_mcp_client_card()
+                return
+            new_cmd, new_args = parts[0], parts[1:]
+            srv["name"] = clean_name
+            srv["command"] = new_cmd
+            srv["args"] = new_args
+            srv["permission_mode"] = perm_mode
+            self._mcp_client_tests.pop(sid, None)
+            self._mcp_client_editing_id = None
+            self._mcp_client_edit_error = ""
+            self._render_mcp_client_card()
+
+            def _persist_stdio():
+                upsert_mcp_server(
+                    name=clean_name,
+                    server_id=sid,
+                    transport="stdio",
+                    command=new_cmd,
+                    args=new_args,
+                    auth_type="none",
+                    permission_mode=perm_mode,
+                    custom=bool(srv.get("custom", True)),
+                    enabled=bool(srv.get("enabled", True)),
+                )
+                self._mcp_client_refresh_live_status()
+
+            threading.Thread(target=_persist_stdio, name="geno-mcp-edit", daemon=True).start()
+            return
+
+        if not clean_name or not is_valid_mcp_url(clean_target):
             self._mcp_client_edit_error = "Add a name and a Base URL starting with http:// or https://"
             self._render_mcp_client_card()
             return
 
-        sid = srv["id"]
         srv["name"] = clean_name
-        srv["url"] = clean_url
+        srv["url"] = clean_target
+        srv["permission_mode"] = perm_mode
         self._mcp_client_tests.pop(sid, None)
         self._mcp_client_editing_id = None
         self._mcp_client_edit_error = ""
         self._render_mcp_client_card()
 
-        def _persist():
+        def _persist_http():
             upsert_mcp_server(
                 name=clean_name,
-                url=clean_url,
+                url=clean_target,
                 server_id=sid,
+                transport="streamable_http",
                 auth_type=srv.get("auth_type", "api_key"),
+                permission_mode=perm_mode,
                 custom=bool(srv.get("custom", True)),
+                enabled=bool(srv.get("enabled", True)),
             )
+            self._mcp_client_refresh_live_status()
 
-        threading.Thread(target=_persist, name="geno-mcp-edit", daemon=True).start()
+        threading.Thread(target=_persist_http, name="geno-mcp-edit", daemon=True).start()
 
     def _mcp_client_ask_delete(self, server_id: str):
         self._mcp_client_confirm_delete_id = server_id
@@ -4620,10 +5074,11 @@ class GenoSettingsPage(ctk.CTkFrame):
 
         self._mcp_client_servers = [s for s in self._mcp_client_servers if s["id"] != server_id]
         self._mcp_client_tests.pop(server_id, None)
+        self._mcp_client_live_status.pop(server_id, None)
         self._mcp_client_confirm_delete_id = None
         self._render_mcp_client_card()
         threading.Thread(
-            target=lambda: remove_mcp_server(server_id),
+            target=lambda: (remove_mcp_server(server_id), self._mcp_client_refresh_live_status()),
             name="geno-mcp-del",
             daemon=True,
         ).start()

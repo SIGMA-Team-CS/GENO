@@ -7,6 +7,7 @@ This document describes the production architecture of **GENO** (Bilingual Arabi
 3. **LangGraph Agent Team vs Solo Routing & Tool Ecosystem**
 4. **Pre-Login Lock-Screen Voice Unlock & Device-Bound Security Flow**
 5. **Data Persistence, Secrets & Universal Packaging Layer**
+6. **External MCP Client Architecture (stdio, Streamable HTTP, OAuth 2.0 PKCE & Permission Guard)**
 
 ---
 
@@ -230,3 +231,44 @@ flowchart LR
     SysDeps --> AppImgPkg
     SQLite <-->|"Device Fingerprint Hash"| GAS
 ```
+
+---
+
+## 6. External MCP Client Architecture
+
+GENO integrates an official-SDK **MCP Client** (`src/mcp_client/` + backwards-compatible facade `src/mcp_registry.py`) enabling the AI Agent to connect to and manage multiple external MCP apps (e.g., Gmail, Figma, GitHub, Slack, Notion, Google Calendar, and custom local or remote servers) over **stdio** and **Streamable HTTP** transports.
+
+```mermaid
+flowchart TD
+    GUI["Settings GUI (src/gui/settings_page.py)\nHTTP & stdio Forms, OAuth Sign-In, Permissions, Live Status"] <-->|"IPC: reload_settings / mcp_*"| Daemon["Background Daemon (src/daemon.py)"]
+    GUI --> Registry["Facade (src/mcp_registry.py)"]
+    Registry --> Store["Config Store (src/mcp_client/config_store.py)"]
+    Store --> SQLite[("SQLite preferences.mcp_client_servers\nNon-secret metadata only")]
+    Creds["Credential Store & OAuth Storage\n(src/mcp_client/credentials.py, oauth.py)"] --> Keyring[("OS Keyring (secrets_store.py)\nAPI Keys, OAuth Tokens, Secret Headers & Env")]
+
+    Daemon --> Manager["MCPClientManager (src/mcp_client/manager.py)\nDedicated Asyncio Event Loop Thread"]
+    Manager --> Store
+    Manager --> Creds
+
+    subgraph Actors["Per-Server Supervised Async Actors (src/mcp_client/session.py)"]
+        S1["stdio_client + ClientSession\n(Local CLI servers, shell=False)"]
+        S2["streamable_http_client + ClientSession\n(Remote HTTP, Bearer Auth / OAuth 2.0 PKCE)"]
+    end
+    Manager --> Actors
+
+    Manager --> Adapter["LangChain Tool Adapter (src/mcp_client/tool_adapter.py)\nJSON Schema -> Pydantic v2, mcp__<server>__<tool>"]
+    Adapter --> Tools["GENO Tool Registry (src/agent/tools.py)"]
+    Tools --> Solo["GenoLangChainAgent (Solo ReAct)"]
+    Tools --> Team["GenoAgentTeam (MCP Auto-Router + Dynamic Parent Catalog)"]
+
+    Perm["Permission Engine (src/mcp_client/permissions.py)\nallow / ask_write / ask / deny + ToolAnnotations + Lock-Screen Guard"]
+    Solo --> Guard["Tool Confirmation Middleware (wrap_tool_call + interrupt)"]
+    Team --> Guard
+    Guard --> Perm
+    Guard --> Ctrl["GenoController (AR/EN Voice/Text Confirmation)"]
+```
+
+Key properties:
+- **Safe Async/Sync Bridge**: `MCPClientManager` runs a single daemon `asyncio` event loop thread (`geno-mcp-loop`) with one supervised `asyncio.Task` actor per server so `anyio` cancel scopes always unwind in the owning task and `stdio` child processes terminate cleanly on disconnect/shutdown.
+- **Zero Plaintext Secrets**: Non-secret server metadata is stored in SQLite under the reserved system preference key `mcp_client_servers`; all API keys, OAuth 2.0 tokens, secret headers, and secret `stdio` environment variables are isolated in OS Keyring and redacted from logs and tool outputs.
+- **Permission & Lock-Screen Controls**: Newly added servers default to `ask_write` (read-only tools execute seamlessly; write/destructive actions pause for bilingual voice/text confirmation via LangGraph `interrupt()`). All external MCP syncs, IPC commands, and tool executions are hard-blocked while the screen is locked.
