@@ -42,18 +42,29 @@ WHISPER_ALLOW_PATTERNS = [
     "vocabulary.*",
 ]
 
-# Curated top bilingual (Arabic + English) tool-calling local models for Ollama.
-# Prefer fast non-thinking instruct models (`qwen2.5:*`, `llama3.2:*`) ahead of thinking-only
-# `qwen3:*` variants so CPU-only laptops get fast 2-6s responses instead of 30s+ thinking stalls.
+# Curated top bilingual (Arabic + English) NATIVE tool-calling local models for Ollama,
+# spanning 24GB+ GPUs down to low-RAM CPU laptops (ordered by quality/reliability within each tier).
+# Non-tool-calling models (e.g. `gemma3:*`) are intentionally excluded so GENO's tools always work;
+# fast non-thinking models (`qwen2.5:*`, `llama3.1:*`, `llama3.2:*`, `mistral*`) stay ahead of
+# thinking-only `qwen3:*` variants so CPU laptops get snappy 2-5s voice responses.
 CURATED_LOCAL_LLMS: Tuple[str, ...] = (
+    # Workstation GPU (24GB+ VRAM)
+    "qwen2.5:32b",
+    "mistral-small3.1:24b",
+    # High-End GPU (10-16GB VRAM)
     "qwen2.5:14b",
+    "mistral-nemo:12b",
+    # Mid-Range GPU (6-8GB VRAM) or High-Core CPU (8+ physical cores)
     "qwen2.5:7b",
+    "llama3.1:8b",
+    "mistral:7b",
+    # Standard CPU-Only / 4GB GPU (best speed + Arabic + tool calling)
     "qwen2.5:3b",
     "llama3.2:3b",
+    # Low-RAM / Compact Devices
     "qwen2.5:1.5b",
     "llama3.2:1b",
-    "gemma3:12b",
-    "gemma3:4b",
+    # Optional reasoning models (kept as secondary fallback behind fast instruct models)
     "qwen3:14b",
     "qwen3:8b",
     "qwen3:4b",

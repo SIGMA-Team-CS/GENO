@@ -20,8 +20,13 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+_SRC_DIR = str(Path(__file__).resolve().parent.parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 
 log = logging.getLogger(__name__)
 
@@ -372,7 +377,7 @@ def vision_and_ocr_tool(
 
     try:
         if act in ("screen", "screenshot", "see", "describe_screen"):
-            from tools.screen_controller import capture_screenshot, run_ocr
+            from tools.screen_gui import capture_screenshot, run_ocr
 
             shot_path, dims = capture_screenshot(output_path=save_path or None)
             keep_file = bool(save_path)
@@ -380,7 +385,7 @@ def vision_and_ocr_tool(
                 ai_desc = describe_image_with_ai(shot_path, prompt=prompt)
                 line_boxes, _word_boxes, ocr_backend = run_ocr(shot_path)
                 ocr_lines = [b.text.strip() for b in line_boxes if len(b.text.strip()) >= 2]
-                ocr_text = "\n".join(ocr_lines[:65])
+                ocr_text = "\n".join(ocr_lines[:250])
                 if len(ocr_text) > cap:
                     ocr_text = ocr_text[:cap].rstrip() + "\n... [truncated]"
 
@@ -402,7 +407,7 @@ def vision_and_ocr_tool(
                         pass
 
         if act in ("camera", "webcam", "photo", "capture_camera"):
-            from tools.screen_controller import run_ocr
+            from tools.screen_gui import run_ocr
 
             cam_path, dims = capture_camera_frame(camera_index=camera_index, save_path=save_path or None)
             keep_file = bool(save_path)
@@ -467,7 +472,7 @@ def vision_and_ocr_tool(
             if not img_path.is_file():
                 return f"Error: Image file not found: {img_path}"
 
-            from tools.screen_controller import run_ocr
+            from tools.screen_gui import run_ocr
 
             ai_desc = describe_image_with_ai(img_path, prompt=prompt)
             line_boxes, _w, ocr_backend = run_ocr(img_path)
@@ -486,3 +491,37 @@ def vision_and_ocr_tool(
         return f"Error: Unknown vision_and_ocr_tool action '{action}'. Use 'screen', 'camera', 'document', or 'image'."
     except Exception as exc:
         return f"Error: {exc}"
+
+
+if __name__ == "__main__":
+    import sys
+    import tempfile
+    import zipfile
+
+    print("=== Running vision_ocr self-tests ===")
+    # 1. Validation checks
+    assert "Error:" in vision_and_ocr_tool("unknown_action")
+    assert "Error:" in vision_and_ocr_tool("image", file_path="/nonexistent/geno_missing.png")
+    print("[PASS] 1. Validation & missing-file handling")
+
+    # 2. Local `.docx` extraction self-test
+    with tempfile.TemporaryDirectory() as tmpdir:
+        docx_path = Path(tmpdir) / "sample.docx"
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>GENO Vision OCR Document Test</w:t></w:r></w:p></w:body>"
+            "</w:document>"
+        )
+        with zipfile.ZipFile(docx_path, "w") as zf:
+            zf.writestr("word/document.xml", doc_xml)
+        out = vision_and_ocr_tool("document", file_path=str(docx_path))
+        assert "GENO Vision OCR Document Test" in out, out
+        print("[PASS] 2. Word (.docx) document text extraction")
+
+    if "--live" in sys.argv:
+        print("\n--- Live Screen OCR Description ---")
+        print(vision_and_ocr_tool("screen", prompt="Describe what is on screen briefly."))
+    else:
+        print("\n(Run with `--live` to capture & analyze your live screen.)")
+    print("=== vision_ocr self-tests complete! ===")

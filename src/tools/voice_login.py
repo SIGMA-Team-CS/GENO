@@ -1,7 +1,7 @@
 """GENO Secure System Login Keyboard Helper (ydotool Unix-socket service + client).
 
 Architecture:
-  1. System Service (`python3 system_loging.py --serve --allowed-uid 1000`):
+  1. System Service (`python3 voice_login.py --serve --allowed-uid 1000`):
      - Runs as a privileged systemd system service alongside `ydotoold`.
      - Listens on a Unix domain socket (`/run/geno-login-helper.sock`, mode 0660).
      - Verifies the connecting process's UID via kernel `SO_PEERCRED` (only allows

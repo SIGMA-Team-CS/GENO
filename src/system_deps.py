@@ -193,6 +193,30 @@ def _has_host_shared_lib(soname: str) -> bool:
 
 def _has_tray_bindings() -> bool:
     """Check whether system Python has PyGObject Gtk 3.0 + (Ayatana)AppIndicator3."""
+    # Fast zero-subprocess filesystem check (prevents false negatives from slow startup timeouts)
+    gi_present = any(
+        os.path.isdir(p)
+        for p in (
+            "/usr/lib/python3/dist-packages/gi",
+            "/usr/lib/python3/site-packages/gi",
+        )
+    )
+    if gi_present:
+        typelib_dirs = (
+            "/usr/lib/x86_64-linux-gnu/girepository-1.0",
+            "/usr/lib/aarch64-linux-gnu/girepository-1.0",
+            "/usr/lib64/girepository-1.0",
+            "/usr/lib/girepository-1.0",
+        )
+        has_gtk = any(os.path.isfile(os.path.join(d, "Gtk-3.0.typelib")) for d in typelib_dirs)
+        has_ind = any(
+            os.path.isfile(os.path.join(d, tl))
+            for d in typelib_dirs
+            for tl in ("AyatanaAppIndicator3-0.1.typelib", "AppIndicator3-0.1.typelib")
+        )
+        if has_gtk and has_ind:
+            return True
+
     py_bin = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else sys.executable
     env = os.environ.copy()
     if py_bin == "/usr/bin/python3":
@@ -214,7 +238,7 @@ def _has_tray_bindings() -> bool:
             env=env,
             capture_output=True,
             text=True,
-            timeout=3.0,
+            timeout=6.0,
         )
         return proc.returncode == 0
     except Exception:
@@ -222,16 +246,18 @@ def _has_tray_bindings() -> bool:
 
 
 def _has_login_helper_ready() -> bool:
-    """Check whether `ydotool`, `geno-login-helper.sock`, and pre-login user linger are ready."""
+    """Check whether `ydotool`, `geno-login-helper.service` (or its live socket), and linger are configured."""
     if not shutil.which("ydotool"):
         return False
-    if not os.path.exists("/run/geno-login-helper.sock"):
+    sock_ok = os.path.exists("/run/geno-login-helper.sock")
+    unit_ok = os.path.isfile("/etc/systemd/system/geno-login-helper.service")
+    if not (sock_ok or unit_ok):
         return False
     try:
         import pwd
 
         uid = getattr(os, "getuid", lambda: 1000)()
-        if uid > 0:
+        if uid > 0 and os.path.isdir("/var/lib/systemd/linger"):
             user = pwd.getpwuid(uid).pw_name
             if not os.path.exists(f"/var/lib/systemd/linger/{user}"):
                 return False
@@ -247,13 +273,13 @@ def _build_login_helper_setup_shell_cmd() -> str:
     try:
         from paths import SRC_ROOT
 
-        script_path = str((SRC_ROOT / "tools" / "system_loging.py").resolve())
+        script_path = str((SRC_ROOT / "tools" / "voice_login.py").resolve())
     except Exception:
-        script_path = "/opt/geno/src/tools/system_loging.py"
+        script_path = "/opt/geno/src/tools/voice_login.py"
 
     # Prefer installed `/opt/geno` script if present so AppImage/dev doesn't break after unmount
-    if os.path.isfile("/opt/geno/src/tools/system_loging.py"):
-        script_path = "/opt/geno/src/tools/system_loging.py"
+    if os.path.isfile("/opt/geno/src/tools/voice_login.py"):
+        script_path = "/opt/geno/src/tools/voice_login.py"
     elif not os.path.isfile(script_path):
         return ""
 
@@ -341,9 +367,14 @@ def get_system_deps_status() -> Dict[str, object]:
     missing: List[Dict[str, str]] = []
     packages: List[str] = []
 
+    has_any_clipboard = bool(shutil.which("wl-copy") or shutil.which("xclip"))
     for spec in _SPECS:
-        if spec.session_filter and stype and spec.session_filter != stype:
-            continue
+        if spec.session_filter:
+            if stype and spec.session_filter != stype:
+                continue
+            if not stype and spec.binary in ("wl-copy", "xclip") and has_any_clipboard:
+                if not shutil.which(spec.binary):
+                    continue
         if _is_spec_installed(spec):
             installed.append({"binary": spec.binary, "label": spec.label, "feature": spec.feature})
         else:

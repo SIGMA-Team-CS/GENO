@@ -182,6 +182,25 @@ class GenoController:
                     else f"Are you sure you want to move {short_name} to Trash? Say yes to confirm or no to cancel."
                 )
                 log.info("awaiting confirmation for file_manager delete (move to Trash): %s", target_path)
+            elif tool_name_int == "system_power" and action_int in ("shutdown", "reboot", "suspend", "logout"):
+                power_labels_ar = {
+                    "shutdown": "إِيقَافَ تَشْغِيلِ الْجِهَازِ",
+                    "reboot": "إِعَادَةَ تَشْغِيلِ الْجِهَازِ",
+                    "suspend": "وَضْعَ الْجِهَازِ فِي وَضْعِ السُّكُونِ",
+                    "logout": "تَسْجِيلَ الْخُرُوجِ مِنَ الْجَلْسَةِ",
+                }
+                power_labels_en = {
+                    "shutdown": "shut down the computer",
+                    "reboot": "restart the computer",
+                    "suspend": "put the computer to sleep",
+                    "logout": "log out of your session",
+                }
+                question = (
+                    f"هَلْ أَنْتَ مُتَأَكِّدٌ أَنَّكَ تُرِيدُ {power_labels_ar[action_int]}؟ قُلْ نَعَمْ لِلتَّأْكِيدِ أَوْ لَا لِلْإِلْغَاءِ"
+                    if is_ar
+                    else f"Are you sure you want to {power_labels_en[action_int]}? Say yes to confirm or no to cancel."
+                )
+                log.info("awaiting confirmation for system_power(%s)", action_int)
             else:
                 question = self._llm_response(
                     tool_name="confirmation",

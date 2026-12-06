@@ -658,6 +658,26 @@ def file_manager(
         return f"Error: Could not move '{target}' to Trash: {detail}"
 
 
+    if act in ("open", "launch", "xdg_open"):
+        target = _resolve_user_path(path or query)
+        if target is None or not target.exists():
+            return f"Error: Path '{path or query}' does not exist."
+        opener = shutil.which("xdg-open")
+        if not opener:
+            return "Error: 'xdg-open' is not installed on this system."
+        try:
+            subprocess.Popen(
+                [opener, str(target)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            return f"Opened '{target}' with the default Linux application."
+        except Exception as exc:
+            return f"Error: Could not open '{target}': {exc}"
+
     if act in ("info", "stat", "exists"):
         target = _resolve_user_path(path)
         if target is None or not target.exists():
@@ -669,5 +689,45 @@ def file_manager(
 
     return (
         f"Error: Unknown file_manager action '{action}'. "
-        "Valid actions: search, list, create_folder, create_file, append_file, read_file, move, copy, delete, info."
+        "Valid actions: search, list, create_folder, create_file, append_file, read_file, open, move, copy, delete, info."
     )
+
+
+if __name__ == "__main__":
+    import tempfile
+
+    print("=== Running file_manager self-tests ===")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        folder = root / "test_folder"
+        fpath = folder / "notes.txt"
+        moved = folder / "renamed.txt"
+
+        # 1. Create folder, write file, append, read, info, list
+        assert "Created folder" in file_manager("create_folder", path=str(folder))
+        assert "Saved file" in file_manager("create_file", path=str(fpath), content="Hello GENO\n")
+        assert "Appended" in file_manager("append_file", path=str(fpath), content="Line 2\n")
+        read_out = file_manager("read_file", path=str(fpath))
+        assert "Hello GENO" in read_out and "Line 2" in read_out, read_out
+        assert "notes.txt" in file_manager("list", path=str(folder))
+        assert "File:" in file_manager("info", path=str(fpath))
+        print("[PASS] 1. create_folder, create_file, append_file, read_file, list, info")
+
+        # 2. Fuzzy search (Arabic & English)
+        ar_file = folder / "مناقشة_المشروع.txt"
+        file_manager("create_file", path=str(ar_file), content="محتوى تجريبي")
+        s_out = file_manager("search", query="مناقشه", search_path=str(root))
+        assert "مناقشة_المشروع.txt" in s_out, s_out
+        print("[PASS] 2. Fuzzy Arabic/English file search")
+
+        # 3. Move & copy
+        assert "Moved" in file_manager("move", path=str(fpath), destination=str(moved))
+        copied = folder / "copy.txt"
+        assert "Copied" in file_manager("copy", path=str(moved), destination=str(copied))
+        print("[PASS] 3. move & copy")
+
+        # 4. Protected directory guard
+        assert "Refusing to delete protected" in file_manager("delete", path=str(Path.home()))
+        print("[PASS] 4. Protected directory deletion guard")
+
+    print("=== file_manager self-tests complete! ===")

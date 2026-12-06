@@ -611,7 +611,7 @@ def parse_model_scale(model_name):
     match = re.search(r"(?:^|[:_\-\s])(\d+(?:\.\d+)?)\s*[bB](?:$|[:_\-\s])", model_name)
     if match:
         params_b = float(match.group(1))
-        est_size_gb = round(max(0.4, params_b * 0.65 + 0.35), 2)
+        est_size_gb = round(max(0.4, params_b * 0.60 + 0.25), 2)
         return params_b, est_size_gb
 
     return 7.0, 5.0
@@ -812,7 +812,8 @@ def get_gpu_info(combine_multi_gpu_vram=False):
 
     nvidia_known = [g for g in all_gpus if g["vendor"] == "NVIDIA" and g["vram_status"] == "Known"]
     amd_known = [g for g in all_gpus if g["vendor"] == "AMD" and g["dedicated"] and g["vram_status"] == "Known"]
-    usable_pool = nvidia_known if nvidia_known else amd_known
+    intel_arc_known = [g for g in all_gpus if g["vendor"] == "Intel" and g["dedicated"] and g["vram_status"] == "Known"]
+    usable_pool = nvidia_known if nvidia_known else (amd_known if amd_known else intel_arc_known)
 
     if usable_pool:
         if combine_multi_gpu_vram and len(usable_pool) > 1:
@@ -925,10 +926,31 @@ class ModelManager:
         raw_total = model_size_gb + kv_cache_gb + runtime_overhead_gb
         return round(raw_total * safety_margin_ratio, 2)
 
+    @staticmethod
+    def _supports_native_tools(model_name):
+        """Return False for known Ollama model families without native tool-calling support."""
+        low = (model_name or "").strip().lower()
+        non_tool_prefixes = ("gemma3", "gemma2", "gemma:", "phi3", "tinyllama", "orca-mini")
+        return not any(low.startswith(p) for p in non_tool_prefixes)
+
+    @staticmethod
+    def _scale_tier(params_b):
+        """Group nearby parameter sizes (e.g. 7B vs 8B, 12B vs 14B) into capability tiers
+        so bilingual curated order (`qwen2.5:7b` > `llama3.1:8b`) is respected within a tier."""
+        if params_b >= 22.0:
+            return 5
+        if params_b >= 11.0:
+            return 4
+        if params_b >= 6.5:
+            return 3
+        if params_b >= 2.5:
+            return 2
+        return 1
+
     def select_candidates(self, hardware, models, local_models_map=None):
         """
-        Accepts a required list of model names with parameter tags (e.g., ['llama3.2:3b', 'gemma3:4b'])
-        or a dict mapping model names to optional known sizes in GB.
+        Hardware-adaptive candidate selector combining GPU VRAM, System RAM, CPU cores,
+        disk space, native tool-calling support, and interactive voice speed.
         """
         if not models:
             raise ValueError("'models' must be a non-empty list or dict of model names.")
@@ -954,26 +976,33 @@ class ModelManager:
         ram_total = hardware.get("ram_total_gb", hardware["ram_available_gb"])
         ram_free = hardware["ram_available_gb"]
         disk_free = hardware["disk_free_gb"]
+        cpu_phys = int(hardware.get("cpu_cores_physical") or 4)
         vram_free = hardware.get("effective_vram_free_gb", 0.0)
+        vram_total = hardware.get("effective_vram_total_gb", vram_free)
         usable_gpus = hardware.get("usable_gpu_count", 0)
 
         # Keep proportional OS headroom without over-penalizing busy desktops (e.g., 16 GB RAM with browser/IDE open)
         os_reserve = min(2.0, max(0.8, ram_total * 0.10))
         effective_ram_pool = max(ram_free, min(ram_total * 0.55, ram_free + 1.5))
         safe_ram_budget = max(0.0, (effective_ram_pool - os_reserve) * 0.85)
-        safe_vram_budget = max(0.0, vram_free * 0.85) if usable_gpus > 0 else 0.0
+        safe_vram_budget = max(0.0, vram_free * 0.88) if usable_gpus > 0 else 0.0
+
+        # Interactive voice speed cap when running strictly on CPU (no usable GPU):
+        # 4-6 core CPUs stay snappy at <=4B (2-5s replies); 8+ core CPUs with >=20GB RAM handle <=8B comfortably.
+        if usable_gpus == 0:
+            cpu_interactive_max_b = 8.0 if (cpu_phys >= 8 and ram_total >= 20.0) else 4.0
+        else:
+            cpu_interactive_max_b = 999.0
 
         enriched = []
-        for model_name, provided_size_gb in candidate_items:
+        for orig_idx, (model_name, provided_size_gb) in enumerate(candidate_items):
             params_b, parsed_est_gb = parse_model_scale(model_name)
             base_size = provided_size_gb if provided_size_gb is not None else parsed_est_gb
-            enriched.append((params_b, model_name, base_size))
+            enriched.append((orig_idx, params_b, model_name, base_size))
 
-        # Sort from largest parameter count to smallest
-        enriched.sort(key=lambda item: (item[0], item[2]), reverse=True)
         candidates = []
 
-        for params_b, model_name, fallback_size_gb in enriched:
+        for orig_idx, params_b, model_name, fallback_size_gb in enriched:
             meta = self.inspect_model_metadata(model_name, local_models_map, fallback_size_gb)
             size_gb = meta["size_gb"]
             is_local = meta["is_local"]
@@ -986,32 +1015,46 @@ class ModelManager:
 
             expected_mode = None
             reason = None
+            mode_rank = 0  # 3 = Full GPU, 2 = Hybrid GPU+RAM, 1 = CPU Only
 
             if safe_vram_budget > 0 and estimated_mem_gb <= safe_vram_budget:
                 expected_mode = "Full GPU"
+                mode_rank = 3
                 reason = (
-                    f"Estimated ~{estimated_mem_gb:.2f} GB fits within ~{safe_vram_budget:.2f} GB "
-                    f"safe VRAM margin (approximate)."
+                    f"Estimated ~{estimated_mem_gb:.2f} GB fits fully in ~{safe_vram_budget:.2f} GB "
+                    f"safe GPU VRAM ({vram_total:.1f} GB total) for maximum speed."
                 )
             elif safe_vram_budget >= 2.5 and safe_ram_budget >= 2.5:
-                approx_hybrid_total = estimated_mem_gb * 1.20
+                approx_hybrid_total = estimated_mem_gb * 1.18
                 approx_gpu_part = min(safe_vram_budget, approx_hybrid_total * 0.65)
                 approx_ram_part = approx_hybrid_total - approx_gpu_part
                 if approx_ram_part <= safe_ram_budget:
                     expected_mode = "Hybrid (GPU + RAM) [Approximate]"
+                    mode_rank = 2
                     reason = (
-                        f"Approximate hybrid split (~{approx_gpu_part:.2f} GB VRAM + "
+                        f"Hybrid GPU+RAM split (~{approx_gpu_part:.2f} GB VRAM + "
                         f"~{approx_ram_part:.2f} GB RAM within ~{safe_ram_budget:.2f} GB safe RAM)."
                     )
 
             if expected_mode is None and estimated_mem_gb <= safe_ram_budget:
                 expected_mode = "CPU Only"
+                mode_rank = 1
                 reason = (
                     f"Estimated ~{estimated_mem_gb:.2f} GB fits within ~{safe_ram_budget:.2f} GB "
-                    f"safe System RAM margin (approximate)."
+                    f"safe System RAM margin ({cpu_phys} CPU cores)."
                 )
 
             if expected_mode is not None:
+                tool_ok = self._supports_native_tools(model_name)
+                low = (model_name or "").strip().lower()
+                is_thinking = any(k in low for k in ("qwen3", "deepseek-r1", "qwq", "r1:"))
+                # On CPU-only, strongly prefer interactive fast models (<= cpu_interactive_max_b) and non-thinking models.
+                # On GPU, Full GPU always beats slow CPU spill; within Full GPU, higher capability tiers win,
+                # and within the same tier (e.g. 7B vs 8B) curated Arabic+English priority wins.
+                cpu_fast_ok = (mode_rank >= 2) or (params_b <= cpu_interactive_max_b)
+                non_thinking_pref = 1 if (not is_thinking or mode_rank == 3) else 0
+                scale_tier = self._scale_tier(params_b) if cpu_fast_ok else 0
+
                 candidates.append({
                     "params_b": params_b,
                     "model_name": model_name,
@@ -1021,9 +1064,21 @@ class ModelManager:
                     "size_source": meta["size_source"],
                     "estimated_memory_gb": estimated_mem_gb,
                     "expected_execution_mode": expected_mode,
-                    "selection_reason": reason
+                    "selection_reason": reason,
+                    "supports_tools": tool_ok,
+                    "_sort_key": (
+                        1 if tool_ok else 0,      # 1. Native tool-calling models ALWAYS beat non-tool models (e.g. gemma3)
+                        mode_rank,                # 2. Full GPU > Hybrid GPU+RAM > CPU Only
+                        1 if cpu_fast_ok else 0,  # 3. Interactive speed tier on CPU-only PCs
+                        non_thinking_pref,        # 4. Non-thinking instruct models ahead of slow thinking models on CPU
+                        scale_tier,               # 5. Capability tier (24B+ > 12-14B > 7-8B > 3-4B > 1-2B)
+                        -orig_idx,                # 6. Respect curated priority within the same tier (qwen2.5 > llama3 > mistral)
+                    ),
                 })
 
+        candidates.sort(key=lambda c: c["_sort_key"], reverse=True)
+        for c in candidates:
+            c.pop("_sort_key", None)
         return candidates
 
     def pull_model(self, model_name, cancel_event=None, progress_callback=None):
@@ -1588,7 +1643,7 @@ def prepare_model(
 if __name__ == "__main__":
     stop_flag = threading.Event()
     # مرر أي لستة موديلات بالبراميتر الخاص بها هنا
-    target_models = ["llama3.2:3b", "gemma3:4b", "mistral:7b"]
+    target_models = ["qwen2.5:14b", "qwen2.5:7b", "qwen2.5:3b", "llama3.2:3b"]
     result = prepare_model(
         models=target_models,
         cleanup_policy="on_validation_fail_downloaded",

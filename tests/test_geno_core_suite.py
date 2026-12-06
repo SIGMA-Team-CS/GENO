@@ -23,11 +23,11 @@ from agent.team_graph import SPECIALIST_TOOL_NAMES, classify_route, resolve_team
 from agent.tools import get_langchain_tools
 from audio.audio_convert import post_process_text
 from config import LLMConfig
-from tools.reminder_tool import _resolve_due_time, reminder_tool
-from tools.screen_controller import OCRBox, find_ocr_matches
-from tools.smart_file_navigator import smart_file_navigator
-from tools.vision_ocr_tool import extract_document_text, vision_and_ocr_tool
-from tools.web_app_controller import _locate_element
+from tools.reminders import _resolve_due_time, reminder_tool
+from tools.screen_gui import OCRBox, find_ocr_matches
+from tools.file_manager import smart_file_navigator
+from tools.vision_ocr import extract_document_text, vision_and_ocr_tool
+from tools.browser_chromium import _locate_element
 
 
 class TestAgentTeamAndReplies(unittest.TestCase):
@@ -108,7 +108,19 @@ class TestAgentTeamAndReplies(unittest.TestCase):
 
     def test_tool_registry_and_specialist_coverage(self) -> None:
         tool_names = {t.name for t in get_langchain_tools()}
-        for required in ("vision_ocr", "file_manager", "reminders", "screen_gui", "chrome_browser", "desktop_app"):
+        for required in (
+            "browser",
+            "desktop_app",
+            "file_manager",
+            "system_power",
+            "audio_media",
+            "system_settings",
+            "screen_gui",
+            "vision_ocr",
+            "web_search",
+            "reminders",
+            "run_shell",
+        ):
             self.assertIn(required, tool_names)
         for domain, wanted in SPECIALIST_TOOL_NAMES.items():
             for w in wanted:
@@ -119,11 +131,18 @@ class TestAgentTeamAndReplies(unittest.TestCase):
         from agent.team_graph import GenoAgentTeam, _TEAM_DELEGATION_SEEN
 
         cat = get_parent_tool_catalog()
-        self.assertIn("chrome_browser:", cat)
+        self.assertIn("browser:", cat)
         self.assertIn("desktop_app:", cat)
+        self.assertIn("system_power:", cat)
+        self.assertIn("audio_media:", cat)
+        self.assertIn("system_settings:", cat)
         self.assertIn("vision_ocr:", cat)
         self.assertIn("file_manager:", cat)
 
+        self.assertEqual(resolve_tool_alias("chrome_browser"), "browser")
+        self.assertEqual(resolve_tool_alias("firefox_browser"), "browser")
+        self.assertEqual(resolve_tool_alias("volume_power"), "audio_media")
+        self.assertEqual(resolve_tool_alias("display_control"), "system_settings")
         self.assertEqual(resolve_tool_alias("run_shell_script"), "run_shell")
         self.assertEqual(resolve_tool_alias("screen_controller"), "screen_gui")
         self.assertEqual(resolve_tool_alias("file_search"), "file_manager")
@@ -131,7 +150,7 @@ class TestAgentTeamAndReplies(unittest.TestCase):
         docs = get_tool_docs_for(["desktop_app", "run_shell_script"])
         self.assertIn("gnome-control-center", docs)
         self.assertIn("run_shell", docs)
-        self.assertNotIn("chrome_browser", docs)
+        self.assertNotIn("Unified Linux Web Browser", docs)
 
         team = object.__new__(GenoAgentTeam)
         team._tool_map = {t.name: t for t in get_langchain_tools()}
@@ -298,7 +317,7 @@ class TestNewTools(unittest.TestCase):
         import time
         from database.db_manager import DatabaseManager
         from database.tasks import TaskManager
-        import tools.reminder_tool as rt
+        import tools.reminders as rt
 
         prev_path = DatabaseManager.get_db_path()
         was_conn = DatabaseManager.is_connected()
@@ -359,7 +378,7 @@ class TestNewTools(unittest.TestCase):
         import cv2
         import numpy as np
         from unittest.mock import patch
-        from tools import screen_controller as sc
+        from tools import screen_gui as sc
 
         # Build a synthetic dark GNOME-like Settings screen:
         # 1) Plain static label "Language" on the left + bordered pill button "English" on the right
@@ -412,7 +431,7 @@ class TestNewTools(unittest.TestCase):
             mark_model_rate_limited,
         )
         from agent.team_graph import classify_route
-        from tools import screen_controller as sc
+        from tools import screen_gui as sc
 
         # 1) Arabic settings & language-change routing
         self.assertEqual(
@@ -493,7 +512,7 @@ class TestNewTools(unittest.TestCase):
     def test_file_manager_crud_membership_defaults_autostart_and_offline_deb(self):
         import os
         from unittest.mock import patch
-        from tools.smart_file_navigator import file_manager
+        from tools.file_manager import file_manager
         from database.user_preference import SYSTEM_PREFERENCE_SPECS
         import paths as paths_mod
 
@@ -576,7 +595,7 @@ class TestNewTools(unittest.TestCase):
         from unittest.mock import patch
         import device_identity as di
         from database.db_manager import DatabaseManager
-        from tools import system_loging as sl
+        from tools import voice_login as sl
 
         # 1) Stable device fingerprint independent of current working directory ($PWD)
         fp1 = di.get_device_fingerprint(force_refresh=True)
@@ -943,6 +962,122 @@ class TestNewTools(unittest.TestCase):
                 DatabaseManager.configure(prev_db)
                 if was_conn:
                     DatabaseManager.connect()
+
+    def test_consolidated_linux_tools_and_default_browser(self) -> None:
+        from unittest.mock import patch
+        import agent.langchain_agent as la
+        from agent.controller import GenoController, State
+        from config import Config
+        from tools.audio_media import _normalize_percent, audio_media
+        from tools.browser import _parse_desktop_id, browser_controller, resolve_browser_target
+        from tools.desktop_app import linux_app_controller
+        from tools.system_power import system_power
+        from tools.system_settings import system_settings
+
+        # 1. Default browser `.desktop` parsing & routing
+        self.assertEqual(_parse_desktop_id("firefox_firefox.desktop"), ("firefox", "firefox"))
+        self.assertEqual(_parse_desktop_id("com.google.Chrome.desktop"), ("chromium", "chrome"))
+        self.assertEqual(_parse_desktop_id("brave-browser.desktop"), ("chromium", "brave"))
+        self.assertEqual(_parse_desktop_id("microsoft-edge.desktop"), ("chromium", "edge"))
+        self.assertEqual(resolve_browser_target("فايرفوكس"), ("firefox", "firefox"))
+        self.assertEqual(resolve_browser_target("brave"), ("chromium", "brave"))
+        with patch("tools.browser.get_default_browser", return_value=("firefox", "firefox")):
+            self.assertEqual(resolve_browser_target("default"), ("firefox", "firefox"))
+        self.assertIn("Default browser:", browser_controller("default_browser"))
+
+        # 2. Power actions require confirmation & never hang on `sudo`
+        for act in ("shutdown", "reboot", "suspend", "logout"):
+            self.assertIn("Needs confirmation", system_power(act))
+            self.assertIn("Cancelled", system_power(act, confirm=lambda _: False))
+
+        # Controller generates clear Arabic spoken prompt for system_power interrupt
+        spoken: list[str] = []
+        ctrl = GenoController(
+            config=Config(),
+            parser=None,
+            agent=None,
+            registry=None,
+            on_result=lambda _intent, *, message=None, **_kw: spoken.append(str(message or "")),
+            language="ar",
+        )
+        ctrl._handle_react_turn(
+            "اقفل الجهاز",
+            la.AgentTurnResult(
+                interrupted=True,
+                interrupt_payload={"tool": "system_power", "action": "shutdown"},
+                thread_id="t-pwr",
+            ),
+        )
+        self.assertEqual(ctrl.state, State.CONFIRMING)
+        self.assertTrue(spoken and "تَشْغِيلِ الْجِهَازِ" in spoken[0])
+
+        # 3. Audio percent normalization accepts both 0..100 and legacy 0.0..1.0
+        self.assertEqual(_normalize_percent(50), 50)
+        self.assertEqual(_normalize_percent(0.2), 20)
+        self.assertEqual(_normalize_percent(None, default=10), 10)
+        self.assertIn("Error:", audio_media("volume_set"))
+
+        # 4. System status reports live metrics without crashing on missing BAT0
+        status_out = system_settings("system_status")
+        self.assertIn("Battery:", status_out)
+        self.assertIn("CPU:", status_out)
+        self.assertIn("Wi-Fi:", status_out)
+
+        # 5. desktop_app close safely handles unknown/non-running app without killing GENO
+        close_res = linux_app_controller("nonexistent_test_app_xyz_999", action="close")
+        self.assertIn("does not appear to be running", close_res)
+
+    def test_ollama_hardware_adaptive_gpu_and_cpu_model_selection(self) -> None:
+        from agent.Ollama_model_detection import ModelManager
+        from local_models import CURATED_LOCAL_LLMS
+
+        mm = ModelManager()
+        pool = list(CURATED_LOCAL_LLMS) + ["gemma3:4b"]
+
+        # 1. Standard 16GB CPU-only laptop -> picks fast Arabic+tool qwen2.5:3b (NEVER gemma3:4b or slow qwen3:4b)
+        cpu_mid = mm.select_candidates(
+            {"ram_total_gb": 16, "ram_available_gb": 9, "disk_free_gb": 20, "cpu_cores_physical": 4,
+             "usable_gpu_count": 0, "effective_vram_free_gb": 0, "effective_vram_total_gb": 0},
+            models=pool,
+        )
+        self.assertEqual(cpu_mid[0]["model_name"], "qwen2.5:3b")
+        self.assertEqual(cpu_mid[0]["expected_execution_mode"], "CPU Only")
+        self.assertNotEqual(cpu_mid[0]["model_name"], "gemma3:4b")
+
+        # 2. Low-RAM 6GB CPU laptop -> qwen2.5:1.5b
+        cpu_low = mm.select_candidates(
+            {"ram_total_gb": 6, "ram_available_gb": 3.2, "disk_free_gb": 10, "cpu_cores_physical": 2,
+             "usable_gpu_count": 0, "effective_vram_free_gb": 0, "effective_vram_total_gb": 0},
+            models=pool,
+        )
+        self.assertEqual(cpu_low[0]["model_name"], "qwen2.5:1.5b")
+
+        # 3. 8GB GPU (RTX 4060) -> qwen2.5:7b in Full GPU mode
+        gpu_8 = mm.select_candidates(
+            {"ram_total_gb": 16, "ram_available_gb": 10, "disk_free_gb": 40, "cpu_cores_physical": 6,
+             "usable_gpu_count": 1, "effective_vram_free_gb": 7.5, "effective_vram_total_gb": 8.0},
+            models=pool,
+        )
+        self.assertEqual(gpu_8[0]["model_name"], "qwen2.5:7b")
+        self.assertEqual(gpu_8[0]["expected_execution_mode"], "Full GPU")
+
+        # 4. 12GB GPU (RTX 3060/4070) -> 12B-14B tier in Full GPU mode
+        gpu_12 = mm.select_candidates(
+            {"ram_total_gb": 32, "ram_available_gb": 20, "disk_free_gb": 60, "cpu_cores_physical": 8,
+             "usable_gpu_count": 1, "effective_vram_free_gb": 11.4, "effective_vram_total_gb": 12.0},
+            models=pool,
+        )
+        self.assertIn(gpu_12[0]["model_name"], ("qwen2.5:14b", "mistral-nemo:12b"))
+        self.assertEqual(gpu_12[0]["expected_execution_mode"], "Full GPU")
+
+        # 5. 24GB GPU (RTX 4090) -> 24B-32B workstation tier in Full GPU mode
+        gpu_24 = mm.select_candidates(
+            {"ram_total_gb": 64, "ram_available_gb": 48, "disk_free_gb": 100, "cpu_cores_physical": 16,
+             "usable_gpu_count": 1, "effective_vram_free_gb": 23.0, "effective_vram_total_gb": 24.0},
+            models=pool,
+        )
+        self.assertIn(gpu_24[0]["model_name"], ("qwen2.5:32b", "mistral-small3.1:24b"))
+        self.assertEqual(gpu_24[0]["expected_execution_mode"], "Full GPU")
 
 
 if __name__ == "__main__":

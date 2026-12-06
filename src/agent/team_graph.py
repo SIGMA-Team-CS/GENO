@@ -63,21 +63,17 @@ _TEAM_DELEGATION_SEEN: ContextVar[Optional[set[tuple[str, str]]]] = ContextVar(
 )
 
 # ---------------------------------------------------------------------------
-# Specialist tool groups (every one of GENO's 14 tools is covered)
+# Specialist tool groups (every one of GENO's consolidated tools is covered)
 # ---------------------------------------------------------------------------
 
 SPECIALIST_TOOL_NAMES: Dict[str, tuple[str, ...]] = {
     "system": (
-        "volume_power",
-        "display_control",
-        "media_player",
-        "network_bluetooth",
-        "clipboard",
-        "system_status",
+        "system_power",
+        "audio_media",
+        "system_settings",
     ),
     "browser": (
-        "chrome_browser",
-        "firefox_browser",
+        "browser",
         "web_search",
         "screen_gui",
         "tool_help",
@@ -87,8 +83,8 @@ SPECIALIST_TOOL_NAMES: Dict[str, tuple[str, ...]] = {
         "screen_gui",
         "vision_ocr",
         "file_manager",
+        "system_settings",
         "run_shell",
-        "clipboard",
         "tool_help",
     ),
     "info": (
@@ -114,14 +110,14 @@ _SPOKEN_STYLE_RULE = (
 SPECIALIST_PROMPTS: Dict[str, str] = {
     "system": (
         "You are GENO's System Specialist on Linux. "
-        "Handle volume, power, display/brightness/windows, media playback, Wi-Fi/Bluetooth, clipboard, and battery/time status "
-        "using ONLY your assigned tools. "
+        "Use `system_power` for lock/suspend/reboot/shutdown/logout, `audio_media` for speaker/mic volume (0..100%) and media playback (play/pause/stop/next/previous/now_playing), "
+        "and `system_settings` for brightness, dark/light theme, DND, night light, screenshot, notifications, Wi-Fi/Bluetooth, clipboard, and full system status (battery/CPU/RAM/time). "
         + _SPOKEN_STYLE_RULE
     ),
     "browser": (
         "You are GENO's Browser Specialist on Linux. "
-        "Use `chrome_browser` or `firefox_browser` first (for `navigate`, pass the URL in `text_data` or `url`; "
-        "use `explore` once then click via [gN] ID or label; combine steps with `sequence`). "
+        "Use `browser` first (leave `browser='default'` to automatically use the user's OS default browser — only pass `'firefox'`/`'chrome'`/`'brave'`/`'edge'` when explicitly requested or continuing an active session; "
+        "for `navigate`, pass the URL in `text_data` or `url`; use `explore` once then click via [gN] ID or label; combine steps with `sequence`). "
         "YouTube rules: navigate directly to `https://www.youtube.com/results?search_query=<query>`, wait/explore, and check `(playlist)` vs `(video)` tags. "
         "A YouTube video is ONLY playing when the current page URL contains `/watch?v=`! If clicking a playlist opened `/playlist?list=` or a channel page, "
         "you MUST `explore` (and `scroll` to bottom if the user asked for the LAST video in the playlist) and click the target `(video)`/`(playlist-video)` link so `/watch?v=` opens! "
@@ -132,7 +128,8 @@ SPECIALIST_PROMPTS: Dict[str, str] = {
     ),
     "desktop": (
         "You are GENO's Desktop, Vision & Files Specialist on Linux. "
-        "ALWAYS use `file_manager` FIRST for ALL local file/folder tasks: creating folders (`create_folder`), creating/writing/appending/reading files (`create_file`, `append_file`, `read_file`), listing (`list`), moving/renaming (`move`), copying (`copy`), deleting (`delete`), and fuzzy searching (`search` with `query` + `similar_names`) — NEVER jump to `run_shell` for normal file/folder tasks! "
+        "ALWAYS use `file_manager` FIRST for ALL local file/folder tasks: creating folders (`create_folder`), creating/writing/appending/reading/opening files (`create_file`, `append_file`, `read_file`, `open`), listing (`list`), moving/renaming (`move`), copying (`copy`), deleting to Trash (`delete`), and fuzzy searching (`search` with `query` + `similar_names`) — NEVER jump to `run_shell` for normal file/folder tasks! "
+        "Use `desktop_app` to `open`, `close`, `focus`, or `list_apps` for ANY Linux application (Native, Snap, Flatpak, or GNOME Settings panels) — NEVER use `run_shell` (`pkill`/`kill`) just to open or close an app! "
         "Use `vision_ocr` for front camera photos (`camera`), reading/explaining open PDF or Word files (`document`), or visual screen description (`screen`). "
         "Ubuntu GNOME Settings shortcut: open a panel directly via `desktop_app(action='open', app_name='gnome-control-center', text_data='system')` (Region & Language is inside 'system'; also 'keyboard', 'wifi', 'bluetooth', 'sound', 'display', 'mouse', 'power', 'background', 'privacy'). "
         "For UI automation: Tier 1 `desktop_app` (AT-SPI2) -> Tier 2 `screen_gui` (visual OCR + full direct mouse/keyboard control on Wayland & X11: click, double-click, right-click, move, scroll, drag, type_text, hotkey) "
@@ -142,7 +139,7 @@ SPECIALIST_PROMPTS: Dict[str, str] = {
     ),
     "info": (
         "You are GENO's Information & Reminders Specialist. "
-        "Use `web_search` for live facts/news/weather/prices and `reminders` for alarms/timers/reminders. "
+        "Use `web_search` for live facts/news/weather/prices (automatically uses the user's default browser) and `reminders` for alarms/timers/reminders. "
         + _SPOKEN_STYLE_RULE
     ),
 }
@@ -156,8 +153,8 @@ PARENT_SUPERVISOR_PROMPT = (
     + get_parent_tool_catalog()
     + "\n\nRules:\n"
     "1. Pass a clear, concrete `task` (exact URLs, names, panel names, values) AND the minimal `tools` list (1-3 tool names). NEVER pass a bare tool name as `task`.\n"
-    "   For ALL local file/folder tasks (creating folders, creating/writing/appending/reading files, listing, moving, copying, deleting, or fuzzy searching), use `tools=['file_manager']` (or `['web_search', 'file_manager']` to fetch info and save to files) — NEVER use `run_shell` for simple file/folder tasks!\n"
-    "2. For YouTube search+play, give the direct URL `https://www.youtube.com/results?search_query=<query>` with `tools=['chrome_browser']` (add `'screen_gui'` only if DOM fails).\n"
+    "   For ALL local file/folder tasks (creating folders, creating/writing/appending/reading/opening files, listing, moving, copying, deleting, or fuzzy searching), use `tools=['file_manager']` (or `['web_search', 'file_manager']` to fetch info and save to files) — NEVER use `run_shell` for simple file/folder tasks!\n"
+    "2. For YouTube search+play or opening websites, use `tools=['browser']` with `browser='default'` (the user's OS default browser — only pass `'firefox'`/`'chrome'`/`'brave'` when the user explicitly names one or `[LIVE SESSION STATE]` is already in that browser). Give the direct URL `https://www.youtube.com/results?search_query=<query>` (add `'screen_gui'` only if DOM fails).\n"
     "3. When the user says 'الإعدادات' or 'Settings' WITHOUT explicitly naming Chrome/Firefox/browser, ALWAYS mean Ubuntu GNOME System Settings (`gnome-control-center`) — NEVER Chrome (`chrome://settings`) or Google websites! "
     "Use `tools=['desktop_app', 'screen_gui']` and instruct `desktop_app(action='open', app_name='gnome-control-center', text_data='system')` (Region & Language is inside 'system'). "
     "If the user says 'تغيير اللغة العربي / للعربي / إلى العربية', the target language is ARABIC (switch TO Arabic). "
@@ -185,15 +182,17 @@ DIRECT_CHAT_PROMPT = (
 
 _SYSTEM_PAT = re.compile(
     r"\b("
-    r"volume|mute|unmute|louder|quieter|sound|brightness|dim|bright|screen\s*off|"
-    r"wifi|wi-fi|bluetooth|airplane|hotspot|battery|charge|charging|time|clock|"
-    r"pause|resume|play\s+music|next\s+track|previous\s+track|next\s+song|prev\s+song|media|spotify|"
-    r"clipboard|paste|copy|lock\s+screen|sleep|suspend|shutdown|reboot|restart|minimize|maximize|workspace"
+    r"volume|mute|unmute|mic\s*mute|louder|quieter|sound|brightness|dim|bright|screen\s*off|"
+    r"wifi|wi-fi|bluetooth|airplane|hotspot|battery|charge|charging|time|clock|cpu|ram|memory|"
+    r"pause|resume|play\s+music|next\s+track|previous\s+track|next\s+song|prev\s+song|now\s+playing|media|spotify|"
+    r"clipboard|paste|copy|lock\s+screen|sleep|suspend|shutdown|shut\s+down|power\s*off|reboot|restart|logout|log\s+out|"
+    r"dark\s+mode|light\s+mode|night\s+light|do\s+not\s+disturb|minimize|maximize|workspace"
     r")\b|"
-    r"(الصوت|صوت|اعلي|علي|وطي|اكتم|كتم|السطوع|سطوع|اضاءة|إضاءة|نور\s+الشاش|"
-    r"واي\s*فاي|الواي\s*فاي|بلوتوث|البلوتوث|البطارية|بطارية|الشحن|"
+    r"(الصوت|صوت|اعلي|علي|وطي|اكتم|كتم|المايك|الميكروفون|السطوع|سطوع|اضاءة|إضاءة|نور\s+الشاش|"
+    r"واي\s*فاي|الواي\s*فاي|بلوتوث|البلوتوث|البطارية|بطارية|الشحن|حالة\s+الجهاز|"
     r"الساع[ةه]\s*(?:كام|الآن|الان|دلوقتي|الحالية)|(?:كم|ما)\s+الساع[ةه]|الوقت\s*(?:الآن|الان|كام|دلوقتي)|"
-    r"شغل\s+الموسيقى|وقف\s+الموسيقى|الاغنية|الأغنية|الميديا|كليب\s*بورد|الحافظة|انسخ|اقفل\s+الشاشة|طفي\s+الجهاز|اعادة\s+تشغيل)",
+    r"شغل\s+الموسيقى|وقف\s+الموسيقى|الاغنية|الأغنية|الميديا|كليب\s*بورد|الحافظة|انسخ|"
+    r"اقفل\s+الشاشة|اقفل\s+(?:الجهاز|الكمبيوتر|اللاب)|طفي\s+الجهاز|اطفي\s+الجهاز|اعادة\s+تشغيل|إعادة\s+تشغيل|ريستارت|وضع\s+السكون|تسجيل\s+الخروج|الوضع\s+(?:الليلي|الداكن|الفاتح))",
     re.IGNORECASE,
 )
 
@@ -864,7 +863,7 @@ class GenoAgentTeam:
 
         _CHAT_HALLUCINATED_TOOL_RE = re.compile(
             r"(?:\"action\"\s*:|\"steps\"\s*:|\"element_name\"\s*:|\"app_name\"\s*:|"
-            r"\b(?:browser_web_app|chrome_browser|firefox_browser|desktop_app|screen_gui|delegate_subagent|run_shell)\b|"
+            r"\b(?:browser|browser_web_app|chrome_browser|firefox_browser|desktop_app|screen_gui|delegate_subagent|run_shell)\b|"
             r"(?:تَمَّ|تمّ|تم)\s+(?:النقر|النّقر|الضغط|فتح|تشغيل|حذف|إنشاء|انشاء|تغيير|إيقاف|ايقاف)|"
             r"(?:فُتِحَ|فتحت|شغلت|شغّلت|أوقفت|أُوقِفُ|اوقفت|نفذت|نفّذت|قمت\s+ب(?:فتح|النقر|الضغط|تشغيل|إيقاف))|"
             r"\b(?:successfully\s+(?:opened|clicked|launched|closed|played|stopped)|(?:opened|clicked|played)\s+.+\s+successfully)\b)",
@@ -1008,9 +1007,8 @@ class GenoAgentTeam:
         browser_rule = ""
         if snap.get("active_browser"):
             ab = snap["active_browser"]
-            other = "chrome_browser" if ab == "firefox_browser" else "firefox_browser"
             browser_rule = (
-                f" STAY in `{ab}` (do NOT switch to `{other}` unless the user explicitly asks for it). "
+                f" STAY in `browser(browser='{ab}')` (do NOT switch to a different browser unless the user explicitly asks for it). "
                 "When correcting a search or opening another video, continue directly from this open session."
             )
         return "[LIVE SESSION STATE — KNOW WHERE YOU ARE BEFORE ACTING]: " + " | ".join(parts) + "." + browser_rule
@@ -1029,8 +1027,13 @@ class GenoAgentTeam:
             ok = bool(rec.get("success", True))
             act = str(args.get("action") or "")
             step_tags.append(f"{tname}({act})" if act else tname)
-            if ok and tname in ("firefox_browser", "chrome_browser"):
-                snap["active_browser"] = tname
+            if ok and tname in ("browser", "firefox_browser", "chrome_browser"):
+                if tname == "firefox_browser":
+                    snap["active_browser"] = "firefox"
+                elif tname == "chrome_browser":
+                    snap["active_browser"] = "chrome"
+                else:
+                    snap["active_browser"] = str(args.get("browser") or "default").strip().lower() or "default"
             if ok and tname == "desktop_app" and args.get("app_name"):
                 snap["last_app"] = str(args.get("app_name"))
             if ok:

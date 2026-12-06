@@ -139,7 +139,7 @@ def _run_text_mode_standalone(config, *, enable_tts: bool = False) -> int:
     from agent.langchain_agent import GenoLangChainAgent
     from agent.registry import build_default_registry
     from nlu.parser import LLMIntentParser
-    from tools.reminder_tool import start_reminder_watcher, stop_reminder_watcher
+    from tools.reminders import start_reminder_watcher, stop_reminder_watcher
 
     if not DatabaseManager.is_connected():
         DatabaseManager.connect()

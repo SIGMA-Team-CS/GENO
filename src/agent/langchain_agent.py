@@ -36,9 +36,14 @@ from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command, interrupt
 
-from agent.tools import get_langchain_tools, shell_confirmation_granted
+from agent.tools import (
+    get_langchain_tools,
+    power_confirmation_granted,
+    shell_confirmation_granted,
+)
 from config import LLMConfig
-from tools.run_shell_script import script_needs_confirmation
+from tools.run_shell import script_needs_confirmation
+from tools.system_power import DESTRUCTIVE_POWER_ACTIONS, normalize_power_action
 
 log = logging.getLogger(__name__)
 
@@ -70,7 +75,7 @@ MULTIPLE ACTIONS & UI WORKFLOW:
 - For UI tasks on pages/settings where labels may be in another language, inside a dialog, or icon-only buttons (like a trash/delete icon in a table row): call `explore` ONCE, read the `[gN]` element IDs (and `(row: "...")` context), and click directly using `element_name="gN"` (NEVER call `explore` repeatedly without clicking/scrolling in between!).
 - If a UI action fails because an element was not found, DO NOT give up immediately: call `explore` to see the real elements on screen and retry with the exact visible label.
 - STRICT 3-TIER UI CONTROL HIERARCHY:
-  1. TIER 1 (DEFAULT FIRST): Native Linux apps (Settings, Files, Calculator, GTK/Qt) -> try `desktop_app` (AT-SPI2) FIRST. Browsers, websites (including YouTube), and Electron apps -> try `chrome_browser` (Playwright) or `firefox_browser` (Selenium) FIRST.
+  1. TIER 1 (DEFAULT FIRST): Native Linux apps (Settings, Files, Calculator, GTK/Qt, opening/closing ANY app) -> try `desktop_app` FIRST. Browsers, websites (including YouTube), and Electron apps -> try `browser` FIRST (leave `browser="default"` to use the user's OS default browser).
   2. TIER 2 (FALLBACK OR EXPLICIT USER REQUEST): Call `screen_gui` (OCR + mouse/keyboard) immediately whenever: (a) the user explicitly asks to use screen control / OCR / mouse / `screen_controller` / `screen_gui`, OR (b) Tier 1 failed / timed out / could not find or click an element, OR (c) the user asks what is currently visible on screen. Start with `screen_gui(action="inspect")` to get `(x, y)` coords, then click/type with `click_text`, `click`, `right_click`, `double_click`, `type_text`, `hotkey`, `scroll`, `drag`, or `sequence`.
   3. TIER 3 (LAST RESORT): `run_shell` ONLY for custom terminal/git/system tasks that no dedicated tool covers.
 - NEVER CLAIM FALSE SUCCESS: If any required tool call fails or times out and you did not complete the action via fallback, NEVER say it succeeded — either retry with `screen_gui` right away or honestly tell the user it failed.
@@ -81,12 +86,12 @@ TOOL SELECTION PRIORITY (STRICT):
 - `run_shell` (terminal/Bash) is STRICTLY A LAST RESORT — use ONLY when no dedicated tool applies (custom shell/git/dev commands, disk/process checks).
 - NEVER use `run_shell` for:
   * Local files & folders (create folder, create/write/append/read/list/move/copy/delete/fuzzy-search) -> `file_manager`!
-  * Native Linux desktop apps -> `desktop_app` FIRST, then `screen_gui` fallback.
-  * Browsers or Electron apps -> `chrome_browser` or `firefox_browser` FIRST, then `screen_gui` fallback.
-  * Web search or fetching URLs -> `web_search`.
-  * Volume/mute/shutdown -> `volume_power`.
-  * System status/media/Wi-Fi/Bluetooth/clipboard -> `system_status`, `media_player`, `network_bluetooth`, `clipboard`.
-  * Brightness/theme/DND/Night Light/notifications/lock/suspend -> `display_control`.
+  * Native Linux desktop apps (open/close/focus/automate) -> `desktop_app` FIRST, then `screen_gui` fallback.
+  * Browsers or Electron apps -> `browser` (uses OS default browser by default) FIRST, then `screen_gui` fallback.
+  * Web search or fetching URLs -> `web_search` (uses OS default browser by default).
+  * Lock/suspend/reboot/shutdown/logout -> `system_power`.
+  * Speaker/mic volume, mute, or media playback -> `audio_media`.
+  * Brightness/theme/DND/Night Light/notifications/screenshot/Wi-Fi/Bluetooth/clipboard/status -> `system_settings`.
   * Reminders -> `reminders`.
   * Simple math or general questions -> answer directly without `run_shell`.
 - If a background shell process is truly needed via `run_shell`, detach with `nohup <cmd> >/dev/null 2>&1 &`.
@@ -130,7 +135,7 @@ def _build_shell_confirmation_middleware(
         tc = request.tool_call
         tc_name = tc.get("name")
 
-        # 1. Always confirm permanent file/folder deletion via `file_manager` / `file_search`
+        # 1. Always confirm file/folder deletion (move to Trash) via `file_manager` / `file_search`
         if tc_name in ("file_manager", "file_search"):
             args = tc.get("args") or {}
             act = str(args.get("action") or "").strip().lower()
@@ -160,6 +165,40 @@ def _build_shell_confirmation_middleware(
                     )
                 log.info("Executing user-approved delete for path: %s", target_path)
                 return handler(request)
+
+        # 1b. Always confirm destructive PC power actions (`shutdown`, `reboot`, `suspend`, `logout`)
+        if tc_name in ("system_power", "volume_power", "Basic_Actions"):
+            args = tc.get("args") or {}
+            raw_act = str(args.get("action") or args.get("action_type") or "")
+            power_act = normalize_power_action(raw_act)
+            if power_act in DESTRUCTIVE_POWER_ACTIONS:
+                if not confirm_destructive:
+                    with power_confirmation_granted():
+                        return handler(request)
+                log.info("Requesting user confirmation for system power action: %s", power_act)
+                approved = interrupt(
+                    {
+                        "tool": "system_power",
+                        "action": power_act,
+                        "script": f"system_power({power_act})",
+                        "reason": f"executing system power action '{power_act}'",
+                    }
+                )
+                if not approved:
+                    return ToolMessage(
+                        content=json.dumps(
+                            {
+                                "status": "rejected",
+                                "reason": f"User declined '{power_act}'. Do NOT execute it.",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        tool_call_id=tc.get("id") or "call_power_rejected",
+                        name=tc_name,
+                    )
+                log.info("Executing user-approved system power action: %s", power_act)
+                with power_confirmation_granted():
+                    return handler(request)
 
         # 2. Confirm modifying/destructive shell commands via `run_shell` / `run_shell_script`
         if tc_name in ("run_shell", "run_shell_script"):
@@ -747,7 +786,7 @@ def _build_repeat_explore_guard_middleware():
         tid = _ACTIVE_REACT_THREAD_ID.get() or "default"
 
         is_readonly_explore = (
-            (tname in ("chrome_browser", "firefox_browser", "desktop_app") and act == "explore")
+            (tname in ("browser", "chrome_browser", "firefox_browser", "desktop_app") and act == "explore")
             or (tname == "screen_gui" and act in ("inspect", "ocr_screen", "screenshot"))
         )
         if is_readonly_explore:
@@ -756,7 +795,7 @@ def _build_repeat_explore_guard_middleware():
             if last_explore_by_thread.get(tid) == sig:
                 hint = (
                     "Switch to screen_gui(action='inspect') or screen_gui(action='click_text', target_text='...') now."
-                    if tname in ("chrome_browser", "firefox_browser", "desktop_app")
+                    if tname in ("browser", "chrome_browser", "firefox_browser", "desktop_app")
                     else "Click a visible target via click(x=..., y=...) or click_text, scroll, or report clearly if not visible."
                 )
                 return ToolMessage(

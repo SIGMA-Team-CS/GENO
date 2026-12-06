@@ -66,20 +66,24 @@ Returns:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import time
+from pathlib import Path
 from typing import Any, Optional
 
+import psutil
+
 try:
-    from .analyze_app_support import (
+    from .app_inspector import (
         _load_dogtail_rawinput,
         _load_dogtail_root,
         analyze_app_support,
     )
 except ImportError:
-    from analyze_app_support import (  # type: ignore[no-redef]
+    from app_inspector import (  # type: ignore[no-redef]
         _load_dogtail_rawinput,
         _load_dogtail_root,
         analyze_app_support,
@@ -324,9 +328,9 @@ def _execute_action(
             if any(ord(ch) > 127 for ch in text_data):
                 try:
                     try:
-                        from .screen_controller import _read_clipboard, _write_clipboard
+                        from .screen_gui import _read_clipboard, _write_clipboard
                     except ImportError:
-                        from screen_controller import _read_clipboard, _write_clipboard  # type: ignore[no-redef]
+                        from screen_gui import _read_clipboard, _write_clipboard  # type: ignore[no-redef]
 
                     prev_clip = _read_clipboard()
                     if _write_clipboard(text_data):
@@ -456,6 +460,267 @@ def _try_open_gnome_settings_panel(app_name: str, panel_hint: str) -> Optional[s
     return f"Opened GNOME Settings directly to the '{chosen_panel}' panel.{extra}"
 
 
+_COMMON_APP_ALIASES: dict[str, tuple[str, ...]] = {
+    "calculator": ("gnome-calculator", "org.gnome.Calculator", "kcalc", "galculator"),
+    "الحاسبة": ("gnome-calculator", "org.gnome.Calculator"),
+    "الالة الحاسبة": ("gnome-calculator", "org.gnome.Calculator"),
+    "الآلة الحاسبة": ("gnome-calculator", "org.gnome.Calculator"),
+    "files": ("nautilus", "org.gnome.Nautilus", "dolphin", "thunar", "nemo"),
+    "file manager": ("nautilus", "org.gnome.Nautilus", "dolphin", "thunar"),
+    "الملفات": ("nautilus", "org.gnome.Nautilus"),
+    "مدير الملفات": ("nautilus", "org.gnome.Nautilus"),
+    "terminal": ("ptyxis", "gnome-terminal", "org.gnome.Terminal", "konsole", "xfce4-terminal", "alacritty", "kitty"),
+    "التيرمنال": ("ptyxis", "gnome-terminal", "org.gnome.Terminal"),
+    "الطرفية": ("ptyxis", "gnome-terminal", "org.gnome.Terminal"),
+    "settings": ("gnome-control-center", "org.gnome.Settings"),
+    "الاعدادات": ("gnome-control-center", "org.gnome.Settings"),
+    "الإعدادات": ("gnome-control-center", "org.gnome.Settings"),
+    "text editor": ("gnome-text-editor", "org.gnome.TextEditor", "gedit", "kate", "mousepad"),
+    "محرر النصوص": ("gnome-text-editor", "org.gnome.TextEditor", "gedit"),
+    "vscode": ("code", "code.desktop"),
+    "vs code": ("code", "code.desktop"),
+    "visual studio code": ("code", "code.desktop"),
+    "chrome": ("google-chrome-stable", "google-chrome", "com.google.Chrome"),
+    "google chrome": ("google-chrome-stable", "google-chrome", "com.google.Chrome"),
+    "كروم": ("google-chrome-stable", "google-chrome", "com.google.Chrome"),
+    "firefox": ("firefox", "firefox_firefox"),
+    "فايرفوكس": ("firefox", "firefox_firefox"),
+    "brave": ("brave-browser", "brave"),
+    "edge": ("microsoft-edge-stable", "microsoft-edge"),
+    "vlc": ("vlc",),
+    "spotify": ("spotify",),
+    "discord": ("discord",),
+    "slack": ("slack",),
+    "telegram": ("telegram-desktop", "org.telegram.desktop"),
+    "gimp": ("gimp",),
+    "obs": ("obs", "com.obsproject.Studio"),
+    "libreoffice": ("libreoffice", "soffice.bin"),
+    "writer": ("libreoffice --writer", "libreoffice-writer", "soffice.bin"),
+    "calc": ("libreoffice --calc", "libreoffice-calc", "soffice.bin"),
+    "system monitor": ("gnome-system-monitor", "org.gnome.SystemMonitor"),
+    "calendar": ("gnome-calendar", "org.gnome.Calendar"),
+    "التقويم": ("gnome-calendar", "org.gnome.Calendar"),
+    "clock": ("gnome-clocks", "org.gnome.clocks"),
+    "الساعة": ("gnome-clocks", "org.gnome.clocks"),
+    "camera": ("snapshot", "org.gnome.Snapshot", "cheese"),
+    "الكاميرا": ("snapshot", "org.gnome.Snapshot", "cheese"),
+}
+
+_DESKTOP_ENTRY_DIRS: tuple[Path, ...] = (
+    Path.home() / ".local" / "share" / "applications",
+    Path("/usr/share/applications"),
+    Path("/usr/local/share/applications"),
+    Path("/var/lib/snapd/desktop/applications"),
+    Path("/var/lib/flatpak/exports/share/applications"),
+    Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+)
+
+
+def _candidate_tokens(app_name: str) -> list[str]:
+    raw = (app_name or "").strip().lower()
+    if not raw:
+        return []
+    tokens: list[str] = []
+    if raw in _COMMON_APP_ALIASES:
+        tokens.extend(_COMMON_APP_ALIASES[raw])
+    for alias, targets in _COMMON_APP_ALIASES.items():
+        if alias != raw and (alias in raw or raw in alias) and len(alias) >= 3:
+            tokens.extend(targets)
+    tokens.append(raw)
+    tokens.append(raw.replace(" ", "-"))
+    return list(dict.fromkeys(t.lower() for t in tokens if t))
+
+
+def _find_desktop_entry(app_name: str) -> Optional[Path]:
+    """Find a matching `.desktop` file by filename stem or `Name=` field."""
+    tokens = _candidate_tokens(app_name)
+    if not tokens:
+        return None
+    partial_hit: Optional[Path] = None
+    for d in _DESKTOP_ENTRY_DIRS:
+        if not d.is_dir():
+            continue
+        try:
+            entries = sorted(d.glob("*.desktop"))
+        except OSError:
+            continue
+        for desktop_file in entries:
+            stem = desktop_file.stem.lower()
+            if stem in tokens or f"{stem}.desktop" in tokens:
+                return desktop_file
+            if partial_hit is None and any(len(t) >= 3 and t in stem for t in tokens):
+                partial_hit = desktop_file
+                continue
+            try:
+                head = desktop_file.read_text(encoding="utf-8", errors="ignore")[:1200]
+            except OSError:
+                continue
+            for line in head.splitlines():
+                if line.startswith("Name=") or line.startswith("GenericName="):
+                    val = line.split("=", 1)[1].strip().lower()
+                    if val in tokens:
+                        return desktop_file
+                    if partial_hit is None and any(len(t) >= 3 and t in val for t in tokens):
+                        partial_hit = desktop_file
+                    break
+    return partial_hit
+
+
+def _launch_app_direct(app_name: str) -> Optional[str]:
+    """Launch any installed Linux app via `.desktop` (`gtk-launch`) or binary (`PATH`)."""
+    tokens = _candidate_tokens(app_name)
+    if not tokens:
+        return None
+
+    # 1. Try direct binary match from known aliases or exact name
+    for tok in tokens:
+        parts = tok.split()
+        exe = shutil.which(parts[0])
+        if exe:
+            try:
+                subprocess.Popen(
+                    [exe, *parts[1:]],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+                time.sleep(0.5)
+                return f"Opened '{app_name}' ({Path(exe).name})."
+            except Exception:
+                continue
+
+    # 2. Try `.desktop` entry via `gtk-launch` (supports Native, Snap & Flatpak apps!)
+    desktop = _find_desktop_entry(app_name)
+    if desktop is not None and shutil.which("gtk-launch"):
+        try:
+            subprocess.Popen(
+                ["gtk-launch", desktop.name],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            time.sleep(0.5)
+            return f"Opened '{app_name}' via {desktop.name}."
+        except Exception:
+            pass
+
+    return None
+
+
+def _close_app_processes(app_name: str, force: bool = False) -> str:
+    """Close a running Linux application gracefully (`SIGTERM`) or forcibly (`SIGKILL`)."""
+    raw = (app_name or "").strip()
+    if not raw:
+        return "Error: 'app_name' is required for 'close'."
+
+    tokens = _candidate_tokens(raw)
+    # Never terminate GENO itself or its parent shell/desktop session
+    protected_pids = {os.getpid(), os.getppid()}
+    protected_names = {"systemd", "gnome-shell", "xwayland", "dbus-daemon", "init", "geno"}
+
+    matched: list[psutil.Process] = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            pid = proc.info["pid"]
+            if pid in protected_pids:
+                continue
+            pname = (proc.info.get("name") or "").lower()
+            if not pname or pname in protected_names:
+                continue
+            cmdline_list = proc.info.get("cmdline") or []
+            cmdline_str = " ".join(cmdline_list).lower()
+            if "geno" in cmdline_str and "geno" not in raw.lower():
+                continue
+
+            exe_base = Path(cmdline_list[0]).name.lower() if cmdline_list else ""
+            if any(
+                t == pname
+                or t == exe_base
+                or (len(t) >= 3 and (t in pname or t in exe_base))
+                for t in tokens
+            ):
+                matched.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    if not matched:
+        return f"Application '{raw}' does not appear to be running."
+
+    for proc in matched:
+        try:
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    _, alive = psutil.wait_procs(matched, timeout=1.5)
+    if alive and force:
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+    closed_count = len(matched) - len(alive)
+    if closed_count > 0:
+        extra = f" ({len(alive)} still exiting)" if alive else ""
+        return f"Closed '{raw}' ({closed_count} process(es)){extra}."
+    return f"Sent close signal to '{raw}', but {len(alive)} process(es) did not exit (try force close if needed)."
+
+
+def _focus_app_window(app_name: str) -> str:
+    """Bring an already-running application window to the foreground."""
+    raw = (app_name or "").strip()
+    if not raw:
+        return "Error: 'app_name' is required for 'focus'."
+
+    # 1. Try AT-SPI2 focus first (works on Wayland)
+    try:
+        app = _find_app(raw)
+        if app is not None:
+            for child in getattr(app, "children", []):
+                if _safe_str(child, "roleName").lower() in {"frame", "window", "dialog"}:
+                    try:
+                        child.grab_focus()
+                        return f"Focused '{_safe_str(app, 'name') or raw}'."
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    # 2. Try `wmctrl -a` on X11/XWayland
+    if shutil.which("wmctrl"):
+        for tok in _candidate_tokens(raw):
+            proc = subprocess.run(
+                ["wmctrl", "-a", tok],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return f"Focused window matching '{raw}'."
+
+    return f"Error: Could not find a visible running window for '{raw}'."
+
+
+def _list_running_gui_apps() -> str:
+    """List currently running applications visible to AT-SPI2."""
+    root = _load_dogtail_root()
+    atspi_apps = list(
+        dict.fromkeys(_safe_str(a, "name") for a in root.applications() if _safe_str(a, "name"))
+    )
+    if atspi_apps:
+        return "Visible Desktop Applications (AT-SPI2):\n" + "\n".join(f"- {a}" for a in atspi_apps)
+    return "No applications are currently visible to AT-SPI2."
+
+
 def linux_app_controller(
     app_name: str = "",
     action: str = "list_apps",
@@ -469,19 +734,42 @@ def linux_app_controller(
     action = action.strip().lower()
 
     try:
-        # LIST_APPS
-        if action == "list_apps":
-            root = _load_dogtail_root()
-            apps = [_safe_str(a, "name") for a in root.applications() if _safe_str(a, "name")]
-            if not apps:
-                return "No applications are currently visible to AT-SPI2."
-            return "Visible Applications:\n" + "\n".join(dict.fromkeys(apps))
+        # LIST_APPS / LIST_RUNNING
+        if action in {"list_apps", "list_running", "list"}:
+            return _list_running_gui_apps()
 
-        # Fast-path direct GNOME Settings panel launch (e.g. Language -> `gnome-control-center system`)
+        # CLOSE / QUIT / KILL (works for ANY running app — no AT-SPI2 required!)
+        if action in {"close", "quit", "exit", "kill", "force_close"}:
+            force = action in {"kill", "force_close"} or "force" in (text_data or "").lower()
+            return _close_app_processes(app_name, force=force)
+
+        # FOCUS / SWITCH
+        if action in {"focus", "switch", "activate"}:
+            return _focus_app_window(app_name)
+
+        # OPEN / LAUNCH: GNOME Settings shortcut -> running focus -> direct binary/.desktop -> AT-SPI2 fallback
         if action in {"open", "launch"}:
+            if not (app_name or "").strip():
+                return "Error: 'app_name' is required for 'open'."
             panel_msg = _try_open_gnome_settings_panel(app_name, f"{text_data} {element_name}")
             if panel_msg:
                 return panel_msg
+            try:
+                running = _find_app(app_name)
+            except Exception:
+                running = None
+            if running is not None:
+                for child in getattr(running, "children", []):
+                    if _safe_str(child, "roleName").lower() in {"frame", "window", "dialog"}:
+                        try:
+                            child.grab_focus()
+                            break
+                        except Exception:
+                            pass
+                return f"Opened/focused running '{_safe_str(running, 'name') or app_name}'."
+            direct_msg = _launch_app_direct(app_name)
+            if direct_msg:
+                return direct_msg
 
         # Connect ONCE (auto-launch via analyze_app_support if closed)
         app, launch_err = _get_or_launch_app(app_name)
@@ -555,19 +843,39 @@ def linux_app_controller(
 
 
 if __name__ == "__main__":
-    # Runs the entire equation in ONE `sequence` call (auto-launches Calculator if closed!)
-    equation_steps = [
-        {"action": "click", "element_name": "C"},
-        {"action": "click", "element_name": "1"},
-        {"action": "click", "element_name": "5"},
-        {"action": "click", "element_name": "+"},
-        {"action": "click", "element_name": "2"},
-        {"action": "click", "element_name": "0"},
-        {"action": "click", "element_name": "×"},
-        {"action": "click", "element_name": "3"},
-        {"action": "click", "element_name": "="},
-    ]
+    import sys
 
-    print("--- Running Calculator Sequence Test ---")
-    print(linux_app_controller("calculator", "sequence", steps=equation_steps))
-    print("--- Test Complete ---")
+    print("=== Running desktop_app self-tests ===")
+    # 1. Safe validation & alias checks
+    assert "Error:" in linux_app_controller("", "open")
+    assert "Error:" in linux_app_controller("", "close")
+    assert "Error:" in linux_app_controller("", "focus")
+    assert "does not appear to be running" in linux_app_controller("nonexistent_geno_app_xyz_999", "close")
+    assert "gnome-calculator" in _candidate_tokens("calculator")
+    assert "gnome-calculator" in _candidate_tokens("الحاسبة")
+    print("[PASS] 1. open/close/focus validation & Arabic/English app aliases")
+
+    # 2. Non-destructive list_apps (requires an active desktop D-Bus/AT-SPI2 session)
+    if "--live" in sys.argv or os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        print("\n--- Visible Desktop Apps ---")
+        print(linux_app_controller("", "list_apps"))
+    else:
+        print("[SKIP] 2. list_apps (no active desktop D-Bus session; run inside your desktop session or with `--live`)")
+
+    if "--live" in sys.argv:
+        equation_steps = [
+            {"action": "click", "element_name": "C"},
+            {"action": "click", "element_name": "1"},
+            {"action": "click", "element_name": "5"},
+            {"action": "click", "element_name": "+"},
+            {"action": "click", "element_name": "2"},
+            {"action": "click", "element_name": "0"},
+            {"action": "click", "element_name": "×"},
+            {"action": "click", "element_name": "3"},
+            {"action": "click", "element_name": "="},
+        ]
+        print("\n--- Live Calculator Sequence Test ---")
+        print(linux_app_controller("calculator", "sequence", steps=equation_steps))
+    else:
+        print("\n(Run with `--live` to run the live Calculator AT-SPI2 sequence test.)")
+    print("=== desktop_app self-tests complete! ===")

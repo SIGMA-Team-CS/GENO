@@ -53,6 +53,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+_SRC_DIR = str(Path(__file__).resolve().parent.parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
 from database.db_manager import DatabaseManager
 from database.tasks import TaskManager
 
@@ -513,11 +517,14 @@ if __name__ == "__main__":
             fired: list[dict[str, Any]] = []
             fired_event = threading.Event()
 
-            def _on_due(rem: dict[str, Any]) -> None:
-                fired.append(rem)
+            def _on_due(rem: Any) -> None:
+                if isinstance(rem, list):
+                    fired.extend(rem)
+                else:
+                    fired.append(rem)
                 fired_event.set()
 
-            start_reminder_watcher(on_due=_on_due)
+            start_reminder_watcher(on_due=_on_due, startup_delay=0.0)
             start_ts = time.monotonic()
             reminder_tool("add", title="Exact Timer", details="Should fire in ~1s", in_seconds=1)
             assert fired_event.wait(timeout=3.0), "Reminder watcher did not fire on time!"

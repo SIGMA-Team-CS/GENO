@@ -357,7 +357,7 @@ if [ "$1" = "configure" ]; then
         cat > /etc/systemd/system/geno-login-helper.service.d/uid.conf <<UIDEOF
 [Service]
 ExecStart=
-ExecStart=/usr/bin/python3 /opt/geno/src/tools/system_loging.py --serve --allowed-uid ${TARGET_UID} --socket /run/geno-login-helper.sock
+ExecStart=/usr/bin/python3 /opt/geno/src/tools/voice_login.py --serve --allowed-uid ${TARGET_UID} --socket /run/geno-login-helper.sock
 UIDEOF
         chmod 0644 /etc/systemd/system/geno-login-helper.service.d/uid.conf
         systemctl daemon-reload >/dev/null 2>&1 || true

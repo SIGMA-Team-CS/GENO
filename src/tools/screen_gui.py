@@ -242,9 +242,9 @@ def _dogtail_rawinput_module():
     """Return `dogtail.rawinput` with PonytailHelper initialized if usable, else None."""
     try:
         try:
-            from .analyze_app_support import _load_dogtail_rawinput
+            from .app_inspector import _load_dogtail_rawinput
         except ImportError:
-            from analyze_app_support import _load_dogtail_rawinput  # type: ignore[no-redef]
+            from app_inspector import _load_dogtail_rawinput  # type: ignore[no-redef]
 
         _load_dogtail_rawinput()
         import dogtail.rawinput as ri  # type: ignore[import-untyped]
@@ -442,9 +442,9 @@ def _atspi_desktop_summary(max_items: int = 45) -> str:
     """Fallback desktop summary via AT-SPI2 when visual screenshot capture is blocked."""
     try:
         try:
-            from .analyze_app_support import _load_dogtail_root
+            from .app_inspector import _load_dogtail_root
         except ImportError:
-            from analyze_app_support import _load_dogtail_root  # type: ignore[no-redef]
+            from app_inspector import _load_dogtail_root  # type: ignore[no-redef]
 
         root = _load_dogtail_root()
         lines: List[str] = []
@@ -2255,9 +2255,9 @@ def _switch_window(target: str) -> str:
     # Wayland / Universal fallback: AT-SPI2 focus
     try:
         try:
-            from .analyze_app_support import _load_dogtail_root
+            from .app_inspector import _load_dogtail_root
         except ImportError:
-            from analyze_app_support import _load_dogtail_root  # type: ignore[no-redef]
+            from app_inspector import _load_dogtail_root  # type: ignore[no-redef]
 
         root = _load_dogtail_root()
         low_target = clean.lower()

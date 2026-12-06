@@ -1,43 +1,30 @@
 """TOOL: web_search
 
-Local Google Search & page reader powered by GENO's dedicated persistent Google
-Chrome window (visible to the user, NOT headless) via Playwright CDP.
-Shares the exact same persistent profile (`~/.local/share/geno/browser_profiles/chrome`)
-as `web_app_controller`: sign in to your Google account ONCE and both tools stay
-signed in permanently — unlocking Google AI Overview (Gemini) reliably!
+Local Google Search & webpage reader powered by the user's **OS default web
+browser** (auto-detected via `xdg-settings` / `xdg-mime`), supporting BOTH:
+    - Chromium-family default browsers (Google Chrome, Chromium, Brave, Edge,
+      Vivaldi, Opera) via Playwright CDP with GENO's persistent profile.
+    - Mozilla Firefox default browser via Selenium with GENO's persistent profile.
 
 What it extracts from Google Search:
     - Google AI Overview (Gemini summary / "نظرة عامة بالذكاء الاصطناعي") if shown.
     - Featured Snippet / Direct Answer Box / Knowledge Card.
     - Top organic search results (title, URL, snippet).
     * If Google ever shows a CAPTCHA / anti-bot verification page, the tool stops
-      immediately and lets you complete it in the visible Chrome window.
+      immediately and lets you complete it in the visible browser window.
 
 Supported actions:
-    - search          : Search Google in GENO's visible Chrome and extract
+    - search          : Search Google in the default browser and extract
                         Google AI Overview (Gemini) + Direct Answer + Top Results.
-    - fetch           : Open any URL in GENO's Chrome (full JS rendering) and
-                        extract clean readable main text.
+    - fetch           : Open any URL in the default browser (full JS rendering)
+                        and extract clean readable main text.
     - search_and_read : Run `search` and also fetch the top organic result's text.
-
-Parameters:
-    action      (str)  : `"search"`, `"fetch"`, or `"search_and_read"`.
-    query       (str)  : Search query (Arabic or English).
-    url         (str)  : Target URL (for `action="fetch"`).
-    max_results (int)  : Max organic results to return (default: 5).
-    max_chars   (int)  : Max characters returned (default: 4000).
-    keep_tab    (bool) : Keep the search/result tab open in front of the user (default: True).
-    port        (int)  : CDP port for GENO's Chrome instance (default: 9222).
-    timeout     (int)  : Page load timeout in seconds (default: 20).
-
-Returns:
-    str : Structured text with Google AI Overview (Gemini), Direct Answer,
-          Top Results, or extracted page content — or `"Error: ..."` / `"Blocked: ..."`.
 """
 
 from __future__ import annotations
 
 import re
+import time
 import urllib.parse
 from contextlib import contextmanager
 from typing import Any, Iterator
@@ -45,27 +32,122 @@ from typing import Any, Iterator
 from playwright.sync_api import Page, sync_playwright
 
 try:
-    from .web_app_controller import (
+    from .browser import resolve_browser_target
+    from .browser_chromium import (
         DEFAULT_CAPTCHA_TIMEOUT,
         _ensure_cdp_port,
-        _wait_for_human_captcha,
+        _wait_for_human_captcha as _chromium_wait_captcha,
+    )
+    from .browser_firefox import (
+        _get_or_launch_firefox,
+        _wait_for_human_captcha as _firefox_wait_captcha,
     )
 except ImportError:
-    from web_app_controller import (  # type: ignore[no-redef]
+    from browser import resolve_browser_target  # type: ignore[no-redef]
+    from browser_chromium import (  # type: ignore[no-redef]
         DEFAULT_CAPTCHA_TIMEOUT,
         _ensure_cdp_port,
-        _wait_for_human_captcha,
+        _wait_for_human_captcha as _chromium_wait_captcha,
+    )
+    from browser_firefox import (  # type: ignore[no-redef]
+        _get_or_launch_firefox,
+        _wait_for_human_captcha as _firefox_wait_captcha,
     )
 
 _ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
 
+_GOOGLE_RESULTS_JS = """(maxResults) => {
+    const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+
+    // 1. Google AI Overview (Gemini summary)
+    let aiOverview = '';
+    const aiMarkers = ['AI Overview', 'نظرة عامة بالذكاء الاصطناعي', 'ملخص الذكاء الاصطناعي'];
+    const aiRoot =
+        document.querySelector('[data-subtree="aimc"]') ||
+        document.querySelector('div[data-mcpr]') ||
+        document.querySelector('[data-attrid="AIOverview"]');
+    if (aiRoot && (aiRoot.innerText || '').trim().length > 30) {
+        aiOverview = (aiRoot.innerText || '').trim();
+    } else {
+        for (const el of document.querySelectorAll('h1, h2, div[role="heading"], span')) {
+            const t = clean(el.innerText);
+            if (aiMarkers.some(m => t === m || t.startsWith(m))) {
+                const box = el.closest('div[data-hveid], section, div[jscontroller]') || el.parentElement;
+                if (box && (box.innerText || '').trim().length > 40) {
+                    aiOverview = (box.innerText || '').trim();
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Featured Snippet / Direct Answer Box
+    let answerBox = '';
+    const answerSelectors = [
+        '[data-attrid="wa:/description"]',
+        '.xpdopen .hgKElc',
+        '.IZ6rdc',
+        '.LGOjhe',
+        '[data-tts="answers"]',
+        '.kp-wholepage .kno-rdesc',
+        '#search .xpdopen'
+    ];
+    for (const sel of answerSelectors) {
+        const el = document.querySelector(sel);
+        if (el) {
+            const txt = (el.innerText || '').trim();
+            if (txt && txt.length > 10 && txt !== aiOverview) {
+                answerBox = txt;
+                break;
+            }
+        }
+    }
+
+    // 3. Organic results inside #search
+    const results = [];
+    const seen = new Set();
+    const searchRoot = document.querySelector('#search') || document.body;
+    for (const a of searchRoot.querySelectorAll('a[href]')) {
+        const h3 = a.querySelector('h3');
+        if (!h3) continue;
+        const title = clean(h3.innerText);
+        const url = a.href || '';
+        if (!title || !url || url.startsWith('javascript:') || seen.has(url)) continue;
+        seen.add(url);
+
+        const card = a.closest('div.MjjYud, div.g, div[data-hveid]') || a.parentElement;
+        let snippet = '';
+        if (card) {
+            const snipEl = card.querySelector('.VwiC3b, [data-sncf], .lEBKkf, span[style*="-webkit-line-clamp"]');
+            snippet = clean(snipEl ? snipEl.innerText : '');
+        }
+        results.push({ title, url, snippet });
+        if (results.length >= maxResults) break;
+    }
+
+    return { aiOverview, answerBox, results };
+}"""
+
+_CLEAN_PAGE_TEXT_JS = """() => {
+    const root = document.querySelector('main, [role="main"], article') || document.body;
+    if (!root) return '';
+    let text = root.innerText || '';
+    for (const noise of root.querySelectorAll('footer, nav, [role="contentinfo"]')) {
+        const t = (noise.innerText || '').trim();
+        if (t) text = text.replace(t, '');
+    }
+    return text.trim();
+}"""
+
 
 @contextmanager
-def _open_geno_chrome_page(*, port: int = 9222, keep_tab: bool = True) -> Iterator[Page]:
-    """Attach to GENO's visible persistent Chrome (launching it if closed) and yield a tab."""
-    cdp_port, err = _ensure_cdp_port("chrome", port=port)
+def _open_geno_chromium_page(
+    app_name: str, *, port: int = 9222, keep_tab: bool = True
+) -> Iterator[Page]:
+    """Attach to GENO's visible persistent Chromium-family browser and yield a tab."""
+    cdp_port, err = _ensure_cdp_port(app_name, port=port)
     if cdp_port is None:
-        raise RuntimeError(err or "Could not connect to local Google Chrome.")
+        raise RuntimeError(err or f"Could not connect to local {app_name} browser.")
 
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
@@ -80,100 +162,37 @@ def _open_geno_chrome_page(*, port: int = 9222, keep_tab: bool = True) -> Iterat
                     page.close()
                 except Exception:
                     pass
-            # Disconnects CDP client only; keeps GENO's visible Chrome window open
             browser.close()
 
 
-def _extract_google_results(page: Page, max_results: int) -> dict[str, Any]:
-    """Extract Google AI Overview (Gemini), Direct Answer Box, and Top Organic Results."""
-    js = """(maxResults) => {
-        const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
-
-        // 1. Google AI Overview (Gemini summary)
-        let aiOverview = '';
-        const aiMarkers = ['AI Overview', 'نظرة عامة بالذكاء الاصطناعي', 'ملخص الذكاء الاصطناعي'];
-        const aiRoot =
-            document.querySelector('[data-subtree="aimc"]') ||
-            document.querySelector('div[data-mcpr]') ||
-            document.querySelector('[data-attrid="AIOverview"]');
-        if (aiRoot && (aiRoot.innerText || '').trim().length > 30) {
-            aiOverview = (aiRoot.innerText || '').trim();
-        } else {
-            for (const el of document.querySelectorAll('h1, h2, div[role="heading"], span')) {
-                const t = clean(el.innerText);
-                if (aiMarkers.some(m => t === m || t.startsWith(m))) {
-                    const box = el.closest('div[data-hveid], section, div[jscontroller]') || el.parentElement;
-                    if (box && (box.innerText || '').trim().length > 40) {
-                        aiOverview = (box.innerText || '').trim();
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 2. Featured Snippet / Direct Answer Box
-        let answerBox = '';
-        const answerSelectors = [
-            '[data-attrid="wa:/description"]',
-            '.xpdopen .hgKElc',
-            '.IZ6rdc',
-            '.LGOjhe',
-            '[data-tts="answers"]',
-            '.kp-wholepage .kno-rdesc',
-            '#search .xpdopen'
-        ];
-        for (const sel of answerSelectors) {
-            const el = document.querySelector(sel);
-            if (el) {
-                const txt = (el.innerText || '').trim();
-                if (txt && txt.length > 10 && txt !== aiOverview) {
-                    answerBox = txt;
-                    break;
-                }
-            }
-        }
-
-        // 3. Organic results inside #search
-        const results = [];
-        const seen = new Set();
-        const searchRoot = document.querySelector('#search') || document.body;
-        for (const a of searchRoot.querySelectorAll('a[href]')) {
-            const h3 = a.querySelector('h3');
-            if (!h3) continue;
-            const title = clean(h3.innerText);
-            const url = a.href || '';
-            if (!title || !url || url.startsWith('javascript:') || seen.has(url)) continue;
-            seen.add(url);
-
-            const card = a.closest('div.MjjYud, div.g, div[data-hveid]') || a.parentElement;
-            let snippet = '';
-            if (card) {
-                const snipEl = card.querySelector('.VwiC3b, [data-sncf], .lEBKkf, span[style*="-webkit-line-clamp"]');
-                snippet = clean(snipEl ? snipEl.innerText : '');
-            }
-            results.push({ title, url, snippet });
-            if (results.length >= maxResults) break;
-        }
-
-        return { aiOverview, answerBox, results };
-    }"""
-    return page.evaluate(js, max_results) or {"aiOverview": "", "answerBox": "", "results": []}
+def _extract_google_results_chromium(page: Page, max_results: int) -> dict[str, Any]:
+    return page.evaluate(_GOOGLE_RESULTS_JS, max_results) or {
+        "aiOverview": "",
+        "answerBox": "",
+        "results": [],
+    }
 
 
-def _extract_clean_page_text(page: Page, max_chars: int) -> tuple[str, str]:
-    js = """() => {
-        const root = document.querySelector('main, [role="main"], article') || document.body;
-        if (!root) return '';
-        let text = root.innerText || '';
-        for (const noise of root.querySelectorAll('footer, nav, [role="contentinfo"]')) {
-            const t = (noise.innerText || '').trim();
-            if (t) text = text.replace(t, '');
-        }
-        return text.trim();
-    }"""
-    text = (page.evaluate(js) or "").strip()
+def _extract_clean_page_text_chromium(page: Page, max_chars: int) -> tuple[str, str]:
+    text = (page.evaluate(_CLEAN_PAGE_TEXT_JS) or "").strip()
     text = re.sub(r"\n{3,}", "\n\n", text)
     return (page.title() or "").strip(), text[:max_chars]
+
+
+def _extract_google_results_firefox(driver: Any, max_results: int) -> dict[str, Any]:
+    wrapped = f"return ({_GOOGLE_RESULTS_JS})(arguments[0]);"
+    return driver.execute_script(wrapped, max_results) or {
+        "aiOverview": "",
+        "answerBox": "",
+        "results": [],
+    }
+
+
+def _extract_clean_page_text_firefox(driver: Any, max_chars: int) -> tuple[str, str]:
+    wrapped = f"return ({_CLEAN_PAGE_TEXT_JS})();"
+    text = (driver.execute_script(wrapped) or "").strip()
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return (driver.title or "").strip(), text[:max_chars]
 
 
 def _format_google_output(query: str, data: dict[str, Any], max_chars: int) -> str:
@@ -205,10 +224,83 @@ def _format_google_output(query: str, data: dict[str, Any], max_chars: int) -> s
     return "\n".join(sections)[:max_chars]
 
 
+def _search_via_firefox(
+    *,
+    act: str,
+    query: str,
+    url: str,
+    is_arabic: bool,
+    max_results: int,
+    max_chars: int,
+    keep_tab: bool,
+    captcha_timeout: float,
+    timeout: int,
+) -> str:
+    driver = _get_or_launch_firefox()
+    driver.set_page_load_timeout(max(5, int(timeout)))
+
+    orig_handles = list(driver.window_handles)
+    new_handle = None
+    try:
+        driver.switch_to.new_window("tab")
+        new_handle = driver.current_window_handle
+    except Exception:
+        new_handle = driver.current_window_handle
+
+    try:
+        if act == "fetch":
+            target = url.strip()
+            if not re.match(r"^https?://", target, re.IGNORECASE):
+                target = "https://" + target
+            driver.get(target)
+            if not _firefox_wait_captcha(driver, timeout=captcha_timeout):
+                return f"Blocked: CAPTCHA was not solved within {int(captcha_timeout)}s."
+            time.sleep(0.8)
+            title, text = _extract_clean_page_text_firefox(driver, max_chars=max_chars)
+            if not text:
+                return f"Fetched '{driver.current_url}', but no readable text was found."
+            return f"Title: {title}\nURL: {driver.current_url}\n\n{text}"
+
+        hl = "ar" if is_arabic else "en"
+        search_url = (
+            "https://www.google.com/search?"
+            + urllib.parse.urlencode({"q": query.strip(), "hl": hl})
+        )
+        driver.get(search_url)
+        if not _firefox_wait_captcha(driver, timeout=captcha_timeout):
+            return f"Blocked: CAPTCHA was not solved within {int(captcha_timeout)}s."
+
+        time.sleep(2.0)
+        data = _extract_google_results_firefox(driver, max_results=max_results)
+        output = _format_google_output(query.strip(), data, max_chars=max_chars)
+
+        if act == "search" or not data.get("results"):
+            return output
+
+        top_url = data["results"][0]["url"]
+        try:
+            driver.get(top_url)
+            time.sleep(0.8)
+            title, text = _extract_clean_page_text_firefox(driver, max_chars=max_chars // 2)
+            if text:
+                output += f"\n\n--- Top Result Page ({title}) ---\n{text}"
+        except Exception as exc:
+            output += f"\n\n(Could not read top result page: {exc})"
+        return output
+    finally:
+        if not keep_tab and new_handle and len(orig_handles) > 0:
+            try:
+                driver.close()
+                driver.switch_to.window(orig_handles[-1])
+            except Exception:
+                pass
+
+
 def web_search(
     action: str = "search",
     query: str = "",
     url: str = "",
+    browser: str = "default",
     max_results: int = 5,
     max_chars: int = 4000,
     keep_tab: bool = True,
@@ -216,7 +308,7 @@ def web_search(
     port: int = 9222,
     timeout: int = 20,
 ) -> str:
-    """Search Google (with Gemini AI Overview) or fetch a page in GENO's visible Chrome."""
+    """Search Google (with Gemini AI Overview) or fetch a page in the user's default browser."""
     act = action.strip().lower()
     if act not in {"search", "fetch", "search_and_read"}:
         return "Error: Unknown action. Valid actions: search, fetch, search_and_read."
@@ -227,9 +319,23 @@ def web_search(
         return f"Error: 'query' is required for action='{act}'."
 
     is_arabic = bool(_ARABIC_RE.search(query))
+    engine, app_name = resolve_browser_target(browser)
 
     try:
-        with _open_geno_chrome_page(port=port, keep_tab=keep_tab) as page:
+        if engine == "firefox":
+            return _search_via_firefox(
+                act=act,
+                query=query,
+                url=url,
+                is_arabic=is_arabic,
+                max_results=max_results,
+                max_chars=max_chars,
+                keep_tab=keep_tab,
+                captcha_timeout=captcha_timeout,
+                timeout=timeout,
+            )
+
+        with _open_geno_chromium_page(app_name, port=port, keep_tab=keep_tab) as page:
             timeout_ms = timeout * 1000
 
             if act == "fetch":
@@ -237,14 +343,14 @@ def web_search(
                 if not re.match(r"^https?://", target, re.IGNORECASE):
                     target = "https://" + target
                 page.goto(target, wait_until="domcontentloaded", timeout=timeout_ms)
-                if not _wait_for_human_captcha(page, timeout=captcha_timeout):
+                if not _chromium_wait_captcha(page, timeout=captcha_timeout):
                     try:
                         page.close()
                     except Exception:
                         pass
                     return f"Blocked: CAPTCHA was not solved within {int(captcha_timeout)}s; closed tab."
                 page.wait_for_timeout(800)
-                title, text = _extract_clean_page_text(page, max_chars=max_chars)
+                title, text = _extract_clean_page_text_chromium(page, max_chars=max_chars)
                 if not text:
                     return f"Fetched '{page.url}', but no readable text was found."
                 return f"Title: {title}\nURL: {page.url}\n\n{text}"
@@ -256,7 +362,7 @@ def web_search(
             )
             page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
 
-            if not _wait_for_human_captcha(page, timeout=captcha_timeout):
+            if not _chromium_wait_captcha(page, timeout=captcha_timeout):
                 try:
                     page.close()
                 except Exception:
@@ -269,7 +375,7 @@ def web_search(
                 pass
             page.wait_for_timeout(1800)
 
-            data = _extract_google_results(page, max_results=max_results)
+            data = _extract_google_results_chromium(page, max_results=max_results)
             output = _format_google_output(query.strip(), data, max_chars=max_chars)
 
             if act == "search" or not data.get("results"):
@@ -279,7 +385,7 @@ def web_search(
             try:
                 page.goto(top_url, wait_until="domcontentloaded", timeout=timeout_ms)
                 page.wait_for_timeout(800)
-                title, text = _extract_clean_page_text(page, max_chars=max_chars // 2)
+                title, text = _extract_clean_page_text_chromium(page, max_chars=max_chars // 2)
                 if text:
                     output += f"\n\n--- Top Result Page ({title}) ---\n{text}"
             except Exception as exc:
@@ -287,7 +393,7 @@ def web_search(
             return output
 
     except Exception as exc:
-        return f"Error: Google Chrome search failed: {exc}"
+        return f"Error: Default browser ({app_name}) search failed: {exc}"
 
 
 if __name__ == "__main__":
@@ -311,7 +417,7 @@ if __name__ == "__main__":
     print("[PASS] Output formatting (Google AI Overview + Direct Answer + Top Results)")
 
     if "--live" in sys.argv:
-        print("\n=== Running live Google Search in GENO's visible Chrome ===")
+        print("\n=== Running live Google Search in OS default browser ===")
         print(web_search("search", query="اسعار الذهب اليوم في مصر", max_results=5))
     else:
-        print("=== Self-test passed! Run with `--live` to test in GENO's visible Chrome ===")
+        print("=== Self-test passed! Run with `--live` to test in OS default browser ===")

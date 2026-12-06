@@ -2310,7 +2310,7 @@ class GenoSettingsPage(ctk.CTkFrame):
                 st_col = "#F59E0B"
             else:
                 st_title = "Whisper Turbo not downloaded yet"
-                st_sub = "Download once (~500 MB) to transcribe voice 100% locally."
+                st_sub = "Download once (~1.6 GB) to transcribe voice 100% locally."
                 st_col = TEXT_PRIMARY
 
             ctk.CTkLabel(

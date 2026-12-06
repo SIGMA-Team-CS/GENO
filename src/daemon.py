@@ -663,7 +663,7 @@ class GenoBackgroundService:
         log.info("AI Agent & Tools worker thread started.")
         try:
             from database.db_manager import DatabaseManager
-            from tools.reminder_tool import start_reminder_watcher
+            from tools.reminders import start_reminder_watcher
 
             if not DatabaseManager.is_connected():
                 DatabaseManager.connect()
@@ -791,7 +791,7 @@ class GenoBackgroundService:
                         # Uses Local Ollama FIRST (if installed) -> Pre-Login Membership LLM -> local regex fallback.
                         # Password is NEVER logged in plaintext and NEVER saved to chat history or memory!
                         if locked_prelogin:
-                            from tools.system_loging import (
+                            from tools.voice_login import (
                                 resolve_prelogin_voice_login,
                                 send_system_login_password,
                             )
@@ -917,7 +917,7 @@ class GenoBackgroundService:
         if not reminders or self._stop_event.is_set():
             return
         from database.tasks import TaskManager
-        from tools.reminder_tool import notify_reminder
+        from tools.reminders import notify_reminder
 
         for rem in reminders:
             notify_reminder(rem)
@@ -1414,7 +1414,7 @@ class GenoBackgroundService:
             self._listener_thread.join(timeout=1.5)
 
         try:
-            from tools.reminder_tool import stop_reminder_watcher
+            from tools.reminders import stop_reminder_watcher
             stop_reminder_watcher()
         except Exception:
             pass

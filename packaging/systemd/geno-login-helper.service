@@ -5,7 +5,7 @@ After=display-manager.service
 [Service]
 Type=simple
 # Replace 1000 with your desktop user's UID (`id -u`) if different
-ExecStart=/usr/bin/python3 /opt/geno/src/tools/system_loging.py --serve --allowed-uid 1000 --socket /run/geno-login-helper.sock
+ExecStart=/usr/bin/python3 /opt/geno/src/tools/voice_login.py --serve --allowed-uid 1000 --socket /run/geno-login-helper.sock
 Restart=on-failure
 RestartSec=3
 ProtectHome=true

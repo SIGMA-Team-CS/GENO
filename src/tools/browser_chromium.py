@@ -116,6 +116,12 @@ BROWSER_NAMES: frozenset[str] = frozenset(
     }
 )
 
+import sys
+
+_SRC_DIR = str(Path(__file__).resolve().parent.parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
 from paths import get_data_dir
 
 PROFILE_ROOT: Path = get_data_dir() / "browser_profiles"
@@ -783,6 +789,46 @@ def _first_step_str(step: dict[str, Any], keys: tuple[str, ...]) -> str:
     return ""
 
 
+def close_web_browser(app_name: str = "chrome", port: int = 9222) -> str:
+    """Close GENO's managed Chromium-based browser window cleanly."""
+    app_clean = (app_name or "chrome").strip() or "chrome"
+    profile_dir = str((PROFILE_ROOT / _safe_profile_name(app_clean)).resolve())
+    closed = 0
+
+    # 1. Try graceful CDP Browser.close if a debugging port is open
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            cmdline = " ".join(proc.info.get("cmdline") or [])
+            if not cmdline:
+                continue
+            matches_profile = profile_dir in cmdline
+            matches_port = f"--remote-debugging-port={port}" in cmdline
+            if not (matches_profile or matches_port):
+                continue
+            proc.terminate()
+            closed += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    if closed > 0:
+        return f"Closed GENO's {app_clean} browser window ({closed} process(es))."
+
+    # 2. Fallback: close visible user processes matching the browser binary
+    binaries = {b.lower() for b in APP_ALIASES.get(app_clean.lower(), (app_clean.lower(),))}
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            pname = (proc.info.get("name") or "").lower()
+            if pname in binaries or any(b in pname for b in binaries):
+                proc.terminate()
+                closed += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    if closed > 0:
+        return f"Closed {app_clean} ({closed} process(es))."
+    return f"{app_clean} does not appear to be running."
+
+
 def web_app_controller(
     app_name: str = "chrome",
     action: str = "explore",
@@ -804,6 +850,8 @@ def web_app_controller(
         action = "sequence"
     if not app_name.strip():
         app_name = "chrome"
+    if action in {"close_browser", "quit", "exit"}:
+        return close_web_browser(app_name, port=port)
 
     cdp_port, err = _ensure_cdp_port(app_name, port=port, user_data_dir=user_data_dir)
     if cdp_port is None:
