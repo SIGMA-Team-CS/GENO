@@ -11,10 +11,40 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
+
+
+def has_internet_connection(timeout: float = 2.5) -> bool:
+    """Fast stdlib TCP reachability probe (no HTTP overhead, never blocks >timeout)."""
+    for host, port in (("1.1.1.1", 443), ("archive.ubuntu.com", 80), ("8.8.8.8", 53)):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def is_bg_tools_install_running() -> bool:
+    """Return True if `.deb` postinst background `geno-postinst-tools.service` is actively installing."""
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        proc = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "geno-postinst-tools.service"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
 
 
 @dataclass(frozen=True)
@@ -50,6 +80,16 @@ _SPECS: Tuple[SystemDepSpec, ...] = (
         pacman_pkgs=("python-gobject", "gtk3", "libayatana-appindicator"),
         zypper_pkgs=("python3-gobject", "typelib-1_0-Gtk-3_0", "typelib-1_0-AyatanaAppIndicator3-0_1"),
         check_kind="tray",
+    ),
+    SystemDepSpec(
+        binary="atspi-gui",
+        label="Desktop Automation (AT-SPI2)",
+        feature="Control native Linux app UI elements & menus",
+        apt_pkgs=("python3-pyatspi", "python3-gi"),
+        dnf_pkgs=("python3-pyatspi", "python3-gobject"),
+        pacman_pkgs=("python-atspi", "python-gobject"),
+        zypper_pkgs=("python3-atspi", "python3-gobject"),
+        check_kind="atspi",
     ),
     SystemDepSpec(
         binary="tesseract",
@@ -245,6 +285,42 @@ def _has_tray_bindings() -> bool:
         return False
 
 
+def _has_atspi_bindings() -> bool:
+    """Check whether host system Python has `pyatspi` + `gi` for AT-SPI2 desktop automation."""
+    has_pyatspi_dir = any(
+        os.path.isdir(p)
+        for p in (
+            "/usr/lib/python3/dist-packages/pyatspi",
+            "/usr/lib/python3/site-packages/pyatspi",
+        )
+    )
+    has_gi_dir = any(
+        os.path.isdir(p)
+        for p in (
+            "/usr/lib/python3/dist-packages/gi",
+            "/usr/lib/python3/site-packages/gi",
+        )
+    )
+    if has_pyatspi_dir and has_gi_dir:
+        return True
+    py_bin = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else sys.executable
+    env = os.environ.copy()
+    if py_bin == "/usr/bin/python3":
+        for k in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH", "TCL_LIBRARY", "TK_LIBRARY", "VIRTUAL_ENV"):
+            env.pop(k, None)
+    try:
+        proc = subprocess.run(
+            [py_bin, "-c", "import gi, pyatspi"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def _has_login_helper_ready() -> bool:
     """Check whether `geno-login-helper.service` (uinput/ydotool), its live socket, and linger are configured."""
     sock_ok = os.path.exists("/run/geno-login-helper.sock")
@@ -351,6 +427,8 @@ def _is_spec_installed(spec: SystemDepSpec) -> bool:
         return _has_host_shared_lib(spec.binary)
     if spec.check_kind == "tray":
         return _has_tray_bindings()
+    if spec.check_kind == "atspi":
+        return _has_atspi_bindings()
     if spec.check_kind == "login_helper":
         return _has_login_helper_ready()
     return bool(shutil.which(spec.binary))
