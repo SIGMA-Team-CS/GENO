@@ -11,28 +11,32 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 
 class TestLazyGuiImports(unittest.TestCase):
     def test_importing_mcp_and_core_tools_does_not_import_dogtail_or_ponytail(self) -> None:
         """Importing core tools and GUI modules in a fresh Python process must not load dogtail or ponytail."""
-        code = """
+        code = f"""
 import sys
-from tools.web_app_controller import web_app_controller
+sys.path.insert(0, {str(SRC_DIR)!r})
+from tools.browser import browser_controller
+from tools.browser_chromium import web_app_controller
+from tools.browser_firefox import firefox_controller
 from tools.web_search import web_search
-from tools.window_and_display import window_and_display
-from tools.dvice_status import get_system_status, media_control, connectivity_control, clipboard_manager
-from tools.firefox_controller import firefox_controller
-from tools.reminder_tool import reminder_tool
-from tools.run_shell_script import run_shell_script
-from tools.basic_actions import Basic_Actions
-from tools.analyze_app_support import analyze_app_support
-from tools.linux_app_controller import linux_app_controller
+from tools.system_settings import system_settings
+from tools.system_power import system_power
+from tools.audio_media import audio_media
+from tools.reminders import reminder_tool
+from tools.run_shell import run_shell_script
+from tools.app_inspector import analyze_app_support
+from tools.desktop_app import linux_app_controller
+from tools.file_manager import file_manager
 
 loaded = [m for m in sys.modules if m == "dogtail" or m.startswith("dogtail.") or m == "ponytail" or m.startswith("ponytail.")]
-assert not loaded, f"Unexpectedly loaded GUI modules at import time: {loaded}"
+assert not loaded, f"Unexpectedly loaded GUI modules at import time: {{loaded}}"
 print("CLEAN_IMPORT_OK")
 """
         proc = subprocess.run(
@@ -47,9 +51,10 @@ print("CLEAN_IMPORT_OK")
 
     def test_clean_environment_without_dogtail_imports_and_reports_helpful_error(self) -> None:
         """When dogtail is unavailable, importing tools succeeds and invoking GUI automation returns a clear error."""
-        code = """
+        code = f"""
 import builtins
 import sys
+sys.path.insert(0, {str(SRC_DIR)!r})
 
 real_import = builtins.__import__
 def block_dogtail(name, globals=None, locals=None, fromlist=(), level=0):
@@ -59,17 +64,17 @@ def block_dogtail(name, globals=None, locals=None, fromlist=(), level=0):
 
 builtins.__import__ = block_dogtail
 
-from tools.web_app_controller import web_app_controller
+from tools.browser_chromium import web_app_controller
 from tools.web_search import web_search
-from tools.window_and_display import window_and_display
-from tools.analyze_app_support import analyze_app_support
-from tools.linux_app_controller import linux_app_controller
+from tools.system_settings import system_settings
+from tools.app_inspector import analyze_app_support
+from tools.desktop_app import linux_app_controller
 
 res_list = linux_app_controller("", "list_apps")
-assert "dogtail" in res_list.lower() and "geno[gui]" in res_list, f"Unexpected list_apps message: {res_list}"
+assert "dogtail" in res_list.lower() and "geno[gui]" in res_list, f"Unexpected list_apps message: {{res_list}}"
 
 res_analyze = analyze_app_support("nonexistent_app_xyz_123")
-assert "dogtail" in res_analyze.lower() and "geno[gui]" in res_analyze, f"Unexpected analyze message: {res_analyze}"
+assert "dogtail" in res_analyze.lower() and "geno[gui]" in res_analyze, f"Unexpected analyze message: {{res_analyze}}"
 print("MISSING_DOGTAIL_HANDLED_OK")
 """
         proc = subprocess.run(
@@ -84,8 +89,8 @@ print("MISSING_DOGTAIL_HANDLED_OK")
 
     def test_gui_automation_initializes_dependencies_only_when_invoked(self) -> None:
         """Verify linux_app_controller and analyze_app_support lazily invoke _load_dogtail_root / _load_dogtail_rawinput."""
-        import tools.analyze_app_support as aas
-        import tools.linux_app_controller as lac
+        import tools.app_inspector as aas
+        import tools.desktop_app as lac
 
         fake_app = MagicMock()
         fake_app.name = "gnome-calculator"

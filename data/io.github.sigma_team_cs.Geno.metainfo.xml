@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.sigma_team_cs.Geno</id>
+  <name>GENO</name>
+  <summary>Hands-free bilingual (Arabic and English) AI voice assistant for Linux</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary=https://github.com/SIGMA-Team-CS/GENO/blob/main/LICENSE</project_license>
+
+  <description>
+    <p>
+      GENO is a smart voice assistant for Linux that understands both Arabic and
+      English and lets you control your computer completely hands-free. Simply say
+      the wake word and ask GENO to open apps, browse the web, manage files, adjust
+      system settings, set reminders, or answer questions naturally.
+    </p>
+    <p>
+      Built for everyday ease of use and accessibility, GENO works smoothly in the
+      background with your choice of local on-device AI, cloud models, or GENO
+      Membership - ready to use right after installation.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github.sigma_team_cs.Geno.desktop</launchable>
+
+  <developer id="io.github.sigma_team_cs">
+    <name>SIGMA Team CS</name>
+  </developer>
+  <developer_name>SIGMA Team CS</developer_name>
+
+  <url type="homepage">https://github.com/SIGMA-Team-CS/GENO</url>
+  <url type="vcs-browser">https://github.com/SIGMA-Team-CS/GENO</url>
+  <url type="bugtracker">https://github.com/SIGMA-Team-CS/GENO/issues</url>
+  <url type="contact">https://github.com/SIGMA-Team-CS</url>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" date="2026-12-04">
+      <description>
+        <p>GENO 0.1.0 by SIGMA Team CS: bilingual voice assistant with Agent Team, File Manager, Vision/OCR, Reminders, and Membership/Local/Cloud support.</p>
+      </description>
+    </release>
+  </releases>
+</component>

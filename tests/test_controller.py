@@ -5,9 +5,9 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock
 
-from geno.config import AgentConfig, AudioConfig, Config, LLMConfig
-from geno.agent.controller import GenoController, State
-from geno.nlu.intent import Intent
+from config import AgentConfig, AudioConfig, Config, LLMConfig
+from agent.controller import GenoController, State
+from nlu.intent import Intent
 
 
 class FakeTranscriber:

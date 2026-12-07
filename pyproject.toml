@@ -5,9 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "geno"
 version = "0.1.0"
-description = "GENO — Bilingual Linux Desktop Voice Assistant"
+description = "GENO - Hands-Free Bilingual AI Voice Assistant for Linux"
 readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "SIGMA Team CS" }]
 requires-python = ">=3.10"
+
+[project.urls]
+Homepage = "https://github.com/SIGMA-Team-CS/GENO"
+Repository = "https://github.com/SIGMA-Team-CS/GENO"
+Issues = "https://github.com/SIGMA-Team-CS/GENO/issues"
+Team = "https://github.com/SIGMA-Team-CS"
 dependencies = [
     "playwright>=1.55.0",
     "psutil>=6.0.0",
@@ -20,17 +28,28 @@ dependencies = [
 gui = [
     "dogtail>=2.1.2",
 ]
+ui = [
+    "customtkinter>=5.2.0",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "opencv-python-headless>=4.10.0",
+]
 agent = [
     "langchain>=1.0.0",
     "langchain-core>=1.0.0",
     "langchain-openai>=1.0.0",
     "langchain-groq>=1.0.0",
+    "langgraph>=1.0.0",
     "pydantic>=2.0.0",
     "python-dotenv>=1.0.0",
     "requests>=2.31.0",
     "numpy>=1.26.0",
     "cryptography>=42.0.0",
     "keyring>=24.0.0",
+    "mcp>=1.9.0",
+]
+mcp = [
+    "mcp>=1.9.0",
 ]
 voice = [
     "groq>=1.0.0",
@@ -43,15 +62,44 @@ voice = [
     "webrtcvad-wheels>=2.0.14",
 ]
 all = [
-    "geno[gui,agent,voice]",
+    "geno[gui,ui,agent,voice,mcp]",
 ]
 
 [project.scripts]
-geno = "main:main"
+geno = "app:main"
+geno-daemon = "daemon:main"
 
 [tool.setuptools]
-py-modules = ["main"]
+package-dir = { "" = "src" }
+py-modules = [
+    "app",
+    "backend_client",
+    "config",
+    "daemon",
+    "device_identity",
+    "ipc",
+    "llm_providers",
+    "local_models",
+    "mcp_registry",
+    "paths",
+    "secrets_store",
+    "system_deps",
+]
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["geno*", "tools*", "database*", "utilities*", "audio*"]
+where = ["src"]
+include = [
+    "agent*",
+    "assets*",
+    "audio*",
+    "database*",
+    "gui*",
+    "mcp_client*",
+    "nlu*",
+    "safety*",
+    "tools*",
+    "utilities*",
+]
+
+[tool.setuptools.package-data]
+assets = ["sounds/*.mp3", "icons/*.png"]

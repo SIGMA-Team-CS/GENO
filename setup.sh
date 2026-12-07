@@ -23,11 +23,8 @@ source venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
 
-echo "installing pyatspi2 and ponytail to control apps"
-sudo apt install python3-pyatspi python3-gi gnome-ponytail-daemon
-
-echo "installing pyatspi2 and ponytail to control apps"
-sudo apt install python3-pyatspi python3-gi gnome-ponytail-daemon python3-gnome-ponytail-daemon
+echo "installing tesseract-ocr, tesseract-ocr-ara, ydotool, pyatspi2 and ponytail to control apps"
+sudo apt install python3-pyatspi python3-gi gnome-ponytail-daemon tesseract-ocr tesseract-ocr-ara ydotool
 
 echo "Setup complete!"
 echo "  - Copy .env.example to .env and add your LLM API key."

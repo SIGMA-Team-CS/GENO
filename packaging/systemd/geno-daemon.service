@@ -1,0 +1,17 @@
+[Unit]
+Description=GENO Background Voice & AI Agent Service
+After=pipewire.service wireplumber.service pipewire-pulse.service pulseaudio.service
+Wants=pipewire.service wireplumber.service pipewire-pulse.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/geno
+Nice=10
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/geno-daemon
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=default.target
