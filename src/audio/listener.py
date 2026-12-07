@@ -1,32 +1,9 @@
 import sys
-import threading
 import wave
 import queue
 import numpy as np
 from pathlib import Path
 from utilities import log
-
-_NR_MOD = None
-_NR_LOADING = False
-
-
-def _ensure_noisereduce_bg() -> None:
-    """Import heavy `noisereduce` (scipy/matplotlib) in background so cold-boot mic starts in <1s."""
-    global _NR_MOD, _NR_LOADING
-    if _NR_MOD is not None or _NR_LOADING:
-        return
-    _NR_LOADING = True
-
-    def _loader() -> None:
-        global _NR_MOD
-        try:
-            import noisereduce as nr
-
-            _NR_MOD = nr
-        except Exception:
-            _NR_MOD = None
-
-    threading.Thread(target=_loader, name="geno-noisereduce-loader", daemon=True).start()
 
 class Listener:
     def __init__(self, channels=1, rate=16000, block_size=8000):
@@ -40,7 +17,6 @@ class Listener:
         self.__is_recording = False
 
         log("Capturing Noise... be quite for two seconds!")
-        _ensure_noisereduce_bg()
         self.__noise_profile = self.listen(2)
         self.__noise_rms = float(np.sqrt(np.mean(np.square(self.__noise_profile.astype(np.float64))))) if len(self.__noise_profile) else 0.005
 
@@ -111,17 +87,9 @@ class Listener:
         return np.clip(audio_chunk * 32767, -32768, 32767).astype(np.int16).tobytes()
 
     def reduce_noise(self, audio_chunk, prop_decrease=0.8):
-        nr = _NR_MOD
-        if nr is None:
-            return self.float_to_pcm16_bytes(audio_chunk)
-        reduced_float = nr.reduce_noise(
-            y=audio_chunk, 
-            sr=self.__rate, 
-            y_noise=self.__noise_profile,
-            stationary=True, 
-            prop_decrease=prop_decrease
-        )
-        return self.float_to_pcm16_bytes(reduced_float)
+        # Pass clean 16 kHz PCM-16 directly to Vosk (avoids importing heavy scipy/matplotlib/noisereduce
+        # ~250 MB + 7-35s cold-boot I/O while keeping wake-word detection crisp and real-time).
+        return self.float_to_pcm16_bytes(audio_chunk)
 
     def stream(self, dtype='float32'):
         import sounddevice as sd

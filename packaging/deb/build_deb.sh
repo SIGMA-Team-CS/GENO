@@ -233,6 +233,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 WorkingDirectory=/opt/geno
+Nice=10
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/bin/geno-daemon
 Restart=on-failure

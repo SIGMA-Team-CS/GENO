@@ -378,10 +378,6 @@ _PURE_CHAT_PAT = re.compile(
 )
 
 
-<<<<<<< HEAD
-def classify_route(user_text: str) -> str:
-    """Direct Orchestrator-first routing for `Agent Team` mode.
-=======
 _KNOWN_MCP_APP_ALIASES: Dict[str, tuple[str, ...]] = {
     "gmail": ("gmail", "email", "emails", "inbox", "جيميل", "الايميل", "الإيميل", "البريد", "رسائلي"),
     "github": ("github", "pull request", "pull requests", "repo", "repository", "جيت هاب", "جيتهاب"),
@@ -401,7 +397,6 @@ def _matches_mcp_hints(user_text: str, mcp_hints: Optional[Sequence[str]]) -> bo
         hint = str(raw_hint or "").strip().lower()
         if len(hint) < 2:
             continue
-        # Match ASCII tokens at word boundaries and non-ASCII (e.g. Arabic) substrings directly
         if hint.isascii():
             if re.search(rf"\b{re.escape(hint)}\b", low):
                 return True
@@ -411,57 +406,14 @@ def _matches_mcp_hints(user_text: str, mcp_hints: Optional[Sequence[str]]) -> bo
 
 
 def classify_route(user_text: str, *, mcp_hints: Optional[Sequence[str]] = None) -> str:
-    """Zero-token deterministic triage for `Agent Team` mode.
->>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
+    """Direct Orchestrator-first routing for `Agent Team` mode.
 
     Every non-empty user request goes directly to the Parent Orchestrator (`"parent"`),
     with ZERO hardcoded keyword/regex domain traps. The Orchestrator understands natural
     human speech, decides whether tools are needed, plans multi-step workflows, and
     delegates dynamically to Scoped Sub-Agents (or answers directly for pure chat).
     """
-    text = (user_text or "").strip()
-    if not text:
-<<<<<<< HEAD
-=======
-        return "chat"
-
-    # Connected external MCP apps always route to Parent so it can delegate the exact `mcp__*` tools
-    if _matches_mcp_hints(text, mcp_hints):
-        return "parent"
-
-    domains: List[str] = []
-    if _SYSTEM_PAT.search(text):
-        domains.append("system")
-    if _BROWSER_PAT.search(text):
-        domains.append("browser")
-    if _DESKTOP_PAT.search(text):
-        domains.append("desktop")
-    if _INFO_PAT.search(text):
-        domains.append("info")
-
-    # 1. Pure conversational query (no action/device/browser/info tools needed)
-    if not domains:
-        if len(text) >= 180:
-            return "chat_120b"
-        return "chat"
-
-    # 2. Complex multi-step or cross-domain workflow -> 120B Parent orchestrates 20B sub-agents
-    if len(domains) >= 2:
-        # Exception: browser + web_search ("ابحث في كروم / يوتيوب") is purely browser_agent unless multi-step
-        if set(domains) == {"browser", "info"} and not _COMPLEX_CONNECTOR_PAT.search(text) and not _COMPLEX_WORKFLOW_PAT.search(text):
-            return "browser"
-        # Exception: pure local file/document lookup ("ابحثلي عن ملف geno" / "search for file ...")
-        # ONLY when NOT asking for live info (news/weather) or creating/saving files!
-        if (
-            set(domains) == {"desktop", "info"}
-            and not _COMPLEX_CONNECTOR_PAT.search(text)
-            and not _COMPLEX_WORKFLOW_PAT.search(text)
-            and _LOCAL_FILE_SEARCH_ONLY_PAT.search(text)
-            and not _LIVE_OR_CREATE_PAT.search(text)
-        ):
-            return "desktop"
->>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
-        return "parent"
+    _ = (user_text, mcp_hints)
     return "parent"
 
 
@@ -927,16 +879,12 @@ class GenoAgentTeam:
         middleware.append(self._mw["compact"]())
         middleware.append(self._mw["inline_recovery"](tool_names))
         middleware.append(self._mw["repeat_guard"]())
-<<<<<<< HEAD
         if tool_names & {"browser", "web_search"}:
             middleware.append(self._build_verified_domain_guard())
-        if tool_names & {"run_shell", "run_shell_script", "file_manager", "file_search", "system_power"}:
-=======
         if (
-            tool_names & {"run_shell", "run_shell_script", "file_manager", "file_search"}
+            tool_names & {"run_shell", "run_shell_script", "file_manager", "file_search", "system_power"}
             or any(n.startswith("mcp__") for n in tool_names)
         ):
->>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
             middleware.append(
                 self._mw["shell_confirm"](
                     self._confirm_destructive,
@@ -1236,58 +1184,9 @@ class GenoAgentTeam:
         all_tool_names = set(self._tool_map.keys())
 
         def auto_router_node(state: TeamGraphState) -> Dict[str, Any]:
-<<<<<<< HEAD
             # Always route straight to the Parent Orchestrator — NO hardcoded keyword/regex traps.
             # The Orchestrator plans, delegates to Scoped Sub-Agents when tools are needed,
             # or replies directly for pure conversation.
-=======
-            user_text = state.get("user_text", "")
-            tid = state.get("thread_id", "")
-            route = classify_route(user_text, mcp_hints=self._extract_mcp_hints())
-            prev_msgs = list(state.get("messages") or [])[-6:-1]
-
-            with self._state_lock:
-                snap = dict(self._session_state.get(tid) or {})
-            has_recent_state = bool(snap) and (time.monotonic() - float(snap.get("updated_at") or 0.0)) <= 300.0
-
-            # If user is correcting a previous tool turn (e.g. "أنا ذكرت أسامة الزيرو وليس أسامة البيرو"
-            # or "أنت حاليا شغلت ... أنا أريد ..."), NEVER trap in `chat` or `info` — continue the last tool route!
-            if has_recent_state and route in ("chat", "chat_120b", "info") and _CORRECTION_FOLLOWUP_PAT.search(user_text or ""):
-                last_r = str(snap.get("last_route") or "")
-                if snap.get("active_browser"):
-                    route = "parent" if last_r == "parent" else "browser"
-                elif last_r in ("browser", "desktop", "system", "parent"):
-                    route = last_r
-                else:
-                    route = "parent"
-
-            # If user is accepting or following up on an action GENO just offered/failed
-            # (e.g. "استخدم التحكم البصري" / "آه جربها" / "yes do it"), never trap in `chat`!
-            if route == "chat" and prev_msgs and _CHAT_FOLLOWUP_ACTION_PAT.search(user_text or ""):
-                last_prev = _msg_to_text(getattr(prev_msgs[-1], "content", ""))
-                if _PREV_OFFERED_TOOL_PAT.search(last_prev):
-                    route = "parent"
-            # If this looks like a retry/follow-up turn and recent context mentions another domain
-            # (e.g. previous turn/memory asked for live news + files), escalate to Parent (120B)
-            # so a single-domain specialist is never trapped without a needed tool like `web_search`.
-            if route in ("desktop", "browser", "system", "info") and _FOLLOWUP_RETRY_PAT.search(user_text or ""):
-                recent_blob = " ".join(
-                    _msg_to_text(getattr(m, "content", ""))
-                    for m in prev_msgs
-                )
-                if recent_blob:
-                    ctx_domains = set()
-                    if _SYSTEM_PAT.search(recent_blob):
-                        ctx_domains.add("system")
-                    if _BROWSER_PAT.search(recent_blob):
-                        ctx_domains.add("browser")
-                    if _DESKTOP_PAT.search(recent_blob):
-                        ctx_domains.add("desktop")
-                    if _INFO_PAT.search(recent_blob):
-                        ctx_domains.add("info")
-                    if ctx_domains - {route}:
-                        route = "parent"
->>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
             log.info(
                 "Agent Team -> parent Orchestrator (Parent=%s | Sub=%s)",
                 self.parent_model_name,

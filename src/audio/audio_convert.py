@@ -708,6 +708,9 @@ def _extract_offline_text(segments, stt_prompt: str) -> str:
 def _transcribe_offline(path_file: str, stt_prompt: str, stt_language: str | None = None) -> str:
     model = _get_offline_whisper_model()
     audio_input = _load_wav_float32_16k(path_file) if str(path_file).lower().endswith(".wav") else path_file
+    # Use greedy beam_size=1 on CPU for ~3x faster transcription with minimal quality impact
+    is_cpu = str(getattr(getattr(model, "model", None), "device", "") or "").lower() == "cpu"
+    beam_sz = 1 if is_cpu else 5
 
     def _run(lang: str | None):
         segs, info = model.transcribe(
@@ -716,6 +719,7 @@ def _transcribe_offline(path_file: str, stt_prompt: str, stt_language: str | Non
             initial_prompt=stt_prompt or None,
             vad_filter=True,
             temperature=0.0,
+            beam_size=beam_sz,
         )
         return list(segs), info
 
@@ -964,9 +968,15 @@ def sound_to_text(
 
     whisper_local_ok = is_whisper_turbo_installed()
 
-    # 0. Pre-login / Locked-Screen / Locked-Keyring automatic fallback:
-    #    1st priority: Local Offline Whisper (if installed — fastest, private, zero network)
-    #    2nd priority: Scoped, low-limit, device-bound Membership `prelogin_jwt` via GAS
+    eff_stt_mode = (stt_mode or "").strip().lower()
+    if eff_stt_mode not in ("subscription", "cloud", "local"):
+        eff_stt_mode = "local" if process_offline else _get_active_stt_mode()
+
+    # 0. Pre-login / Locked-Screen / Locked-Keyring fast transcription:
+    #    - If user explicitly selected `local` mode -> use Local Whisper first, fallback to Membership.
+    #    - Otherwise (default `subscription`/`cloud`) -> try fast Membership `prelogin_jwt` (~1s) FIRST
+    #      so pre-login unlock doesn't stall 30-60s loading Whisper Turbo on cold CPU, falling back
+    #      automatically to Local Whisper when offline!
     in_prelogin = bool(prelogin_mode)
     if not in_prelogin:
         try:
@@ -977,7 +987,7 @@ def sound_to_text(
             in_prelogin = False
 
     if in_prelogin:
-        if whisper_local_ok:
+        if (eff_stt_mode == "local" or process_offline) and whisper_local_ok:
             return _finish(_transcribe_offline(path_file, stt_prompt, stt_language=stt_language))
         try:
             from backend_client import transcribe_via_prelogin_backend
@@ -990,10 +1000,8 @@ def sound_to_text(
                 return "" if _is_whisper_hallucination(pre_text, stt_prompt) else _finish(pre_text)
         except Exception:
             pass
-
-    eff_stt_mode = (stt_mode or "").strip().lower()
-    if eff_stt_mode not in ("subscription", "cloud", "local"):
-        eff_stt_mode = "local" if process_offline else _get_active_stt_mode()
+        if whisper_local_ok:
+            return _finish(_transcribe_offline(path_file, stt_prompt, stt_language=stt_language))
 
     # 1. Explicit Local / Offline Whisper mode
     if (eff_stt_mode == "local" or process_offline) and whisper_local_ok:

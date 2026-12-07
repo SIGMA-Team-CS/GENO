@@ -776,8 +776,17 @@ def _extract_json_dict(raw_text: str) -> dict:
     return {}
 
 
+_SPOKEN_COMPLEX_PW_PAT = re.compile(
+    r"(?:capital|small|uppercase|lowercase|كابيتال|سمول|حرف\s*كبير|حرف\s*صغير|"
+    r"\bat\b|آت|ات\s|\bhash\b|شباك|هاش|\bdollar\b|دولار|underscore|اندرسكور|شرطة\s*سفلية|"
+    r"\bdash\b|\bminus\b|شرطة|ناقص|\bdot\b|\bpoint\b|نقطة|دوت|exclamation|تعجب|"
+    r"\bstar\b|asterisk|نجمة|\bpercent\b|في\s*المية|\bspace\b|مسافة)",
+    re.IGNORECASE,
+)
+
+
 def _extract_password_via_local_ollama(transcript: str) -> Optional[dict]:
-    """Tier 1: Use local Ollama (if installed) to extract spoken password 100% offline."""
+    """Tier 1: Use local Ollama (if installed) to extract complex spoken passwords offline."""
     try:
         import httpx
         from local_models import get_local_llm_status
@@ -802,7 +811,7 @@ def _extract_password_via_local_ollama(transcript: str) -> Optional[dict]:
                 {"role": "user", "content": transcript[:400]},
             ],
         }
-        with httpx.Client(timeout=45.0) as client:
+        with httpx.Client(timeout=25.0) as client:
             resp = client.post(endpoint, json=payload)
             resp.raise_for_status()
             data = resp.json()
@@ -827,13 +836,21 @@ def resolve_prelogin_voice_login(transcript: str, *, language: str = "ar") -> di
     """Resolve a locked-screen voice command using strictly 1 allowed tool (`system_login`).
 
     Priority order:
-      1. Local Ollama LLM (if installed — handles complex letters/case/symbols 100% offline)
-      2. Scoped, device-bound Membership Pre-Login LLM via GAS (`action: 'prelogin_llm'`)
+      0. Instant local regex fast-path (~0.1ms) for clear numeric/simple passwords with NO spoken
+         case/symbol cues (avoids 15-45s LLM cold-load latency on GDM!)
+      1. Already-running Local Ollama LLM (handles complex letters/case/symbols 100% offline)
+      2. Scoped, device-bound Membership Pre-Login LLM via GAS (`action: 'prelogin_llm'`, ~1s)
       3. Deterministic local regex fallback (`parse_voice_login_password`) if offline & no Ollama
     """
     clean = (transcript or "").strip()
     if not clean:
         return {"is_login": False, "password": "", "reply": "", "source": "none"}
+
+    # Tier 0: Instant deterministic fast-path for unambiguous numeric/simple ASCII passwords
+    if not _SPOKEN_COMPLEX_PW_PAT.search(clean):
+        quick_pw = parse_voice_login_password(clean)
+        if quick_pw and quick_pw.isascii() and " " not in quick_pw:
+            return {"is_login": True, "password": quick_pw, "reply": "", "source": "local_regex"}
 
     # Tier 1: Local Ollama FIRST
     fallback_reply = ""

@@ -367,6 +367,7 @@ def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> 
                 "[Service]\n"
                 "Type=simple\n"
                 f"WorkingDirectory={work_dir}\n"
+                "Nice=10\n"
                 "Environment=PYTHONUNBUFFERED=1\n"
                 f"ExecStart={daemon_exec_cmd}\n"
                 "Restart=on-failure\n"

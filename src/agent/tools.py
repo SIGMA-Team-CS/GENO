@@ -372,22 +372,16 @@ def get_tool_help(tool_name: str = "") -> str:
     raw = (tool_name or "").strip()
     key = raw.lower()
     if not key:
-<<<<<<< HEAD
-        return "Available tools: " + ", ".join(_TOOL_DOCS.keys())
-    resolved = resolve_tool_alias(key)
-    if resolved in _TOOL_DOCS:
-        return _TOOL_DOCS[resolved]
-    for name, doc in _TOOL_DOCS.items():
-        if key in name or name in key:
-=======
         return "Available tools: " + ", ".join(all_docs.keys())
     if raw in all_docs:
         return all_docs[raw]
+    resolved = resolve_tool_alias(key)
+    if resolved in all_docs:
+        return all_docs[resolved]
     if key in all_docs:
         return all_docs[key]
     for name, doc in all_docs.items():
         if key == name.lower() or key in name.lower() or name.lower() in key:
->>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
             return doc
     return f"Unknown tool '{tool_name}'. Available tools: {', '.join(all_docs.keys())}"
 
@@ -517,12 +511,6 @@ clipboard_tool = system_settings_tool
 clipboard_manager_tool = system_settings_tool
 
 
-<<<<<<< HEAD
-def get_langchain_tools() -> List[BaseTool]:
-    """Return the lean, consolidated list of LangChain tools available to the Geno agent."""
-    return [
-        browser_tool,
-=======
 def get_langchain_tools(
     *,
     include_mcp: bool = True,
@@ -531,7 +519,7 @@ def get_langchain_tools(
 ) -> List[BaseTool]:
     """Return built-in GENO LangChain tools plus any connected external MCP tools."""
     builtin_tools: List[BaseTool] = [
->>>>>>> c3c9fad (feat(mcp-client): Phase 4 - integrate external MCP tools into Solo ReAct, LangGraph Team, and confirmation flow)
+        browser_tool,
         desktop_app_tool,
         screen_gui_tool,
         vision_ocr_tool,

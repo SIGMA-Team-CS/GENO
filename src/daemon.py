@@ -108,8 +108,12 @@ class GenoBackgroundService:
         self._stop_event = threading.Event()
         self._audio_retry_wake = threading.Event()
         self._logged_tray_unavailable: bool = False
+        self._logged_tray_deferred: bool = False
         self._cleaned_up: bool = False
         self._db_ready = threading.Event()
+        self._desktop_unlocked_event = threading.Event()
+        self._mcp_startup_synced = threading.Event()
+        self._controller_init_started = threading.Event()
         self._worker_ready = threading.Event()
         self._tray_lock = threading.Lock()
         self._listening_enabled = threading.Event()
@@ -159,6 +163,9 @@ class GenoBackgroundService:
 
     def _on_gui_presence_change(self, gui_open: bool) -> None:
         self._broadcast({"event": "gui_state", "gui_open": bool(gui_open)})
+        if gui_open:
+            self._desktop_unlocked_event.set()
+            self._ensure_controller_init_started(reason="gui_connected")
         if gui_open and self.enable_tray:
             proc = self._tray_proc
             if proc is None or proc.poll() is not None:
@@ -844,18 +851,72 @@ class GenoBackgroundService:
             self._emit_log("ERR", f"Failed to switch AI provider: {exc}")
             return False
 
+    def _ensure_controller_init_started(self, *, reason: str = "startup", delay_seconds: float = 0.0) -> None:
+        """Initialize LangChain Agent + Reminders smoothly in the background.
+
+        On cold boot (GDM), `delay_seconds` staggers heavy LangChain/Ollama loading so Ubuntu
+        finishes booting smoothly first, then warms up LangChain & Ollama one-by-one while
+        keeping external MCP servers deferred until the user actually logs into the desktop.
+        """
+        if self._controller_init_started.is_set() or self._stop_event.is_set():
+            return
+        self._controller_init_started.set()
+
+        def _bg_init_controller() -> None:
+            try:
+                if delay_seconds > 0 and not self._stop_event.is_set():
+                    # Wait gently for Ubuntu boot/GDM to settle; wake early if user logs in or sends a command!
+                    self._desktop_unlocked_event.wait(timeout=delay_seconds)
+                if self._stop_event.is_set():
+                    return
+
+                from tools.reminders import start_reminder_watcher
+
+                log.info("Initializing AI Agent controller (%s)...", reason)
+                ctrl = self._init_controller()
+                with self._controller_lock:
+                    self._controller = ctrl
+                self._emit_log("OK", f"AI Agent ready ({self._active_provider_name} · {self._active_llm_config.model})")
+
+                # Only sync external MCP servers once the desktop session is unlocked (never on GDM boot)
+                if not self._is_screen_locked_for_mcp() and not self._mcp_startup_synced.is_set():
+                    self._mcp_startup_synced.set()
+                    threading.Thread(
+                        target=self._sync_mcp_servers,
+                        kwargs={"reason": reason},
+                        name="geno-mcp-startup-sync",
+                        daemon=True,
+                    ).start()
+
+                start_reminder_watcher(
+                    on_due=self._on_reminders_due,
+                    is_busy=self._is_busy_for_reminder,
+                    post_busy_delay=3.0,
+                    startup_delay=3.5,
+                )
+            except Exception as exc:
+                log.exception("Failed to initialize AI Agent controller")
+                self._emit_log("ERR", f"Agent initialization failed: {exc}")
+            finally:
+                self._worker_ready.set()
+
+        threading.Thread(
+            target=_bg_init_controller,
+            name="geno-agent-init",
+            daemon=True,
+        ).start()
+
     def _agent_worker_loop(self) -> None:
         log.info("AI Agent & Tools worker thread started.")
         try:
             from database.db_manager import DatabaseManager
-            from tools.reminders import start_reminder_watcher
 
             if not DatabaseManager.is_connected():
                 DatabaseManager.connect()
             self._load_preferences_from_db()
             self._emit_log("OK", "SQLite database & preferences connected")
             # Wake audio listener IMMEDIATELY (~0.06s!) so pre-login GDM voice unlock works right away
-            # without waiting 15-70s for heavy LangChain / Ollama initialization!
+            # without waiting for heavy LangChain / Ollama initialization!
             self._db_ready.set()
 
             def _bg_sync_backend_url() -> None:
@@ -869,7 +930,8 @@ class GenoBackgroundService:
                     if ok_sync and changed:
                         log.info("Daemon synced updated GAS production_url: %s", new_url)
                         self._emit_log("OK", "Backend URL updated automatically from server")
-                        self._reload_controller_llm_if_changed()
+                        if self._controller is not None:
+                            self._reload_controller_llm_if_changed()
                 except Exception as exc:
                     log.debug("Daemon backend URL sync skipped: %s", exc)
 
@@ -879,35 +941,25 @@ class GenoBackgroundService:
                 daemon=True,
             ).start()
 
-            def _bg_init_controller() -> None:
-                try:
-                    ctrl = self._init_controller()
-                    with self._controller_lock:
-                        self._controller = ctrl
-                    self._emit_log("OK", f"AI Agent ready ({self._active_provider_name} · {self._active_llm_config.model})")
-                    threading.Thread(
-                        target=self._sync_mcp_servers,
-                        kwargs={"reason": "startup"},
-                        name="geno-mcp-startup-sync",
-                        daemon=True,
-                    ).start()
-                    start_reminder_watcher(
-                        on_due=self._on_reminders_due,
-                        is_busy=self._is_busy_for_reminder,
-                        post_busy_delay=3.0,
-                        startup_delay=3.5,
-                    )
-                except Exception as exc:
-                    log.exception("Failed to initialize AI Agent controller")
-                    self._emit_log("ERR", f"Agent initialization failed: {exc}")
-                finally:
-                    self._worker_ready.set()
+            # Staged cold-boot startup ("one-by-one"):
+            #   Stage 1 (0s): IPC + SQLite + Vosk mic listener start immediately (smooth Ubuntu boot).
+            #   Stage 2 (+12s on GDM, or 0s if already logged in): LangChain + Ollama warm up gently in background.
+            #   Stage 3 (on desktop login): Tray indicator + external MCP servers start after unlock.
+            boot_locked = False
+            try:
+                from device_identity import is_screen_locked_or_gdm
 
-            threading.Thread(
-                target=_bg_init_controller,
-                name="geno-agent-init",
-                daemon=True,
-            ).start()
+                boot_locked = bool(is_screen_locked_or_gdm())
+            except Exception:
+                boot_locked = False
+
+            if boot_locked:
+                log.info("Booted on GDM: Vosk mic ready first; warming up LangChain/Ollama in 12s (MCP waits for login).")
+                self._emit_log("INFO", "Pre-login mode active — warming up AI models gently after boot")
+                self._ensure_controller_init_started(reason="staged_boot", delay_seconds=12.0)
+            else:
+                self._desktop_unlocked_event.set()
+                self._ensure_controller_init_started(reason="startup", delay_seconds=0.0)
         except Exception as exc:
             log.exception("Failed to initialize AI Agent worker")
             self._emit_log("ERR", f"Agent initialization failed: {exc}")
@@ -1060,6 +1112,8 @@ class GenoBackgroundService:
                         self._emit_log("HEARD", clean)
                         self._broadcast({"event": "transcript", "text": clean})
                         self._start_pending_history_entry(clean)
+                        self._desktop_unlocked_event.set()
+                        self._ensure_controller_init_started(reason="first_voice_command")
                         if not self._worker_ready.is_set():
                             self._emit_log("INFO", "Finishing AI Agent startup...")
                             self._worker_ready.wait(timeout=45.0)
@@ -1082,6 +1136,8 @@ class GenoBackgroundService:
                         self._emit_log("HEARD", text)
                         self._broadcast({"event": "transcript", "text": text})
                         self._start_pending_history_entry(text)
+                        self._desktop_unlocked_event.set()
+                        self._ensure_controller_init_started(reason="first_text_command")
                         if not self._worker_ready.is_set():
                             self._emit_log("INFO", "Finishing AI Agent startup...")
                             self._worker_ready.wait(timeout=45.0)
@@ -1413,6 +1469,16 @@ class GenoBackgroundService:
                     if ev:
                         os.environ[ek] = ev
             self._logged_tray_unavailable = False
+            self._desktop_unlocked_event.set()
+            self._ensure_controller_init_started(reason="desktop_login")
+            if self._worker_ready.is_set() and not self._mcp_startup_synced.is_set():
+                self._mcp_startup_synced.set()
+                threading.Thread(
+                    target=self._sync_mcp_servers,
+                    kwargs={"reason": "desktop_login"},
+                    name="geno-mcp-login-sync",
+                    daemon=True,
+                ).start()
             if self.enable_tray:
                 self._start_tray_indicator()
             self._audio_retry_wake.set()
@@ -1506,8 +1572,21 @@ class GenoBackgroundService:
                             pass
 
             if not (tray_env.get("DISPLAY") or tray_env.get("WAYLAND_DISPLAY")):
-                log.info("Deferring tray indicator until a graphical session is available.")
+                if not self._logged_tray_deferred:
+                    self._logged_tray_deferred = True
+                    log.info("Deferring tray indicator until a graphical session is available.")
                 return
+            self._logged_tray_deferred = False
+            self._desktop_unlocked_event.set()
+            self._ensure_controller_init_started(reason="desktop_session_detected")
+            if self._worker_ready.is_set() and not self._mcp_startup_synced.is_set():
+                self._mcp_startup_synced.set()
+                threading.Thread(
+                    target=self._sync_mcp_servers,
+                    kwargs={"reason": "desktop_session_detected"},
+                    name="geno-mcp-login-sync",
+                    daemon=True,
+                ).start()
 
             # Prefer system python3 (which ships PyGObject + AppIndicator3 on Ubuntu/GNOME),
             # falling back to sys.executable if /usr/bin/python3 is unavailable.
