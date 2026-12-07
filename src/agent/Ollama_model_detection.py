@@ -186,7 +186,7 @@ def get_ollama_models_path():
     return default_home, (home_dir if os.path.exists(home_dir) else "/"), "default_fallback"
 
 
-def wait_for_ollama(max_wait_sec=25, interval_sec=1.0):
+def wait_for_ollama(max_wait_sec=60, interval_sec=1.0):
     """Poll Ollama API until ready or timeout expires."""
     deadline = time.monotonic() + max_wait_sec
     while time.monotonic() < deadline:
@@ -260,7 +260,7 @@ class OllamaManager:
                 pass
             lock_file.close()
 
-    def start_server(self, wait_sec=25):
+    def start_server(self, wait_sec=60):
         """Start `ollama serve` safely under a lock without spawning duplicate servers."""
         if self.is_api_responding(timeout_sec=2):
             return True, None
@@ -1204,9 +1204,9 @@ class ModelManager:
         except requests.RequestException as exc:
             return f"Unknown (failed to query /api/ps: {exc})"
 
-    def compute_validation_timeout(self, size_gb, params_b, base_timeout=90):
-        """Scale validation timeout dynamically for larger models and cold starts."""
-        dynamic_sec = int(base_timeout + (size_gb * 6.0) + (params_b * 3.0))
+    def compute_validation_timeout(self, size_gb, params_b, base_timeout=210):
+        """Scale validation timeout dynamically for larger models, cold disk loads, and first-time CUDA JIT."""
+        dynamic_sec = int(base_timeout + (size_gb * 8.0) + (params_b * 4.0))
         return max(base_timeout, min(dynamic_sec, 600))
 
     def validate_runtime(self, model_name, size_gb=5.0, params_b=7.0, timeout_sec=None):
@@ -1227,7 +1227,7 @@ class ModelManager:
                     "keep_alive": "2m",
                     "options": {
                         "num_ctx": self.context_length,
-                        "num_predict": 32
+                        "num_predict": 8
                     }
                 },
                 timeout=effective_timeout

@@ -257,6 +257,10 @@ class GenoBackgroundService:
                 raw_stt_mode = "local" if self._process_offline else "subscription"
             self._stt_mode = raw_stt_mode
             self._stt_language = str(prefs.get("stt_language", "auto") or "auto").strip().lower()
+            if self._stt_language in ("ar", "en"):
+                self.default_language = self._stt_language
+                if self._controller is not None:
+                    self._controller.current_language = self._stt_language
 
             if bool(prefs.get("wake_word", True)):
                 self._wake_word_event.set()
@@ -1175,10 +1179,34 @@ class GenoBackgroundService:
 
         if cmd == "shutdown":
             log.info("Shutdown requested via IPC.")
+            # Immediately abort any in-flight thinking/tools and active TTS playback
+            self._cancel_turn_event.set()
+            with self._active_player_lock:
+                player = self._active_player
+            if player is not None:
+                try:
+                    player.stop()
+                except Exception:
+                    pass
+            try:
+                import sounddevice as sd
+                sd.stop()
+            except Exception:
+                pass
             # Close any open GUI process together with the daemon
             self._broadcast({"event": "close_gui", "reason": "shutdown"})
             self._stop_event.set()
             self._command_queue.put(None)
+
+            def _ipc_shutdown_watchdog() -> None:
+                time.sleep(5.0)
+                try:
+                    self._remove_pid()
+                except Exception:
+                    pass
+                os._exit(0)
+
+            threading.Thread(target=_ipc_shutdown_watchdog, name="geno-ipc-shutdown-watchdog", daemon=True).start()
             return {"ok": True, "stopping": True}
 
         return {"ok": False, "error": f"unknown_command: {cmd}"}
@@ -1308,6 +1336,12 @@ class GenoBackgroundService:
         self._stop_event.clear()
         self._cleaned_up = False
         self._write_pid()
+        try:
+            from agent.langchain_agent import set_turn_cancel_checker
+
+            set_turn_cancel_checker(lambda: self._cancel_turn_event.is_set() or self._stop_event.is_set())
+        except Exception:
+            pass
 
         self._ipc = GenoIPCServer(
             self._handle_ipc_command,
@@ -1390,7 +1424,14 @@ class GenoBackgroundService:
             except Exception:
                 pass
 
-        # Immediately abort any playing/recording PortAudio stream so audio thread unblocks fast
+        # Immediately abort any active TTS player & PortAudio stream so worker/audio threads unblock fast
+        with self._active_player_lock:
+            player = self._active_player
+        if player is not None:
+            try:
+                player.stop()
+            except Exception:
+                pass
         try:
             import sounddevice as sd
             sd.stop()
@@ -1496,8 +1537,17 @@ def main(argv=None) -> int:
 
     def _handle_signal(signum, _frame) -> None:
         log.info("Received signal %d; stopping GENO Background Service.", signum)
-        service._stop_event.set()
         service._cancel_turn_event.set()
+        service._stop_event.set()
+        # Hard-exit safety net in case a blocking C call (PortAudio/Playwright/HTTP) stalls cleanup
+        def _watchdog() -> None:
+            time.sleep(5.0)
+            try:
+                service._remove_pid()
+            except Exception:
+                pass
+            os._exit(0)
+        threading.Thread(target=_watchdog, name="geno-shutdown-watchdog", daemon=True).start()
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)

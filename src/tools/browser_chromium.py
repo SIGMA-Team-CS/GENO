@@ -504,11 +504,23 @@ def _explore_page(page: Page, max_elements: int) -> str:
             return '';
         };
 
-        const rowContext = (el) => {
+        const cardContext = (el, labelText) => {
             const row = el.closest('tr, [role="row"]');
-            if (!row) return '';
-            const txt = (row.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 48);
-            return txt ? ` (row: "${txt}")` : '';
+            if (row) {
+                const txt = (row.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 64);
+                return txt ? ` (row: "${txt}")` : '';
+            }
+            const card = el.closest(
+                'ytd-video-renderer, ytd-rich-item-renderer, ytd-channel-renderer, ytd-playlist-renderer, ' +
+                'article, [role="listitem"], [data-testid*="card"], [data-testid*="result"], .result, .card'
+            );
+            if (!card) return '';
+            let raw = (card.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (labelText && labelText.length >= 6) {
+                raw = raw.replace(labelText, ' ').replace(/\\s+/g, ' ').trim();
+            }
+            const meta = raw.slice(0, 80).trim();
+            return meta ? ` (meta: "${meta}")` : '';
         };
 
         const collect = (root) => {
@@ -532,7 +544,7 @@ def _explore_page(page: Page, max_elements: int) -> str:
                     el.value ||
                     el.getAttribute('name') ||
                     ''
-                ).replace(/\\s+/g, ' ').trim().slice(0, 64);
+                ).replace(/\\s+/g, ' ').trim().slice(0, 80);
 
                 if (!label) {
                     label = iconHint(el);
@@ -542,15 +554,16 @@ def _explore_page(page: Page, max_elements: int) -> str:
                 seq += 1;
                 const gid = 'g' + seq;
                 try { el.setAttribute('data-geno-id', gid); } catch (_) {}
-                const ctx = rowContext(el);
-                let ytTag = '';
+                const ctx = cardContext(el, label);
+                let linkTag = '';
                 if (el.tagName === 'A') {
                     const href = String(el.getAttribute('href') || '');
-                    if (href.includes('/playlist?list=')) ytTag = ' (playlist)';
-                    else if (href.includes('/watch?v=') && href.includes('list=')) ytTag = ' (playlist-video)';
-                    else if (href.includes('/watch?v=')) ytTag = ' (video)';
+                    if (href.includes('/playlist?list=')) linkTag = ' (playlist)';
+                    else if (href.includes('/watch?v=') && href.includes('list=')) linkTag = ' (playlist-video)';
+                    else if (href.includes('/watch?v=')) linkTag = ' (video)';
+                    else if (href.startsWith('/@') || href.includes('/channel/') || href.includes('/c/')) linkTag = ' (channel)';
                 }
-                out.push(`[${gid}] [${role}] ${label}${ytTag}${ctx}`);
+                out.push(`[${gid}] [${role}] ${label}${linkTag}${ctx}`);
             }
             for (const el of root.querySelectorAll('*')) {
                 if (out.length >= limit) break;
@@ -564,9 +577,11 @@ def _explore_page(page: Page, max_elements: int) -> str:
             const mainEl = settingsUi.shadowRoot.querySelector('settings-main');
             if (mainEl && mainEl.shadowRoot) collect(mainEl.shadowRoot);
         }
-        // On YouTube, inspect primary content (#primary / ytd-page-manager) BEFORE left navigation links
-        const ytPrimary = document.querySelector('ytd-page-manager #primary, ytd-page-manager');
-        if (ytPrimary) collect(ytPrimary);
+        // Inspect primary main/search content (including Filter/Sort controls & result cards) BEFORE sidebars
+        const primaryArea = document.querySelector(
+            'ytd-page-manager #primary, ytd-page-manager, main, [role="main"], #search'
+        );
+        if (primaryArea) collect(primaryArea);
         collect(document);
         return out;
     }"""
@@ -579,6 +594,42 @@ def _explore_page(page: Page, max_elements: int) -> str:
         + "\nAvailable DOM Elements (click any item using its ID like element_name='g14' or its label):\n"
         + "\n".join(elements)
     )
+
+
+def _wait_settled_page_title(page: Page, prev_title: str = "", max_wait: float = 1.4) -> str:
+    """Wait briefly after click/navigation for SPA pages (YouTube, GitHub, etc.) to update `document.title`."""
+    deadline = time.monotonic() + max_wait
+    title = ""
+    while time.monotonic() < deadline:
+        try:
+            title = (page.title() or "").strip()
+        except Exception:
+            break
+        clean_low = re.sub(r"^\(\d+\)\s*", "", title).strip().lower()
+        if title and title != prev_title and clean_low not in ("youtube", "loading", "about:blank", "new tab"):
+            return title
+        time.sleep(0.2)
+    return title
+
+
+def _raise_os_browser_window(app_hint: str) -> None:
+    """Best-effort raise of the browser OS window above other windows on X11/XWayland."""
+    if not shutil.which("wmctrl"):
+        return
+    for token in (app_hint, "chrome", "chromium", "brave", "edge", "firefox"):
+        if not token:
+            continue
+        try:
+            proc = subprocess.run(
+                ["wmctrl", "-a", token],
+                capture_output=True,
+                timeout=1.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return
+        except Exception:
+            continue
 
 
 def _execute_action(
@@ -634,11 +685,14 @@ def _execute_action(
 
     if action in {"open", "launch"}:
         page.bring_to_front()
+        _raise_os_browser_window("chrome")
         if text_data.strip():
             url = text_data.strip()
             if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
                 url = "https://" + url
             page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            title = _wait_settled_page_title(page, max_wait=1.2)
+            return True, f"Opened {title or page.url or 'application'}.", page
         return True, f"Opened {page.title() or page.url or 'application'}.", page
 
     if action in {"navigate", "goto"}:
@@ -648,6 +702,12 @@ def _execute_action(
         if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
             url = "https://" + url
         page.bring_to_front()
+        _raise_os_browser_window("chrome")
+        prev_t = ""
+        try:
+            prev_t = (page.title() or "").strip()
+        except Exception:
+            pass
         page.goto(url, wait_until="domcontentloaded", timeout=20000)
         if not _wait_for_human_captcha(page):
             try:
@@ -655,16 +715,53 @@ def _execute_action(
             except Exception:
                 pass
             return False, f"Blocked: CAPTCHA was not solved within {int(DEFAULT_CAPTCHA_TIMEOUT)}s; closed tab.", page
-        return True, f"Navigated to {page.url} ({page.title()})", page
+        title = _wait_settled_page_title(page, prev_title=prev_t, max_wait=1.4)
+        parked_low = f"{page.url} {title}".lower()
+        parked_note = (
+            " [NOTE: This domain is parked / for sale — NOT the real official website! "
+            "Use web_search to find the official URL (e.g. .net/.org/.io/.eg) instead of guessing.]"
+            if any(tok in parked_low for tok in ("forsale.godaddy.com", "is for sale", "sedo.com", "afternic.com", "dan.com", "hugedomains.com"))
+            else ""
+        )
+        return True, f"Navigated to {page.url} ({title}){parked_note}", page
 
     if action == "explore":
         page.bring_to_front()
-        return True, _explore_page(page, max_elements), page
+        raw_target = text_data.strip()
+        if raw_target and re.match(r"^(?:https?://|www\.)", raw_target, re.IGNORECASE):
+            nav_url = raw_target if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw_target) else ("https://" + raw_target)
+            cur_u = ""
+            try:
+                cur_u = (page.url or "").strip()
+            except Exception:
+                pass
+            if nav_url.rstrip("/") != cur_u.rstrip("/"):
+                _raise_os_browser_window("chrome")
+                page.goto(nav_url, wait_until="domcontentloaded", timeout=20000)
+                if not _wait_for_human_captcha(page):
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+                    return False, f"Blocked: CAPTCHA was not solved within {int(DEFAULT_CAPTCHA_TIMEOUT)}s; closed tab.", page
+                _wait_settled_page_title(page, max_wait=1.2)
+        eff_max = max(35, min(int(max_elements or 80), 150))
+        return True, _explore_page(page, eff_max), page
 
-    if action == "click":
-        if not element_name.strip():
+    if action in {"click", "click_text"}:
+        target_el = element_name.strip() or text_data.strip()
+        if not target_el:
             return False, "Error: 'element_name' is required for 'click'.", page
+        element_name = target_el
         page.bring_to_front()
+        _raise_os_browser_window("chrome")
+        prev_t = ""
+        prev_url = ""
+        try:
+            prev_t = (page.title() or "").strip()
+            prev_url = (page.url or "").strip()
+        except Exception:
+            pass
         loc = _locate_element(page, element_name, for_input=False)
         try:
             try:
@@ -672,13 +769,27 @@ def _execute_action(
             except Exception:
                 pass
             loc.click(timeout=4500)
-            time.sleep(0.45)
-            return True, f"Clicked '{element_name}'. Current page: {page.title()} ({page.url})", page
+            title = _wait_settled_page_title(page, prev_title=prev_t, max_wait=1.5)
+            after_url = (page.url or "").strip()
+            note = (
+                " [NOTE: page URL did NOT change — if you intended to open a specific item/link/video, "
+                "call explore (with >=40 elements) and click the actual content link instead of a header/menu button, or use screen_gui.]"
+                if prev_url and after_url == prev_url
+                else ""
+            )
+            return True, f"Clicked '{element_name}'. Current page: {title} ({after_url}){note}", page
         except Exception as first_exc:
             try:
                 loc.click(force=True, timeout=3000)
-                time.sleep(0.45)
-                return True, f"Clicked '{element_name}' (force). Current page: {page.title()} ({page.url})", page
+                title = _wait_settled_page_title(page, prev_title=prev_t, max_wait=1.5)
+                after_url = (page.url or "").strip()
+                note = (
+                    " [NOTE: page URL did NOT change — if you intended to open a specific item/link/video, "
+                    "call explore (with >=40 elements) and click the actual content link instead of a header/menu button, or use screen_gui.]"
+                    if prev_url and after_url == prev_url
+                    else ""
+                )
+                return True, f"Clicked '{element_name}' (force). Current page: {title} ({after_url}){note}", page
             except Exception:
                 hint_buttons = ""
                 try:

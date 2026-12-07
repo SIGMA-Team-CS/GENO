@@ -269,6 +269,24 @@ class GenoTrayApp:
 
         def _worker() -> None:
             self.ipc.request({"cmd": "shutdown"}, timeout=1.5)
+            pid = self.daemon_pid
+            if pid > 1 and _pid_alive(pid):
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and _pid_alive(pid):
+                    time.sleep(0.1)
+                if _pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    term_deadline = time.monotonic() + 1.2
+                    while time.monotonic() < term_deadline and _pid_alive(pid):
+                        time.sleep(0.1)
+                if _pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
             GLib.idle_add(Gtk.main_quit)
 
         threading.Thread(target=_worker, daemon=True).start()

@@ -112,6 +112,34 @@ class AgentTurnResult:
 
 _ACTIVE_REACT_THREAD_ID: ContextVar[str] = ContextVar("_ACTIVE_REACT_THREAD_ID", default="")
 
+
+class TurnCancelledError(Exception):
+    """Raised cooperatively inside agent/tool loops when the user stops or shuts down GENO."""
+
+
+_TURN_CANCEL_CHECKER: Optional[Any] = None
+
+
+def set_turn_cancel_checker(checker: Optional[Any]) -> None:
+    """Register a thread-safe callable returning True when the active turn or daemon is cancelled."""
+    global _TURN_CANCEL_CHECKER
+    _TURN_CANCEL_CHECKER = checker
+
+
+def is_turn_cancelled() -> bool:
+    fn = _TURN_CANCEL_CHECKER
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return False
+
+
+def raise_if_turn_cancelled() -> None:
+    if is_turn_cancelled():
+        raise TurnCancelledError("Turn cancelled by user.")
+
 _HIGH_RISK_SHELL_TOKENS = (
     "rm ", "rm\t", "rmdir ", "unlink ", "shred ", "sudo ", "su ", "kill ", "pkill ", "killall ",
     "chmod ", "chown ", "chgrp ", "shutdown", "reboot", "poweroff",
@@ -278,6 +306,34 @@ def _strip_think_blocks(text: str) -> str:
     return cleaned.strip()
 
 
+_DELEGATABLE_TOOL_NAMES = frozenset({
+    "browser", "desktop_app", "screen_gui", "vision_ocr", "file_manager",
+    "web_search", "reminders", "system_power", "audio_media", "system_settings", "run_shell",
+})
+
+
+def _wrap_as_delegate_subagent(sub_tool: str, raw_args: Dict[str, Any], call_id: Optional[str] = None) -> Dict[str, Any]:
+    """Normalize a Parent call targeting a catalog tool directly into a valid `delegate_subagent` call."""
+    args_dict = dict(raw_args or {})
+    if "task" in args_dict and "tools" in args_dict:
+        task_val = str(args_dict.get("task") or "").strip() or f"Execute {sub_tool}"
+        tools_val = args_dict.get("tools") or [sub_tool]
+    else:
+        task_val = str(args_dict.get("task") or "").strip()
+        if not task_val:
+            args_str = json.dumps(args_dict, ensure_ascii=False) if args_dict else ""
+            task_val = f"Execute {sub_tool} with {args_str}".strip() if args_str else f"Execute {sub_tool}"
+        tools_val = [sub_tool]
+    if isinstance(tools_val, str):
+        tools_val = [tools_val]
+    return {
+        "name": "delegate_subagent",
+        "args": {"task": task_val, "tools": list(tools_val)},
+        "id": call_id or f"call_local_{uuid4().hex[:10]}",
+        "type": "tool_call",
+    }
+
+
 def _coerce_tool_call_dict(obj: Any, valid_tool_names: set[str]) -> Optional[Dict[str, Any]]:
     """Validate and normalize a single JSON object representing a tool invocation."""
     if not isinstance(obj, dict):
@@ -286,7 +342,7 @@ def _coerce_tool_call_dict(obj: Any, valid_tool_names: set[str]) -> Optional[Dic
     if "function" in obj and isinstance(obj["function"], dict):
         obj = obj["function"]
     name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
-    if not isinstance(name, str) or name.strip() not in valid_tool_names:
+    if not isinstance(name, str):
         return None
     name = name.strip()
 
@@ -306,6 +362,13 @@ def _coerce_tool_call_dict(obj: Any, valid_tool_names: set[str]) -> Optional[Dic
     if not isinstance(raw_args, dict):
         return None
 
+    if name not in valid_tool_names:
+        # Parent Orchestrator safety net: local 7B models sometimes call a catalog tool name
+        # directly instead of wrapping it in `delegate_subagent(task=..., tools=[...])`.
+        if valid_tool_names == {"delegate_subagent"} and name in _DELEGATABLE_TOOL_NAMES:
+            return _wrap_as_delegate_subagent(name, raw_args)
+        return None
+
     return {
         "name": name,
         "args": raw_args,
@@ -314,8 +377,86 @@ def _coerce_tool_call_dict(obj: Any, valid_tool_names: set[str]) -> Optional[Dic
     }
 
 
+_PY_INLINE_CALL_RE = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", re.ASCII)
+
+
+def _extract_python_style_tool_calls(text: str, valid_tool_names: set[str]) -> List[Dict[str, Any]]:
+    """Safely recover Python-style inline calls like `delegate_subagent(task='...', tools=['file_manager'])`."""
+    import ast
+
+    allowed = set(valid_tool_names)
+    if valid_tool_names == {"delegate_subagent"}:
+        allowed |= set(_DELEGATABLE_TOOL_NAMES)
+
+    recovered: List[Dict[str, Any]] = []
+    n = len(text)
+    for m in _PY_INLINE_CALL_RE.finditer(text):
+        fname = m.group(1)
+        if fname not in allowed:
+            continue
+        open_idx = m.end() - 1
+        depth = 0
+        in_str: Optional[str] = None
+        escaped = False
+        end_idx = -1
+        for i in range(open_idx, n):
+            ch = text[i]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_str:
+                    in_str = None
+                continue
+            if ch in ("'", '"'):
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i
+                    break
+        if end_idx == -1:
+            continue
+        snippet = text[m.start() : end_idx + 1]
+        try:
+            tree = ast.parse(snippet, mode="eval")
+        except Exception:
+            continue
+        call_node = tree.body
+        if not isinstance(call_node, ast.Call):
+            continue
+        parsed_args: Dict[str, Any] = {}
+        ok_args = True
+        for kw in call_node.keywords:
+            if not kw.arg:
+                ok_args = False
+                break
+            try:
+                parsed_args[kw.arg] = ast.literal_eval(kw.value)
+            except Exception:
+                ok_args = False
+                break
+        if not ok_args or not parsed_args:
+            continue
+        if fname in valid_tool_names:
+            recovered.append(
+                {
+                    "name": fname,
+                    "args": parsed_args,
+                    "id": f"call_local_{uuid4().hex[:10]}",
+                    "type": "tool_call",
+                }
+            )
+        elif valid_tool_names == {"delegate_subagent"} and fname in _DELEGATABLE_TOOL_NAMES:
+            recovered.append(_wrap_as_delegate_subagent(fname, parsed_args))
+    return recovered
+
+
 def _extract_inline_tool_calls(text: str, valid_tool_names: set[str]) -> List[Dict[str, Any]]:
-    """Recover tool calls that small/local LLMs emit as raw JSON or `<tool_call>` text."""
+    """Recover tool calls that small/local LLMs emit as raw JSON, `<tool_call>`, or Python-style calls."""
     if not text or not valid_tool_names:
         return []
 
@@ -354,6 +495,30 @@ def _extract_inline_tool_calls(text: str, valid_tool_names: set[str]) -> List[Di
                 tc = _coerce_tool_call_dict(item, valid_tool_names)
                 if tc is not None:
                     recovered.append(tc)
+
+    if not recovered:
+        # Handle `<tool_name> {json_args}` format emitted by small local models (e.g. `browser {"action": "explore", "url": "..."}`)
+        allowed_pref = set(valid_tool_names)
+        if valid_tool_names == {"delegate_subagent"}:
+            allowed_pref |= set(_DELEGATABLE_TOOL_NAMES)
+        for m_pref in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(?=\{)", cleaned):
+            fname = m_pref.group(1)
+            if fname not in allowed_pref:
+                continue
+            brace_pos = cleaned.find("{", m_pref.end())
+            if brace_pos == -1:
+                continue
+            try:
+                parsed_obj, _ = decoder.raw_decode(cleaned, brace_pos)
+            except Exception:
+                continue
+            if isinstance(parsed_obj, dict):
+                tc = _coerce_tool_call_dict({"name": fname, "arguments": parsed_obj}, valid_tool_names)
+                if tc is not None:
+                    recovered.append(tc)
+
+    if not recovered:
+        recovered = _extract_python_style_tool_calls(cleaned, valid_tool_names)
 
     return recovered
 
@@ -474,14 +639,18 @@ def _strip_leaked_tool_blobs(text: str) -> str:
     return s
 
 
+_CJK_HANGUL_CLEAN_RE = re.compile(r"[\u3000-\u9FFF\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]+")
+
+
 def _clean_spoken_reply(text: str) -> str:
-    """Guarantee user-facing replies contain pure spoken words: no links, no markdown, no punctuation."""
+    """Guarantee user-facing replies contain pure spoken words: no links, no markdown, no punctuation, no CJK/Korean leaks."""
     cleaned = _strip_think_blocks(text or "")
     cleaned = _strip_leaked_tool_blobs(cleaned)
     cleaned = _CONTEXT_ACTIONS_RE.sub("", cleaned)
     cleaned = _EXECUTED_TRACE_RE.sub("", cleaned)
     cleaned = _MD_LINK_CLEAN_RE.sub(r"\1", cleaned)
     cleaned = _URL_CLEAN_RE.sub(" ", cleaned)
+    cleaned = _CJK_HANGUL_CLEAN_RE.sub(" ", cleaned)
     cleaned = _PUNCT_CLEAN_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return _dedupe_repeated_reply(cleaned)
@@ -774,34 +943,71 @@ def _extract_short_rate_limit_wait(exc: Exception, max_wait_s: float = 5.0) -> O
 
 
 def _build_repeat_explore_guard_middleware():
-    """Prevent models from looping on `explore`/`inspect` (even when tweaking `max_elements`)."""
-    last_explore_by_thread: Dict[str, Tuple[str, str]] = {}
+    """Prevent models from looping on `explore`/`inspect`, repeated `web_search`, or repeated failed `click_text`."""
+    last_explore_by_thread: Dict[str, Tuple[str, str, str]] = {}
+    failed_click_text_by_thread: Dict[str, int] = {}
 
     @wrap_tool_call
     def guard_repeat_explore(request: Any, handler: Any) -> Any:
+        raise_if_turn_cancelled()
         tc = request.tool_call or {}
         tname = str(tc.get("name") or "")
         args = dict(tc.get("args") or {})
         act = str(args.get("action") or "").strip().lower()
+        if not act:
+            if tname == "screen_gui":
+                act = "inspect"
+            elif tname in ("browser", "chrome_browser", "firefox_browser"):
+                act = "explore"
         tid = _ACTIVE_REACT_THREAD_ID.get() or "default"
+
+        # Stop small models from looping 8-10x on `screen_gui(click_text)` when the text isn't on screen
+        if tname == "screen_gui" and act == "click_text":
+            if failed_click_text_by_thread.get(tid, 0) >= 2:
+                return ToolMessage(
+                    content=(
+                        "Blocked repeated failed screen_gui(click_text): target text is NOT visible on the current screen. "
+                        "STOP retrying click_text and return immediately so the Orchestrator can switch to desktop_app(action='focus' or 'open') or another tool!"
+                    ),
+                    tool_call_id=tc.get("id") or "call_click_text_blocked",
+                    name=tname,
+                )
+            res = handler(request)
+            res_txt = str(getattr(res, "content", res) or "").strip().lower()
+            if res_txt.startswith("error:") or "not found on screen" in res_txt:
+                failed_click_text_by_thread[tid] = failed_click_text_by_thread.get(tid, 0) + 1
+            else:
+                failed_click_text_by_thread.pop(tid, None)
+            last_explore_by_thread.pop(tid, None)
+            return res
+        failed_click_text_by_thread.pop(tid, None)
 
         is_readonly_explore = (
             (tname in ("browser", "chrome_browser", "firefox_browser", "desktop_app") and act == "explore")
             or (tname == "screen_gui" and act in ("inspect", "ocr_screen", "screenshot"))
+            or (tname == "web_search" and act in ("", "search", "fetch", "search_and_read"))
         )
         if is_readonly_explore:
-            # Key ONLY by (tool_name, action) so changing `max_elements` cannot bypass the loop guard!
-            sig = (tname, act)
+            # Include a target URL or search query so genuinely different targets are allowed,
+            # while identical repeated calls on the same page/query are stopped immediately!
+            if tname == "web_search":
+                q_key = re.sub(r"\s+", " ", str(args.get("query") or args.get("url") or "").strip().lower())
+                sig = (tname, act or "search", q_key)
+            else:
+                raw_u = str(args.get("url") or args.get("text_data") or "").strip()
+                url_key = raw_u if re.match(r"^(?:https?://|www\.)", raw_u, re.IGNORECASE) else ""
+                sig = (tname, act, url_key)
             if last_explore_by_thread.get(tid) == sig:
-                hint = (
-                    "Switch to screen_gui(action='inspect') or screen_gui(action='click_text', target_text='...') now."
-                    if tname in ("browser", "chrome_browser", "firefox_browser", "desktop_app")
-                    else "Click a visible target via click(x=..., y=...) or click_text, scroll, or report clearly if not visible."
-                )
+                if tname == "web_search":
+                    hint = "You already received these search results above — STOP calling web_search and immediately return the exact data/values to the Orchestrator!"
+                elif tname in ("browser", "chrome_browser", "firefox_browser", "desktop_app"):
+                    hint = "Use navigate/click/type with a real [gN] element ID, or switch to web_search / screen_gui."
+                else:
+                    hint = "Click a visible target via click(x=..., y=...) or click_text, scroll, or report clearly if not visible."
                 return ToolMessage(
                     content=(
                         f"Blocked repeated {tname}({act}) with no UI action in between (changing max_elements does not change the page). "
-                        f"Use an existing [gN] element ID / coordinate, or: {hint}"
+                        f"{hint}"
                     ),
                     tool_call_id=tc.get("id") or "call_repeat_blocked",
                     name=tname,
@@ -828,9 +1034,13 @@ def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
     def retry_on_tpm_and_transient(request: Any, handler: Any) -> Any:
         attempts = 0
         while True:
+            raise_if_turn_cancelled()
             try:
                 return handler(request)
+            except TurnCancelledError:
+                raise
             except Exception as exc:
+                raise_if_turn_cancelled()
                 attempts += 1
                 if attempts > max_retries:
                     raise
@@ -902,6 +1112,7 @@ def _build_context_compaction_middleware():
 
     @wrap_model_call
     def compact_model_context(request: Any, handler: Any) -> Any:
+        raise_if_turn_cancelled()
         req_model = getattr(request, "model", None)
         req_model_name = get_model_name(req_model)
         rem = is_model_on_cooldown(req_model_name)
@@ -914,7 +1125,29 @@ def _build_context_compaction_middleware():
 
         raw_msgs = list(getattr(request, "messages", None) or [])
         compacted = _compact_request_messages(raw_msgs)
-        eff_req = request.override(messages=compacted) if compacted != raw_msgs else request
+
+        def _fold_system_messages(req_obj: Any, msg_list: List[Any]) -> Any:
+            extra_sys = [m for m in msg_list if isinstance(m, SystemMessage)]
+            if not extra_sys:
+                return req_obj.override(messages=msg_list) if msg_list != raw_msgs else req_obj
+            non_sys = [m for m in msg_list if not isinstance(m, SystemMessage)]
+            base_sys_obj = getattr(req_obj, "system_message", None)
+            parts: List[str] = []
+            seen_parts: set[str] = set()
+            if base_sys_obj is not None:
+                base_txt = str(getattr(base_sys_obj, "content", "") or "").strip()
+                if base_txt:
+                    seen_parts.add(base_txt)
+                    parts.append(base_txt)
+            for sm in extra_sys:
+                stxt = str(getattr(sm, "content", "") or "").strip()
+                if stxt and stxt not in seen_parts:
+                    seen_parts.add(stxt)
+                    parts.append(stxt)
+            merged_sys = SystemMessage(content="\n\n".join(parts)) if parts else base_sys_obj
+            return req_obj.override(system_message=merged_sys, messages=non_sys)
+
+        eff_req = _fold_system_messages(request, compacted)
         try:
             return handler(eff_req)
         except Exception as exc:
@@ -936,7 +1169,7 @@ def _build_context_compaction_middleware():
                     max_pre_turn_history=0,
                     max_total_chars=6500,
                 )
-                return handler(request.override(messages=tight))
+                return handler(_fold_system_messages(request, tight))
 
             # 3. Genuine HTTP 413 payload-too-large (not a 429 rate-limit) -> retry ultra-compact once
             if not _is_payload_too_large_error(exc) or "429" in str(exc or ""):
@@ -949,7 +1182,7 @@ def _build_context_compaction_middleware():
                 max_pre_turn_history=0,
                 max_total_chars=6500,
             )
-            return handler(request.override(messages=tight))
+            return handler(_fold_system_messages(request, tight))
 
     return compact_model_context
 
@@ -972,6 +1205,34 @@ def _build_inline_tool_call_recovery_middleware(valid_tool_names: set[str]):
         new_messages: List[Any] = []
         modified = False
         for msg in response.result:
+            if isinstance(msg, AIMessage) and (getattr(msg, "tool_calls", None) or []):
+                # Parent Orchestrator guard: if a small model emitted a structured tool_call using
+                # a catalog tool name directly (e.g. `file_manager(...)`), wrap it into `delegate_subagent`!
+                if valid_tool_names == {"delegate_subagent"}:
+                    orig_tcs = list(getattr(msg, "tool_calls", None) or [])
+                    fixed_tcs: List[Dict[str, Any]] = []
+                    rewrote = False
+                    for tc in orig_tcs:
+                        tname = str(tc.get("name") or "").strip()
+                        if tname != "delegate_subagent" and tname in _DELEGATABLE_TOOL_NAMES:
+                            fixed_tcs.append(
+                                _wrap_as_delegate_subagent(
+                                    tname,
+                                    dict(tc.get("args") or {}),
+                                    call_id=str(tc.get("id") or "") or None,
+                                )
+                            )
+                            rewrote = True
+                        else:
+                            fixed_tcs.append(tc)
+                    if rewrote:
+                        log.info(
+                            "Normalized %d direct catalog tool_call(s) into delegate_subagent.",
+                            len(fixed_tcs),
+                        )
+                        new_messages.append(msg.model_copy(update={"tool_calls": fixed_tcs}))
+                        modified = True
+                        continue
             if isinstance(msg, AIMessage) and not (getattr(msg, "tool_calls", None) or []):
                 raw_content = msg.content
                 if isinstance(raw_content, str):
@@ -1063,9 +1324,22 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
     # `think=False` / `reasoning_effort="none"` disables Ollama's `<think>` splitter and leaks
     # raw English chain-of-thought straight into `AIMessage.content`.
     if is_local_ollama:
-        kwargs["extra_body"] = {"keep_alive": "10m"}
-        if "qwen3" in (config.model or "").lower():
-            kwargs["max_tokens"] = max(int(config.max_tokens or 2048), 2048)
+        is_qwen3 = "qwen3" in (config.model or "").lower()
+        local_cap = max(int(config.max_tokens or 2048), 2048) if is_qwen3 else min(int(config.max_tokens or 600), 600)
+        kwargs["max_tokens"] = local_cap
+        kwargs["timeout"] = min(max(float(config.timeout), 150.0), 180.0)
+        # Prevent greedy `temp=0.0` + `repeat_penalty=1.0` infinite token loops on local models (e.g. qwen2.5:7b)
+        if float(kwargs.get("temperature") or 0.0) < 0.15:
+            kwargs["temperature"] = 0.2
+        kwargs["frequency_penalty"] = 0.25
+        kwargs["extra_body"] = {
+            "keep_alive": "10m",
+            "options": {
+                "num_predict": local_cap,
+                "repeat_penalty": 1.12,
+                "num_ctx": 8192,
+            },
+        }
 
     return ChatOpenAI(**kwargs)
 
@@ -1419,7 +1693,7 @@ class GenoLangChainAgent:
                 lowered = raw_out.strip().lower()
                 if '"status": "rejected"' in lowered or "'status': 'rejected'" in lowered:
                     status = "rejected"
-                elif lowered.startswith("error:") or lowered.startswith("failed"):
+                elif lowered.startswith("error:") or lowered.startswith("failed") or lowered.startswith("blocked "):
                     status = "failed"
                 else:
                     status = "success"

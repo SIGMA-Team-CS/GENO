@@ -441,26 +441,56 @@ def _explore_page(driver: Any, max_elements: int) -> str:
     ].join(',');
     const out = [];
     const seen = new Set();
-    for (const el of document.querySelectorAll(selector)) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) continue;
-        const style = window.getComputedStyle(el);
-        if (style.visibility === 'hidden' || style.display === 'none') continue;
-        const role = el.getAttribute('role') || el.tagName.toLowerCase();
-        const label = (
-            el.getAttribute('aria-label') ||
-            el.getAttribute('placeholder') ||
-            el.getAttribute('title') ||
-            el.innerText ||
-            el.value ||
-            el.getAttribute('name') ||
-            ''
-        ).replace(/\\s+/g, ' ').trim().slice(0, 80);
-        if (!label) continue;
-        const key = `[${role}] ${label}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push(key);
+    const cardContext = (el, labelText) => {
+        const card = el.closest(
+            'tr, [role="row"], ytd-video-renderer, ytd-rich-item-renderer, ytd-channel-renderer, ' +
+            'article, [role="listitem"], .result, .card'
+        );
+        if (!card) return '';
+        let raw = (card.innerText || '').replace(/\\s+/g, ' ').trim();
+        if (labelText && labelText.length >= 6) {
+            raw = raw.replace(labelText, ' ').replace(/\\s+/g, ' ').trim();
+        }
+        const meta = raw.slice(0, 80).trim();
+        return meta ? ` (meta: "${meta}")` : '';
+    };
+    const primary = document.querySelector('ytd-page-manager #primary, ytd-page-manager, main, [role="main"], #search');
+    const roots = primary ? [primary, document] : [document];
+    const visitedEl = new Set();
+    for (const root of roots) {
+        for (const el of root.querySelectorAll(selector)) {
+            if (out.length >= limit) break;
+            if (visitedEl.has(el)) continue;
+            visitedEl.add(el);
+            const rect = el.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0) continue;
+            const style = window.getComputedStyle(el);
+            if (style.visibility === 'hidden' || style.display === 'none') continue;
+            const role = el.getAttribute('role') || el.tagName.toLowerCase();
+            const label = (
+                el.getAttribute('aria-label') ||
+                el.getAttribute('placeholder') ||
+                el.getAttribute('title') ||
+                el.innerText ||
+                el.value ||
+                el.getAttribute('name') ||
+                ''
+            ).replace(/\\s+/g, ' ').trim().slice(0, 80);
+            if (!label) continue;
+            let linkTag = '';
+            if (el.tagName === 'A') {
+                const href = String(el.getAttribute('href') || '');
+                if (href.includes('/playlist?list=')) linkTag = ' (playlist)';
+                else if (href.includes('/watch?v=') && href.includes('list=')) linkTag = ' (playlist-video)';
+                else if (href.includes('/watch?v=')) linkTag = ' (video)';
+                else if (href.startsWith('/@') || href.includes('/channel/') || href.includes('/c/')) linkTag = ' (channel)';
+            }
+            const ctx = cardContext(el, label);
+            const key = `[${role}] ${label}${linkTag}${ctx}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push(key);
+        }
         if (out.length >= limit) break;
     }
     return out;
@@ -556,14 +586,34 @@ def _execute_action(
         if not _wait_for_human_captcha(driver):
             close_firefox()
             return False, f"Blocked: CAPTCHA was not solved within {int(DEFAULT_CAPTCHA_TIMEOUT)}s; closed Firefox."
-        return True, f"Navigated to {driver.current_url} ({driver.title})"
+        parked_low = f"{driver.current_url} {driver.title}".lower()
+        parked_note = (
+            " [NOTE: This domain is parked / for sale — NOT the real official website! "
+            "Use web_search to find the official URL (e.g. .net/.org/.io/.eg) instead of guessing.]"
+            if any(tok in parked_low for tok in ("forsale.godaddy.com", "is for sale", "sedo.com", "afternic.com", "dan.com", "hugedomains.com"))
+            else ""
+        )
+        return True, f"Navigated to {driver.current_url} ({driver.title}){parked_note}"
 
     if action == "explore":
-        return True, _explore_page(driver, max_elements)
+        raw_target = text_data.strip()
+        if raw_target and re.match(r"^(?:https?://|www\.)", raw_target, re.IGNORECASE):
+            nav_url = raw_target if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw_target) else ("https://" + raw_target)
+            cur_u = (getattr(driver, "current_url", "") or "").strip()
+            if nav_url.rstrip("/") != cur_u.rstrip("/"):
+                driver.get(nav_url)
+                if not _wait_for_human_captcha(driver):
+                    close_firefox()
+                    return False, f"Blocked: CAPTCHA was not solved within {int(DEFAULT_CAPTCHA_TIMEOUT)}s; closed Firefox."
+                _wait_page_ready(driver, timeout=10.0)
+        eff_max = max(35, min(int(max_elements or 80), 150))
+        return True, _explore_page(driver, eff_max)
 
-    if action == "click":
-        if not element_name.strip():
+    if action in {"click", "click_text"}:
+        target_el = element_name.strip() or text_data.strip()
+        if not target_el:
             return False, "Error: 'element_name' is required for 'click'."
+        element_name = target_el
         el = _locate_element(driver, element_name, for_input=False)
         el.click()
         return True, f"Clicked '{element_name}'."
@@ -710,8 +760,13 @@ def firefox_controller(
             if isinstance(steps, str):
                 try:
                     steps = json.loads(steps)
-                except json.JSONDecodeError as exc:
-                    return f"Error: Invalid JSON for 'steps': {exc}"
+                except json.JSONDecodeError:
+                    try:
+                        import ast as _ast
+
+                        steps = _ast.literal_eval(steps)
+                    except Exception as exc:
+                        return f"Error: Invalid JSON for 'steps': {exc}"
             if not isinstance(steps, list) or not steps:
                 return "Error: 'steps' must be a non-empty list of step dicts for 'sequence'."
 

@@ -32,27 +32,27 @@ from tools.browser_chromium import _locate_element
 
 class TestAgentTeamAndReplies(unittest.TestCase):
     def test_auto_router_domains_and_workflows(self) -> None:
-        self.assertEqual(classify_route("hello geno"), "chat")
-        self.assertEqual(classify_route("ازيك يا جينو"), "chat")
-        self.assertEqual(classify_route("علي الصوت"), "system")
-        self.assertEqual(classify_route("open YouTube"), "browser")
-        self.assertEqual(classify_route("افتح يوتيوب"), "browser")
-        self.assertEqual(classify_route("ابحثلي عن ملف geno في الكمبيوتر"), "desktop")
-        self.assertEqual(classify_route("صورني من الكاميرا"), "desktop")
-        self.assertEqual(classify_route("احفظ عندك عندي مناقشة يوم السبت الساعة واحدة"), "info")
-        self.assertEqual(classify_route("ماذا تخبرت المترو اليوم؟"), "info")
-        self.assertEqual(classify_route("ايه اخبار الدنيا النهاردة"), "info")
-        self.assertEqual(classify_route("الدولار بكام دلوقتي"), "info")
-        # Multi-step / playlist workflows go to Parent
-        self.assertEqual(classify_route("open YouTube search Osama Zero and play the latest video"), "parent")
-        self.assertEqual(classify_route("تشغل لآخر فيديو من بلاي لست نزل لأسامة Zero على يوتيوب"), "parent")
-
-        self.assertEqual(
-            classify_route("في الصفحة الحالية اللي مفتوح على فاير فاكس افتح لي اول فيديو ظاهر فيها"),
-            "parent",
-        )
-        self.assertEqual(classify_route("استخدم التحكم الوطري"), "desktop")
-        self.assertEqual(classify_route("استخدم التحكم البصري"), "desktop")
+        # Every command — simple, conversational, natural, or multi-step — goes straight to
+        # the Parent Orchestrator with ZERO hardcoded regex domain traps!
+        for sample in (
+            "hello geno",
+            "ازيك يا جينو",
+            "علي الصوت",
+            "open YouTube",
+            "افتح يوتيوب",
+            "ابحثلي عن ملف geno في الكمبيوتر",
+            "صورني من الكاميرا",
+            "احفظ عندك عندي مناقشة يوم السبت الساعة واحدة",
+            "شوفلي إيه اللي قدامي",
+            "شغّل أول واحد",
+            "check if it worked",
+            "play it",
+            "اقرالي ده",
+            "open YouTube search Osama Zero and play the latest video",
+            "تشغل لآخر فيديو من بلاي لست نزل لأسامة Zero على يوتيوب",
+            "Use the screenwriter to check",
+        ):
+            self.assertEqual(classify_route(sample), "parent", sample)
 
     def test_resolve_team_models_defaults_to_model_name(self) -> None:
         prev_p = os.environ.pop("GENO_PARENT_MODEL", None)
@@ -75,6 +75,18 @@ class TestAgentTeamAndReplies(unittest.TestCase):
             self.assertEqual(pn2, "openai/gpt-oss-120b")
             self.assertEqual(sn2, "openai/gpt-oss-20b")
             self.assertEqual(sm2, ("built", "openai/gpt-oss-20b"))
+
+            # Local Ollama MUST ignore cloud env/DB subagent models and stay 100% local (no 404s!)
+            local_cfg = LLMConfig(
+                model="qwen2.5:7b",
+                api_key="ollama",
+                base_url="http://localhost:11434/v1",
+            )
+            lpm, lsm, lpn, lsn = resolve_team_models(local_cfg, sentinel, lambda c: ("built", c.model))
+            self.assertEqual(lpn, "qwen2.5:7b")
+            self.assertEqual(lsn, "qwen2.5:7b")
+            self.assertIs(lpm, sentinel)
+            self.assertIs(lsm, sentinel)
         finally:
             if prev_p is not None:
                 os.environ["GENO_PARENT_MODEL"] = prev_p
@@ -105,6 +117,14 @@ class TestAgentTeamAndReplies(unittest.TestCase):
         )
         self.assertEqual(_infer_reply_language("تشغل لآخر فيديو لأسامة Zero على يوتيوب", None), "ar")
         self.assertEqual(_infer_reply_language("open chrome please", None), "en")
+        # Strip accidental Korean/Chinese leaks from local multilingual models (e.g. qwen2.5)
+        self.assertEqual(_clean_spoken_reply("بدأت في 재생 화면에 표시된 동영상"), "بدأت في")
+        from audio.audio_convert import DEFAULT_STT_PROMPT_AR, DEFAULT_STT_PROMPT_EN, _build_whisper_prompt
+        import re as _re
+        en_p = _build_whisper_prompt(DEFAULT_STT_PROMPT_EN, language="en")
+        ar_p = _build_whisper_prompt(DEFAULT_STT_PROMPT_AR, language="ar")
+        self.assertFalse(bool(_re.search(r"[\u0600-\u06FF]", en_p)), en_p)
+        self.assertFalse(bool(_re.search(r"[A-Za-z]", ar_p)), ar_p)
 
     def test_tool_registry_and_specialist_coverage(self) -> None:
         tool_names = {t.name for t in get_langchain_tools()}
@@ -440,13 +460,12 @@ class TestNewTools(unittest.TestCase):
         )
         self.assertEqual(
             classify_route("هتلاقي إعدادات اللغة تحت خيارات النظام"),
-            "desktop",
+            "parent",
         )
-        # Search + files / news + files MUST route to parent (needs both web_search + run_shell),
-        # while pure local file search stays desktop.
+        # Every command now routes directly to Parent Orchestrator (zero hardcoded regex domain traps)
         self.assertEqual(classify_route("Try now search and miss the files"), "parent")
         self.assertEqual(classify_route("Search latest Egyptian news and save in 5 files"), "parent")
-        self.assertEqual(classify_route("ابحثلي عن ملف geno"), "desktop")
+        self.assertEqual(classify_route("ابحثلي عن ملف geno"), "parent")
 
         # 2) Leaked JSON tool-call sanitization
         leaked = (

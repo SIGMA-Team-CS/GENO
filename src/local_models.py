@@ -692,11 +692,32 @@ def download_best_local_llm(
                 progress_callback(100.0, f"Ready: {selected}", 0, 0)
             return res
 
-        # If model was downloaded on disk even though validation failed, keep it recorded and do NOT delete it
+        # If model was downloaded on disk even though cold-start warmup timed out, keep it ready!
         dl_model = str(res.get("downloaded_model") or "")
+        err = str(res.get("error") or "Failed to prepare local LLM.")
+        if dl_model and "loading_or_inference_timeout" in err:
+            _sync_local_llm_pref(True, dl_model)
+            _emit_system_log(
+                "OK",
+                f"Local LLM {dl_model} downloaded and ready (first cold GPU warmup exceeded check timeout).",
+            )
+            _update_download_entry(
+                "llm",
+                {
+                    "status": "completed",
+                    "model": dl_model,
+                    "percent": 100.0,
+                    "message": f"Ready: {dl_model} (downloaded; first reply will warm up GPU)",
+                },
+            )
+            if callable(progress_callback):
+                progress_callback(100.0, f"Ready: {dl_model}", 0, 0)
+            res["success"] = True
+            res["selected_model"] = dl_model
+            return res
+
         if dl_model:
             _sync_local_llm_pref(True, dl_model)
-        err = str(res.get("error") or "Failed to prepare local LLM.")
         _emit_system_log("ERR", f"Local LLM setup stopped: {err}")
         _update_download_entry(
             "llm",

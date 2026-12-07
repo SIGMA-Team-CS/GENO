@@ -185,10 +185,15 @@ def _get_client():
     return _get_groq_client(api_key)
 
 
-DEFAULT_STT_PROMPT = (
-    "Geno, open, close, search, Chrome, Firefox, YouTube, Settings, Calculator, volume, brightness, Wi-Fi, Bluetooth, reminder, yes, no. "
-    "جينو، افتح، اقفل، ابحث عن، جوجل كروم، فايرفوكس، يوتيوب، الإعدادات، الآلة الحاسبة، الصوت، السطوع، واي فاي، بلوتوث، تذكير، نعم، لا."
+DEFAULT_STT_PROMPT_EN = (
+    "Geno, open, close, play, pause, search, click, Chrome, Firefox, YouTube, Settings, Calculator, "
+    "volume, brightness, Wi-Fi, Bluetooth, reminder, screenshot, yes, no."
 )
+DEFAULT_STT_PROMPT_AR = (
+    "جينو، افتح، اقفل، شغّل، وقّف، ابحث عن، اضغط على، جوجل كروم، فايرفوكس، يوتيوب، "
+    "الإعدادات، الآلة الحاسبة، الصوت، السطوع، واي فاي، بلوتوث، تذكير، نعم، لا."
+)
+DEFAULT_STT_PROMPT = f"{DEFAULT_STT_PROMPT_EN} {DEFAULT_STT_PROMPT_AR}"
 
 # High-confidence exact phrase / word corrections applied during STT post-processing
 EXACT_CORRECTIONS: dict[str, str] = {}
@@ -364,9 +369,24 @@ def _get_candidates(custom_terms: list[str] | None = None) -> list[str]:
 def _build_whisper_prompt(
     base_prompt: str | None = None,
     custom_terms: list[str] | None = None,
+    language: str | None = None,
 ) -> str:
-    """Combine base bilingual prompt with any extra reference/custom terms not already mentioned."""
+    """Build a language-clean Whisper conditioning prompt so forced EN/AR never leaks the opposite script."""
     base = (base_prompt or "").strip()
+    lang = (language or "").strip().lower()
+    if lang == "ar":
+        # Strictly Arabic-only prompt: appending English REFERENCE_TERMS biases Whisper to transcribe Arabic as English!
+        ar_custom = [t for t in (custom_terms or []) if _get_token_language(t) == "ar" and t.casefold() not in base.casefold()]
+        return " | ".join([p for p in (base, ", ".join(ar_custom[:15])) if p])
+    if lang == "en":
+        # Strictly English-only prompt: zero Arabic tokens so Whisper never transcribes English speech as Arabic!
+        base_lower = base.casefold()
+        en_terms = [
+            t for t in _get_candidates(custom_terms)[:25]
+            if _get_token_language(t) != "ar" and t.casefold() not in base_lower
+        ]
+        return " | ".join([p for p in (base, ", ".join(en_terms)) if p])
+
     base_lower = base.casefold()
     extra_terms = [t for t in _get_candidates(custom_terms)[:25] if t.casefold() not in base_lower]
     parts: list[str] = []
@@ -798,6 +818,24 @@ def _transcribe_with_api_client(
     final_text, _score = _extract_groq_text_and_score(transcription, stt_prompt)
     detected_lang = str(getattr(transcription, "language", "") or "").strip().lower()
 
+    # Enforce forced language strictly: if Whisper leaked the opposite script (e.g. Arabic when EN forced),
+    # re-decode ONCE with an empty prompt so no conditioning bias can hijack the script.
+    if stt_language == "en" and (
+        bool(re.search(r"[\u0600-\u06FF]", final_text)) or _has_foreign_script(final_text)
+    ):
+        retry_res = _call_whisper_api(client, model_name, path_file, "", "en", wav_bytes=wav_bytes)
+        retry_text, _ = _extract_groq_text_and_score(retry_res, "")
+        if retry_text and not re.search(r"[\u0600-\u06FF]", retry_text):
+            final_text = retry_text
+    elif stt_language == "ar" and final_text and (
+        (not re.search(r"[\u0600-\u06FF]", final_text) and len(final_text.split()) >= 2)
+        or _has_foreign_script(final_text)
+    ):
+        retry_res = _call_whisper_api(client, model_name, path_file, "", "ar", wav_bytes=wav_bytes)
+        retry_text, _ = _extract_groq_text_and_score(retry_res, "")
+        if retry_text and re.search(r"[\u0600-\u06FF]", retry_text):
+            final_text = retry_text
+
     # Strictly restrict auto-detected output to Arabic or English ONLY.
     if stt_language is None and (
         (detected_lang and detected_lang not in _ALLOWED_STT_LANGS)
@@ -894,9 +932,22 @@ def sound_to_text(
     if not wav_bytes:
         return ""
 
-    base_prompt = (prompt if prompt is not None else os.getenv("GENO_STT_PROMPT", DEFAULT_STT_PROMPT)).strip()
-    stt_prompt = _build_whisper_prompt(base_prompt=base_prompt, custom_terms=custom_terms)
     stt_language = _resolve_stt_language(language)
+    if prompt is not None:
+        base_prompt = prompt.strip()
+    elif os.getenv("GENO_STT_PROMPT"):
+        base_prompt = os.getenv("GENO_STT_PROMPT", "").strip()
+    elif stt_language == "en":
+        base_prompt = DEFAULT_STT_PROMPT_EN
+    elif stt_language == "ar":
+        base_prompt = DEFAULT_STT_PROMPT_AR
+    else:
+        base_prompt = DEFAULT_STT_PROMPT
+    stt_prompt = _build_whisper_prompt(
+        base_prompt=base_prompt,
+        custom_terms=custom_terms,
+        language=stt_language,
+    )
 
     def _finish(raw_text: str) -> str:
         if not raw_text:

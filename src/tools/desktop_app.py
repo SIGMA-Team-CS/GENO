@@ -465,24 +465,26 @@ _COMMON_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "الحاسبة": ("gnome-calculator", "org.gnome.Calculator"),
     "الالة الحاسبة": ("gnome-calculator", "org.gnome.Calculator"),
     "الآلة الحاسبة": ("gnome-calculator", "org.gnome.Calculator"),
-    "files": ("nautilus", "org.gnome.Nautilus", "dolphin", "thunar", "nemo"),
-    "file manager": ("nautilus", "org.gnome.Nautilus", "dolphin", "thunar"),
-    "الملفات": ("nautilus", "org.gnome.Nautilus"),
-    "مدير الملفات": ("nautilus", "org.gnome.Nautilus"),
-    "terminal": ("ptyxis", "gnome-terminal", "org.gnome.Terminal", "konsole", "xfce4-terminal", "alacritty", "kitty"),
-    "التيرمنال": ("ptyxis", "gnome-terminal", "org.gnome.Terminal"),
-    "الطرفية": ("ptyxis", "gnome-terminal", "org.gnome.Terminal"),
-    "settings": ("gnome-control-center", "org.gnome.Settings"),
-    "الاعدادات": ("gnome-control-center", "org.gnome.Settings"),
-    "الإعدادات": ("gnome-control-center", "org.gnome.Settings"),
-    "text editor": ("gnome-text-editor", "org.gnome.TextEditor", "gedit", "kate", "mousepad"),
-    "محرر النصوص": ("gnome-text-editor", "org.gnome.TextEditor", "gedit"),
-    "vscode": ("code", "code.desktop"),
-    "vs code": ("code", "code.desktop"),
-    "visual studio code": ("code", "code.desktop"),
-    "chrome": ("google-chrome-stable", "google-chrome", "com.google.Chrome"),
-    "google chrome": ("google-chrome-stable", "google-chrome", "com.google.Chrome"),
-    "كروم": ("google-chrome-stable", "google-chrome", "com.google.Chrome"),
+    "files": ("files", "nautilus", "org.gnome.Nautilus", "dolphin", "thunar", "nemo"),
+    "file manager": ("files", "nautilus", "org.gnome.Nautilus", "dolphin", "thunar"),
+    "الملفات": ("files", "nautilus", "org.gnome.Nautilus"),
+    "مدير الملفات": ("files", "nautilus", "org.gnome.Nautilus"),
+    "terminal": ("terminal", "ptyxis", "gnome-terminal", "org.gnome.Terminal", "konsole", "xfce4-terminal", "alacritty", "kitty"),
+    "التيرمنال": ("terminal", "ptyxis", "gnome-terminal", "org.gnome.Terminal"),
+    "الطرفية": ("terminal", "ptyxis", "gnome-terminal", "org.gnome.Terminal"),
+    "settings": ("settings", "gnome-control-center", "org.gnome.Settings"),
+    "الاعدادات": ("settings", "gnome-control-center", "org.gnome.Settings"),
+    "الإعدادات": ("settings", "gnome-control-center", "org.gnome.Settings"),
+    "text editor": ("text editor", "gnome-text-editor", "org.gnome.TextEditor", "gedit", "kate", "mousepad"),
+    "محرر النصوص": ("text editor", "gnome-text-editor", "org.gnome.TextEditor", "gedit"),
+    "code": ("code", "visual studio code", "vs code", "code_code.desktop", "com.microsoft.VSCode.desktop"),
+    "vscode": ("code", "visual studio code", "vs code", "code_code.desktop", "com.microsoft.VSCode.desktop"),
+    "vs code": ("code", "visual studio code", "vs code", "code_code.desktop", "com.microsoft.VSCode.desktop"),
+    "visual studio code": ("code", "visual studio code", "vs code", "code_code.desktop", "com.microsoft.VSCode.desktop"),
+    "chrome": ("google chrome", "google-chrome-stable", "google-chrome", "com.google.Chrome", "chrome"),
+    "google chrome": ("google chrome", "google-chrome-stable", "google-chrome", "com.google.Chrome", "chrome"),
+    "google-chrome": ("google chrome", "google-chrome-stable", "google-chrome", "com.google.Chrome", "chrome"),
+    "كروم": ("google chrome", "google-chrome-stable", "google-chrome", "com.google.Chrome", "chrome"),
     "firefox": ("firefox", "firefox_firefox"),
     "فايرفوكس": ("firefox", "firefox_firefox"),
     "brave": ("brave-browser", "brave"),
@@ -532,7 +534,7 @@ def _candidate_tokens(app_name: str) -> list[str]:
 
 
 def _find_desktop_entry(app_name: str) -> Optional[Path]:
-    """Find a matching `.desktop` file by filename stem or `Name=` field."""
+    """Find a visible launchable `.desktop` file by filename stem or `Name=` field (skipping `NoDisplay=true` & `url-handler`)."""
     tokens = _candidate_tokens(app_name)
     if not tokens:
         return None
@@ -546,14 +548,19 @@ def _find_desktop_entry(app_name: str) -> Optional[Path]:
             continue
         for desktop_file in entries:
             stem = desktop_file.stem.lower()
+            if "url-handler" in stem or stem.endswith("-handler"):
+                continue
+            try:
+                head = desktop_file.read_text(encoding="utf-8", errors="ignore")[:1600]
+            except OSError:
+                continue
+            head_low = head.lower()
+            if "nodisplay=true" in head_low or "hidden=true" in head_low:
+                continue
             if stem in tokens or f"{stem}.desktop" in tokens:
                 return desktop_file
             if partial_hit is None and any(len(t) >= 3 and t in stem for t in tokens):
                 partial_hit = desktop_file
-                continue
-            try:
-                head = desktop_file.read_text(encoding="utf-8", errors="ignore")[:1200]
-            except OSError:
                 continue
             for line in head.splitlines():
                 if line.startswith("Name=") or line.startswith("GenericName="):
@@ -674,29 +681,249 @@ def _close_app_processes(app_name: str, force: bool = False) -> str:
     return f"Sent close signal to '{raw}', but {len(alive)} process(es) did not exit (try force close if needed)."
 
 
-def _focus_app_window(app_name: str) -> str:
-    """Bring an already-running application window to the foreground."""
-    raw = (app_name or "").strip()
-    if not raw:
-        return "Error: 'app_name' is required for 'focus'."
+def _name_matches_tokens(candidate: str, tokens: list[str]) -> bool:
+    cand = (candidate or "").strip().lower()
+    if not cand:
+        return False
+    for tok in tokens:
+        if not tok or tok.endswith(".desktop"):
+            continue
+        if cand == tok:
+            return True
+        if len(tok) >= 3 and (tok in cand or (len(cand) >= 3 and cand in tok)):
+            return True
+    return False
 
-    # 1. Try AT-SPI2 focus first (works on Wayland)
+
+def _get_active_window_info(root: Any) -> Optional[tuple[str, str]]:
+    """Return `(app_name, window_title)` for the currently active compositor window via AT-SPI2."""
     try:
-        app = _find_app(raw)
-        if app is not None:
+        for app in root.applications():
+            an = _safe_str(app, "name")
+            if not an or an.lower() == "gnome-shell":
+                continue
             for child in getattr(app, "children", []):
                 if _safe_str(child, "roleName").lower() in {"frame", "window", "dialog"}:
-                    try:
-                        child.grab_focus()
-                        return f"Focused '{_safe_str(app, 'name') or raw}'."
-                    except Exception:
-                        pass
+                    if getattr(child, "active", False):
+                        return (an, _safe_str(child, "name"))
     except Exception:
         pass
+    return None
 
-    # 2. Try `wmctrl -a` on X11/XWayland
-    if shutil.which("wmctrl"):
-        for tok in _candidate_tokens(raw):
+
+def _active_matches_tokens(root: Any, tokens: list[str]) -> Optional[tuple[str, str]]:
+    info = _get_active_window_info(root)
+    if info is None:
+        return None
+    an, title = info
+    if _name_matches_tokens(an, tokens) or _name_matches_tokens(title, tokens):
+        return info
+    return None
+
+
+def _find_running_window_match(root: Any, tokens: list[str]) -> Optional[tuple[Any, str, str]]:
+    """Discover a currently running visible GUI app matching `tokens` via AT-SPI2 (app name OR frame title)."""
+    try:
+        for app in root.applications():
+            an = _safe_str(app, "name")
+            if not an or an.lower() in {"gnome-shell", "gjs", "ibus-extension-gtk3", "update-notifier", "xdg-desktop-portal-gtk"}:
+                continue
+            frames = [
+                c for c in getattr(app, "children", [])
+                if _safe_str(c, "roleName").lower() in {"frame", "window", "dialog"}
+            ]
+            if not frames:
+                continue
+            for fr in frames:
+                ftitle = _safe_str(fr, "name")
+                if _name_matches_tokens(an, tokens) or _name_matches_tokens(ftitle, tokens):
+                    return (app, an, ftitle)
+    except Exception:
+        pass
+    return None
+
+
+def _find_ubuntu_dock_slot(root: Any, tokens: list[str]) -> Optional[tuple[int, str]]:
+    """Read the live Ubuntu/GNOME Dock button order from `gnome-shell` AT-SPI2 and return 1-based slot (1..9)."""
+    try:
+        shell = None
+        for app in root.applications():
+            if _safe_str(app, "name").lower() == "gnome-shell":
+                shell = app
+                break
+        if shell is None:
+            return None
+
+        dock_buttons: list[str] = []
+
+        def _scan(node: Any, depth: int = 0) -> None:
+            if depth > 13 or dock_buttons:
+                return
+            role = _safe_str(node, "roleName").lower()
+            name = _safe_str(node, "name")
+            if role == "toggle button" and name == "Show Apps":
+                parent = getattr(node, "parent", None)
+                while parent is not None:
+                    found: list[str] = []
+
+                    def _collect(x: Any, d: int = 0) -> None:
+                        if d > 5:
+                            return
+                        if _safe_str(x, "roleName").lower() == "button":
+                            bn = _safe_str(x, "name")
+                            if bn:
+                                found.append(bn)
+                        for ch in getattr(x, "children", []):
+                            _collect(ch, d + 1)
+
+                    _collect(parent)
+                    if len(found) >= 2:
+                        dock_buttons.extend(found)
+                        return
+                    parent = getattr(parent, "parent", None)
+                return
+            for ch in getattr(node, "children", []):
+                cn = _safe_str(ch, "name")
+                if cn in {"Overview", "Window group", "Top window group", "Feedback group"}:
+                    continue
+                _scan(ch, depth + 1)
+
+        _scan(shell)
+        for idx, btn_name in enumerate(dock_buttons[:9], start=1):
+            if _name_matches_tokens(btn_name, tokens):
+                return (idx, btn_name)
+    except Exception:
+        pass
+    return None
+
+
+def _send_wayland_hotkey(combo: str) -> bool:
+    """Send a compositor-level shortcut (`super+1`, `enter`, etc.) via `screen_gui` Wayland RemoteDesktop."""
+    try:
+        try:
+            from .screen_gui import screen_controller
+        except ImportError:
+            from screen_gui import screen_controller  # type: ignore[no-redef]
+        res = screen_controller(action="hotkey", text_data=combo)
+        return not str(res or "").strip().lower().startswith("error:")
+    except Exception:
+        return False
+
+
+def _send_wayland_type(text: str, press_enter: bool = False) -> bool:
+    try:
+        try:
+            from .screen_gui import screen_controller
+        except ImportError:
+            from screen_gui import screen_controller  # type: ignore[no-redef]
+        res = screen_controller(action="type_text", text_data=text, press_enter=press_enter)
+        return not str(res or "").strip().lower().startswith("error:")
+    except Exception:
+        return False
+
+
+def _focus_or_open_app(app_name: str, *, allow_launch: bool = True) -> str:
+    """Unified smart focus-or-open for ANY Linux app (Wayland & X11).
+
+    1. Discovers whether the app is ALREADY running (via AT-SPI2 app names + window titles).
+    2. If running: focuses the EXISTING window (NEVER opens a duplicate Chrome window!) via:
+       - Already-active check (`frame.active`)
+       - Live Ubuntu/GNOME Dock `Super+1..9` (+ `enter` if multi-window appspread opens)
+       - X11/XWayland `wmctrl -a`
+       - GNOME Overview search activation (for running apps outside dock slots 1..9)
+       and VERIFIES `frame.active == True` before reporting success!
+    3. If NOT running (and `allow_launch=True`): launches it cleanly ONCE via binary or visible `.desktop`.
+    """
+    raw = (app_name or "").strip()
+    if not raw:
+        return "Error: 'app_name' is required."
+
+    tokens = _candidate_tokens(raw)
+    root = None
+    try:
+        root = _load_dogtail_root()
+    except Exception:
+        root = None
+
+    # Step 1: Discover running window via AT-SPI2 (exact real name + window title!)
+    running_match = _find_running_window_match(root, tokens) if root is not None else None
+    if running_match is not None:
+        app_node, real_app_name, real_title = running_match
+        match_tokens = list(dict.fromkeys([*tokens, real_app_name.lower()]))
+
+        # 1a. Already focused right now?
+        active_now = _active_matches_tokens(root, match_tokens)
+        if active_now is not None:
+            return f"Focused '{active_now[0]}' ({active_now[1]})."
+
+        # 1b. GNOME Wayland Ubuntu Dock `Super+1..9` (raises existing window with 0 duplicate windows!)
+        dock_hit = _find_ubuntu_dock_slot(root, match_tokens)
+        if dock_hit is not None:
+            slot_idx, dock_label = dock_hit
+            if _send_wayland_hotkey(f"super+{slot_idx}"):
+                time.sleep(0.45)
+                verified = _active_matches_tokens(root, match_tokens)
+                if verified is not None:
+                    return f"Focused '{verified[0]}' ({verified[1]})."
+                # Multi-window apps (e.g. 2 Chrome windows) open GNOME appspread on Super+N; Enter picks the top window
+                if _send_wayland_hotkey("enter"):
+                    time.sleep(0.45)
+                    verified = _active_matches_tokens(root, match_tokens)
+                    if verified is not None:
+                        return f"Focused '{verified[0]}' ({verified[1]})."
+
+        # 1c. X11 / XWayland `wmctrl -a`
+        if shutil.which("wmctrl"):
+            for tok in match_tokens:
+                if tok.endswith(".desktop"):
+                    continue
+                proc = subprocess.run(
+                    ["wmctrl", "-a", tok],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    time.sleep(0.3)
+                    verified = _active_matches_tokens(root, match_tokens)
+                    if verified is not None:
+                        return f"Focused '{verified[0]}' ({verified[1]})."
+
+        # 1d. AT-SPI2 grab_focus (only accepted if `frame.active` actually flips to True!)
+        for child in getattr(app_node, "children", []):
+            if _safe_str(child, "roleName").lower() in {"frame", "window", "dialog"}:
+                try:
+                    child.grab_focus()
+                    time.sleep(0.25)
+                    verified = _active_matches_tokens(root, match_tokens)
+                    if verified is not None:
+                        return f"Focused '{verified[0]}' ({verified[1]})."
+                except Exception:
+                    pass
+
+        # 1e. Universal GNOME Wayland Overview activation (for running apps outside dock slots 1..9)
+        if _send_wayland_hotkey("super"):
+            time.sleep(0.4)
+            _send_wayland_type(real_app_name, press_enter=True)
+            time.sleep(0.55)
+            verified = _active_matches_tokens(root, match_tokens)
+            if verified is not None:
+                return f"Focused '{verified[0]}' ({verified[1]})."
+            _send_wayland_hotkey("escape")
+
+        active_after = _get_active_window_info(root)
+        active_desc = f"'{active_after[0]}' ({active_after[1]})" if active_after else "unknown"
+        return (
+            f"Error: '{real_app_name}' is running, but could not bring its window to the front "
+            f"(active window is still {active_desc})."
+        )
+
+    # Fallback when AT-SPI2 is unavailable (e.g. X11-only or headless): try wmctrl before launching
+    if root is None and shutil.which("wmctrl"):
+        for tok in tokens:
+            if tok.endswith(".desktop"):
+                continue
             proc = subprocess.run(
                 ["wmctrl", "-a", tok],
                 capture_output=True,
@@ -707,7 +934,27 @@ def _focus_app_window(app_name: str) -> str:
             if proc.returncode == 0:
                 return f"Focused window matching '{raw}'."
 
-    return f"Error: Could not find a visible running window for '{raw}'."
+    if not allow_launch:
+        return f"Error: Could not find a visible running window for '{raw}'."
+
+    # Step 2: App is NOT currently running -> launch it cleanly ONCE!
+    direct_msg = _launch_app_direct(raw)
+    if direct_msg:
+        if root is not None:
+            deadline = time.monotonic() + 3.5
+            while time.monotonic() < deadline:
+                verified = _active_matches_tokens(root, tokens)
+                if verified is not None:
+                    return f"Opened and focused '{verified[0]}' ({verified[1]})."
+                time.sleep(0.35)
+        return direct_msg
+
+    return f"Error: Could not find or launch application '{raw}'."
+
+
+def _focus_app_window(app_name: str) -> str:
+    """Focus a running Linux application window, or launch it cleanly if it is not open yet."""
+    return _focus_or_open_app(app_name, allow_launch=True)
 
 
 def _list_running_gui_apps() -> str:
@@ -722,16 +969,26 @@ def _list_running_gui_apps() -> str:
 
 
 def linux_app_controller(
-    app_name: str = "",
-    action: str = "list_apps",
-    element_name: str = "",
-    text_data: str = "",
+    app_name: Optional[str] = "",
+    action: Optional[str] = "list_apps",
+    element_name: Optional[str] = "",
+    text_data: Optional[str] = "",
     steps: Optional[list[dict[str, Any]] | str] = None,
-    delay: float = 0.15,
-    stop_on_error: bool = True,
-    max_elements: int = 80,
+    delay: Optional[float] = 0.15,
+    stop_on_error: Optional[bool] = True,
+    max_elements: Optional[int] = 80,
 ) -> str:
-    action = action.strip().lower()
+    def _clean_opt(v: Optional[str]) -> str:
+        s = (v or "").strip()
+        return "" if s.lower() in {"none", "null", "nil"} else s
+
+    app_name = _clean_opt(app_name)
+    action = (_clean_opt(action) or "list_apps").lower()
+    element_name = _clean_opt(element_name)
+    text_data = _clean_opt(text_data)
+    delay = 0.15 if delay is None else float(delay)
+    stop_on_error = True if stop_on_error is None else bool(stop_on_error)
+    max_elements = 80 if max_elements is None else int(max_elements)
 
     try:
         # LIST_APPS / LIST_RUNNING
@@ -743,33 +1000,20 @@ def linux_app_controller(
             force = action in {"kill", "force_close"} or "force" in (text_data or "").lower()
             return _close_app_processes(app_name, force=force)
 
-        # FOCUS / SWITCH
+        # FOCUS / SWITCH (smart unified focus-if-running, open-if-closed!)
         if action in {"focus", "switch", "activate"}:
-            return _focus_app_window(app_name)
+            return _focus_or_open_app(app_name, allow_launch=True)
 
-        # OPEN / LAUNCH: GNOME Settings shortcut -> running focus -> direct binary/.desktop -> AT-SPI2 fallback
+        # OPEN / LAUNCH: GNOME Settings shortcut -> smart focus-if-running (never duplicates!) -> launch once -> AT-SPI2 fallback
         if action in {"open", "launch"}:
             if not (app_name or "").strip():
                 return "Error: 'app_name' is required for 'open'."
             panel_msg = _try_open_gnome_settings_panel(app_name, f"{text_data} {element_name}")
             if panel_msg:
                 return panel_msg
-            try:
-                running = _find_app(app_name)
-            except Exception:
-                running = None
-            if running is not None:
-                for child in getattr(running, "children", []):
-                    if _safe_str(child, "roleName").lower() in {"frame", "window", "dialog"}:
-                        try:
-                            child.grab_focus()
-                            break
-                        except Exception:
-                            pass
-                return f"Opened/focused running '{_safe_str(running, 'name') or app_name}'."
-            direct_msg = _launch_app_direct(app_name)
-            if direct_msg:
-                return direct_msg
+            smart_msg = _focus_or_open_app(app_name, allow_launch=True)
+            if not smart_msg.startswith("Error:"):
+                return smart_msg
 
         # Connect ONCE (auto-launch via analyze_app_support if closed)
         app, launch_err = _get_or_launch_app(app_name)

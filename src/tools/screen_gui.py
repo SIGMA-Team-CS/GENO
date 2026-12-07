@@ -2381,9 +2381,17 @@ def _run_single_screen_action(
                     f"Open desktop windows detected via AT-SPI2:\n{fallback}",
                 )
             raise
-        items = find_ocr_matches(target_text, line_boxes, word_boxes) if target_text.strip() else [
-            b for b in line_boxes if _is_meaningful_ocr_text(b.text)
-        ]
+        unfiltered_fallback_note = ""
+        if target_text.strip():
+            items = find_ocr_matches(target_text, line_boxes, word_boxes)
+            if not items:
+                items = [b for b in line_boxes if _is_meaningful_ocr_text(b.text)]
+                unfiltered_fallback_note = (
+                    f" [No exact OCR match for '{target_text.strip()}' — showing all visible screen items "
+                    "instead so you can pick the real Arabic/English label]"
+                )
+        else:
+            items = [b for b in line_boxes if _is_meaningful_ocr_text(b.text)]
         # Detect video thumbnails on YouTube / video pages via duration badges (`12:34`, `1:05:20`)
         # sitting in the bottom-right corner of 16:9 thumbnails inside the browser content area.
         video_entries: list[str] = []
@@ -2411,10 +2419,10 @@ def _run_single_screen_action(
                     break
 
         # Never let a small model blind itself with tiny max_elements (e.g. 10) that only show the top OS bar / sidebar
-        effective_max = max(65, min(int(max_elements or 80), 95)) if not target_text.strip() else max(1, int(max_elements or 60))
+        effective_max = max(65, min(int(max_elements or 80), 95)) if (not target_text.strip() or unfiltered_fallback_note) else max(1, int(max_elements or 60))
         shown = items[:effective_max]
         header = (
-            f"Screen {dims[0]}x{dims[1]} via {backend} ({len(items)} matches, showing {len(shown)}) "
+            f"Screen {dims[0]}x{dims[1]} via {backend} ({len(items)} matches, showing {len(shown)}){unfiltered_fallback_note} "
             "[Tags: VIDEO=video thumbnail (single left-click!), BUTTON/INPUT/ROW=UI control, TEXT/LABEL=text or web link/title (single left-click in browsers; avoid left sidebar x<230)]:"
         )
         if not shown and not video_entries:
@@ -2444,8 +2452,9 @@ def _run_single_screen_action(
         return True, f"Moved mouse to {label} via {backend}."
 
     if act in ("click", "click_text"):
+        eff_target_text = target_text.strip() or (text_data.strip() if act == "click_text" else "")
         tx, ty, label = _resolve_target_coords(
-            target_text=target_text,
+            target_text=eff_target_text,
             x=x,
             y=y,
             occurrence=occurrence,

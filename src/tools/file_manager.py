@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
@@ -383,6 +384,13 @@ def _resolve_user_path(raw_path: str) -> Optional[Path]:
         base = (home / rel) if rel else home
         return base / tail.lstrip("/")
 
+    # Normalize common LLM placeholder home paths (`/home/user/...`, `/home/username/...`) when they don't exist
+    for placeholder in ("/home/user/", "/home/username/", "/home/your_username/"):
+        if norm_slash.lower().startswith(placeholder) and not Path(placeholder.rstrip("/")).exists():
+            return home / norm_slash[len(placeholder):].lstrip("/")
+    if norm_slash.lower() in ("/home/user", "/home/username") and not Path(norm_slash).exists():
+        return home
+
     expanded = Path(os.path.expandvars(raw)).expanduser()
     if not expanded.is_absolute():
         return home / expanded
@@ -662,7 +670,10 @@ def file_manager(
         target = _resolve_user_path(path or query)
         if target is None or not target.exists():
             return f"Error: Path '{path or query}' does not exist."
-        opener = shutil.which("xdg-open")
+        explicit_app = (destination or "").strip()
+        opener = shutil.which(explicit_app) if explicit_app else None
+        if not opener:
+            opener = shutil.which("xdg-open")
         if not opener:
             return "Error: 'xdg-open' is not installed on this system."
         try:
@@ -674,7 +685,8 @@ def file_manager(
                 start_new_session=True,
                 close_fds=True,
             )
-            return f"Opened '{target}' with the default Linux application."
+            used_label = Path(opener).name if explicit_app and opener != shutil.which("xdg-open") else "the default Linux application"
+            return f"Opened '{target}' with {used_label}."
         except Exception as exc:
             return f"Error: Could not open '{target}': {exc}"
 

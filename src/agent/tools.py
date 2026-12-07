@@ -91,8 +91,9 @@ _TOOL_DOCS: Dict[str, str] = {
         "browser (Tier 1 — Unified Linux Web Browser Control; automatically uses the OS default browser!)\n"
         "Params: action, browser ('default'|'firefox'|'chrome'|'chromium'|'brave'|'edge'|Electron app like 'discord'/'vscode'), element_name, text_data (or url for navigate), steps, tab_index, max_elements.\n"
         "Actions: open, navigate, explore, click, type, press_key, read, scroll, back, forward, reload, list_tabs, switch_tab, new_tab, close_tab, close_browser, default_browser, sequence.\n"
-        "RULE: Leave browser='default' unless the user explicitly names a specific browser (e.g. 'firefox' or 'chrome') or you are staying in an active session.\n"
-        "YouTube shortcut: navigate to 'https://www.youtube.com/results?search_query=<query>', explore once, check (playlist)/(video) tags, click [gN] until URL has '/watch?v='."
+        "RULE 1: Leave browser='default' unless the user explicitly names a specific browser (e.g. 'firefox' or 'chrome') or you are staying in an active session.\n"
+        "RULE 2: NEVER use close_tab or close_browser to skip or dismiss an ad, banner, or popup! To skip an ad or dismiss a popup, ALWAYS call explore and click the Skip/Close/Dismiss button on the page instead. Only use close_tab when the user explicitly asks to close the tab.\n"
+        "RULE 3: NEVER guess or invent creator/channel/profile/item URL slugs (like /c/Name, /@Name, /user/Name, or /watch?v=...)! ALWAYS open the website's search page (e.g. search_query=<name> or use its search bar), call explore to see the REAL (channel)/profile/item links and their (meta: \"...\") creator/date details, use Filters/Sort or the REAL creator (channel)/profile page when asked for latest/newest/by creator, and click the verified target [gN]."
     ),
     "desktop_app": (
         "desktop_app (Tier 1 — Open/Close/Focus ANY Linux app & control native UI via AT-SPI2)\n"
@@ -153,12 +154,12 @@ _TOOL_DOCS: Dict[str, str] = {
 
 # Ultra-compact 1-line tool catalog given to Parent Agent (keeps Parent token usage tiny!)
 _PARENT_TOOL_CATALOG: Dict[str, str] = {
-    "browser": "Unified web browser control (OS default browser, Firefox, Chrome/Brave/Edge, YouTube, tabs)",
+    "browser": "Interactive web browser control (clicking/playing YouTube videos, forms, tabs — NOT for plain web fact/price research)",
     "desktop_app": "Open, close, focus, list & automate native Linux apps & GNOME Settings panels",
     "screen_gui": "Screen OCR + direct mouse click/scroll/drag & keyboard typing (Tier 2 fallback)",
     "vision_ocr": "Visual screen description, front webcam photo, open PDF/Word reader",
     "file_manager": "Full file & folder manager: create/write/read/open/move/copy/delete(Trash)/list & fuzzy search",
-    "web_search": "Live Google search & webpage reader in the OS default browser",
+    "web_search": "FAST live web search & webpage text reader (USE THIS FIRST for news, weather, exchange rates, prices, facts, or multi-day web data to save into files!)",
     "reminders": "Save, list, update, or delete timed reminders in SQLite",
     "system_power": "PC power & session: lock screen, suspend, reboot, shutdown, logout",
     "audio_media": "Speaker/mic volume (0..100%), mute, and media playback (play/pause/stop/next/prev/now_playing)",

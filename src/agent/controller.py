@@ -322,6 +322,10 @@ class GenoController:
                         confirm_destructive=self.config.agent.confirm_destructive,
                     )
             except Exception as exc:
+                if type(exc).__name__ == "TurnCancelledError":
+                    log.info("ReAct turn cancelled cleanly by user.")
+                    self._reset()
+                    return
                 log.exception("ReAct agent execution failed")
                 if classify_llm_error is not None:
                     err_code, err_msg = classify_llm_error(

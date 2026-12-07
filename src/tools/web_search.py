@@ -103,7 +103,21 @@ _GOOGLE_RESULTS_JS = """(maxResults) => {
         }
     }
 
-    // 3. Organic results inside #search
+    // 3. Organic results inside #search (unwrap /url & extract real URL from <cite> for Google's encrypted /goto?url=CAES... links)
+    const parseCiteUrl = (rawCite) => {
+        const c = (rawCite || '').trim();
+        if (!c || !/^https?:\\/\\//i.test(c)) return '';
+        const parts = c.split(/\\s*[›>]\\s*/).map(p => p.trim()).filter(Boolean);
+        if (!parts.length) return '';
+        const base = parts[0].replace(/\\/+$/, '');
+        const segs = [];
+        for (let i = 1; i < parts.length; i++) {
+            const p = parts[i];
+            if (!p || p.includes('...') || p.includes('…') || /\\s/.test(p)) break;
+            segs.push(p);
+        }
+        return segs.length ? (base + '/' + segs.join('/')) : base;
+    };
     const results = [];
     const seen = new Set();
     const searchRoot = document.querySelector('#search') || document.body;
@@ -111,11 +125,32 @@ _GOOGLE_RESULTS_JS = """(maxResults) => {
         const h3 = a.querySelector('h3');
         if (!h3) continue;
         const title = clean(h3.innerText);
-        const url = a.href || '';
-        if (!title || !url || url.startsWith('javascript:') || seen.has(url)) continue;
+        let url = a.href || '';
+        if (!title || !url || url.startsWith('javascript:')) continue;
+        const card = a.closest('div.MjjYud, div.g, div[data-hveid]') || a.parentElement;
+        const citeEl = a.querySelector('cite') || (card && card.querySelector('cite'));
+        const citeUrl = parseCiteUrl(citeEl ? citeEl.innerText : '');
+        try {
+            const uo = new URL(url);
+            const h = uo.hostname.toLowerCase();
+            if (h.includes('googleadservices.com')) continue;
+            if ((h === 'www.google.com' || h === 'google.com') && uo.pathname.startsWith('/aclk')) {
+                continue;
+            }
+            if ((h === 'www.google.com' || h === 'google.com') && (uo.pathname === '/url' || uo.pathname === '/goto')) {
+                const target = uo.searchParams.get('url') || uo.searchParams.get('q') || '';
+                if (target.startsWith('http://') || target.startsWith('https://')) {
+                    url = target;
+                } else if (citeUrl) {
+                    url = citeUrl;
+                } else {
+                    continue;
+                }
+            }
+        } catch (e) {}
+        if (seen.has(url)) continue;
         seen.add(url);
 
-        const card = a.closest('div.MjjYud, div.g, div[data-hveid]') || a.parentElement;
         let snippet = '';
         if (card) {
             const snipEl = card.querySelector('.VwiC3b, [data-sncf], .lEBKkf, span[style*="-webkit-line-clamp"]');
@@ -195,28 +230,62 @@ def _extract_clean_page_text_firefox(driver: Any, max_chars: int) -> tuple[str, 
     return (driver.title or "").strip(), text[:max_chars]
 
 
+def _unwrap_google_url(raw_url: str) -> str:
+    """Unwrap Google `/url?url=...` or `/url?q=...` wrappers; return `""` for opaque ad/tracking redirects."""
+    u = (raw_url or "").strip()
+    if not u:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(u)
+        host = (parsed.hostname or "").lower()
+        if "googleadservices.com" in host:
+            return ""
+        if host in ("google.com", "www.google.com"):
+            if parsed.path.startswith("/aclk"):
+                return ""
+            if parsed.path in ("/url", "/goto"):
+                qs = urllib.parse.parse_qs(parsed.query)
+                for key in ("url", "q"):
+                    vals = qs.get(key) or []
+                    if vals and vals[0].startswith(("http://", "https://")):
+                        return vals[0]
+                return ""
+    except Exception:
+        pass
+    return u
+
+
 def _format_google_output(query: str, data: dict[str, Any], max_chars: int) -> str:
     sections: list[str] = [f"Google Search Results for '{query}':"]
 
-    ai_overview = (data.get("aiOverview") or "").strip()
-    if ai_overview:
-        ai_overview = re.sub(r"\n{3,}", "\n\n", ai_overview)
-        sections.append(f"\n=== Google AI Overview (Gemini) ===\n{ai_overview[:max_chars // 2]}")
-
-    answer_box = (data.get("answerBox") or "").strip()
-    if answer_box:
-        answer_box = re.sub(r"\n{3,}", "\n\n", answer_box)
-        sections.append(f"\n=== Direct Answer ===\n{answer_box[:1000]}")
-
-    results = data.get("results") or []
+    # Always put Top Results (with clean unwrapped URLs) FIRST so truncation never cuts off official website URLs!
+    raw_results = data.get("results") or []
+    results = []
+    seen_urls: set[str] = set()
+    for item in raw_results:
+        clean_u = _unwrap_google_url(str(item.get("url") or ""))
+        if not clean_u or clean_u in seen_urls:
+            continue
+        seen_urls.add(clean_u)
+        results.append({**item, "url": clean_u})
     if results:
         lines = ["\n=== Top Results ==="]
         for idx, item in enumerate(results, start=1):
             lines.append(f"{idx}. {item['title']}")
             lines.append(f"   URL: {item['url']}")
             if item.get("snippet"):
-                lines.append(f"   Snippet: {item['snippet']}")
+                lines.append(f"   Snippet: {item['snippet'][:220]}")
         sections.append("\n".join(lines))
+
+    answer_box = (data.get("answerBox") or "").strip()
+    if answer_box:
+        answer_box = re.sub(r"\n{3,}", "\n\n", answer_box)
+        sections.append(f"\n=== Direct Answer ===\n{answer_box[:800]}")
+
+    ai_overview = (data.get("aiOverview") or "").strip()
+    if ai_overview:
+        ai_overview = re.sub(r"\n{3,}", "\n\n", ai_overview)
+        sections.append(f"\n=== Google AI Overview (Gemini) ===\n{ai_overview[:max(1000, max_chars // 2)]}")
 
     if not ai_overview and not answer_box and not results:
         return f"No search results found for '{query}'."
@@ -303,7 +372,7 @@ def web_search(
     browser: str = "default",
     max_results: int = 5,
     max_chars: int = 4000,
-    keep_tab: bool = True,
+    keep_tab: bool = False,
     captcha_timeout: float = DEFAULT_CAPTCHA_TIMEOUT,
     port: int = 9222,
     timeout: int = 20,

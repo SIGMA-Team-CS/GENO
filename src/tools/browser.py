@@ -175,24 +175,29 @@ def resolve_browser_target(browser: str = "default") -> tuple[str, str]:
 
 
 def browser_controller(
-    action: str = "explore",
-    browser: str = "default",
-    element_name: str = "",
-    text_data: str = "",
-    url: str = "",
+    action: Optional[str] = "explore",
+    browser: Optional[str] = "default",
+    element_name: Optional[str] = "",
+    text_data: Optional[str] = "",
+    url: Optional[str] = "",
     steps: Optional[list[dict[str, Any]] | str] = None,
     tab_index: Optional[int] = None,
-    max_elements: int = 80,
+    max_elements: Optional[int] = 80,
 ) -> str:
     """Unified web browser controller defaulting to the user's OS default browser."""
     act = (action or "explore").strip().lower()
+    browser_s = (browser or "default").strip() or "default"
+    elem_s = element_name or ""
+    txt_s = text_data or ""
+    url_s = url or ""
+    max_el = int(max_elements) if max_elements is not None else 80
 
     if act in {"default_browser", "which_browser", "get_default"}:
         engine, app_name = get_default_browser()
         desktop_id = _query_xdg_default_desktop() or "unknown"
         return f"Default browser: {app_name} (engine: {engine}, desktop: {desktop_id})."
 
-    engine, app_name = resolve_browser_target(browser)
+    engine, app_name = resolve_browser_target(browser_s)
 
     if act in {"close_browser", "quit", "exit"}:
         if engine == "firefox":
@@ -202,23 +207,23 @@ def browser_controller(
     if engine == "firefox":
         return firefox_controller(
             action=act,
-            element_name=element_name,
-            text_data=text_data,
-            url=url,
+            element_name=elem_s,
+            text_data=txt_s,
+            url=url_s,
             steps=steps,
             tab_index=tab_index,
-            max_elements=max_elements,
+            max_elements=max_el,
         )
 
     return web_app_controller(
         app_name=app_name,
         action=act,
-        element_name=element_name,
-        text_data=text_data,
-        url=url,
+        element_name=elem_s,
+        text_data=txt_s,
+        url=url_s,
         steps=steps,
         tab_index=tab_index,
-        max_elements=max_elements,
+        max_elements=max_el,
     )
 
 
