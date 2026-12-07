@@ -23,6 +23,7 @@ import logging
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -113,6 +114,8 @@ class GenoBackgroundService:
         self._db_ready = threading.Event()
         self._desktop_unlocked_event = threading.Event()
         self._mcp_startup_synced = threading.Event()
+        self._booted_on_gdm: bool = False
+        self._wireplumber_postlogin_done = threading.Event()
         self._controller_init_started = threading.Event()
         self._worker_ready = threading.Event()
         self._tray_lock = threading.Lock()
@@ -851,6 +854,123 @@ class GenoBackgroundService:
             self._emit_log("ERR", f"Failed to switch AI provider: {exc}")
             return False
 
+    def _refresh_wireplumber_audio(self, *, reason: str, only_if_degraded: bool = True) -> None:
+        """Re-probe PipeWire/WirePlumber ALSA sinks after GDM releases `/dev/snd/*`.
+
+        When `linger` boots `user@1000`'s WirePlumber while GDM briefly holds Analog/HDMI
+        playback PCM devices (`EBUSY`), WirePlumber drops `Analog Stereo` from card profiles
+        and leaves the system stuck on `Digital Stereo (IEC958)` or `Dummy Output` (no sound!).
+        Restarting `wireplumber.service` once after GDM releases the card restores all outputs.
+        """
+        if sys.platform != "linux" or self._stop_event.is_set():
+            return
+        if not (shutil.which("wpctl") and shutil.which("systemctl")):
+            return
+        uid = getattr(os, "getuid", lambda: 1000)()
+        env = os.environ.copy()
+        rt_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+        env["XDG_RUNTIME_DIR"] = rt_dir
+        bus_sock = os.path.join(rt_dir, "bus")
+        if os.path.exists(bus_sock):
+            env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_sock}")
+
+        def _parse_sinks() -> list[tuple[str, str, bool]]:
+            try:
+                res = subprocess.run(
+                    ["wpctl", "status"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+            except Exception:
+                return []
+            if res.returncode != 0:
+                return []
+            sinks: list[tuple[str, str, bool]] = []
+            in_audio = False
+            in_sinks = False
+            for line in (res.stdout or "").splitlines():
+                stripped = line.strip()
+                if stripped == "Audio":
+                    in_audio = True
+                    continue
+                if in_audio and stripped in ("Video", "Settings"):
+                    break
+                if in_audio and "Sinks:" in stripped:
+                    in_sinks = True
+                    continue
+                if in_sinks:
+                    if "Sources:" in stripped or "Filters:" in stripped or "Streams:" in stripped:
+                        break
+                    m = re.search(r"(\*)?\s*(\d+)\.\s+(.+?)(?:\s+\[vol:.*\])?$", line)
+                    if m:
+                        sinks.append((m.group(2), m.group(3).strip(), bool(m.group(1))))
+            return sinks
+
+        def _is_degraded(sinks: list[tuple[str, str, bool]]) -> bool:
+            if not sinks:
+                return True
+            good = [
+                s for s in sinks
+                if not any(tok in s[1].lower() for tok in ("iec958", "spdif", "dummy", "auto_null"))
+            ]
+            return len(good) == 0
+
+        try:
+            before = _parse_sinks()
+            if only_if_degraded and not _is_degraded(before):
+                return
+            log.info("Refreshing WirePlumber audio outputs (%s; sinks before=%s).", reason, [s[1] for s in before])
+            subprocess.run(
+                ["systemctl", "--user", "restart", "wireplumber.service"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+            time.sleep(1.5)
+            after = _parse_sinks()
+            # If default sink is still IEC958/Dummy while a real Analog/HDMI sink now exists, switch default!
+            default_sink = next((s for s in after if s[2]), None)
+            preferred = next(
+                (s for s in after if "analog" in s[1].lower() and "iec958" not in s[1].lower()),
+                None,
+            ) or next(
+                (s for s in after if not any(tok in s[1].lower() for tok in ("iec958", "spdif", "dummy", "auto_null"))),
+                None,
+            )
+            if preferred and (
+                default_sink is None
+                or any(tok in default_sink[1].lower() for tok in ("iec958", "spdif", "dummy", "auto_null"))
+            ):
+                subprocess.run(
+                    ["wpctl", "set-default", preferred[0]],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+                log.info("Restored default PipeWire audio sink -> %s (%s).", preferred[1], preferred[0])
+        except Exception as exc:
+            log.debug("WirePlumber audio refresh (%s) skipped: %s", reason, exc)
+
+    def _schedule_post_login_audio_check(self, *, reason: str) -> None:
+        if not self._booted_on_gdm or self._wireplumber_postlogin_done.is_set():
+            return
+        self._wireplumber_postlogin_done.set()
+        threading.Thread(
+            target=self._refresh_wireplumber_audio,
+            kwargs={"reason": reason, "only_if_degraded": True},
+            name="geno-wireplumber-postlogin",
+            daemon=True,
+        ).start()
+
     def _ensure_controller_init_started(self, *, reason: str = "startup", delay_seconds: float = 0.0) -> None:
         """Initialize LangChain Agent + Reminders smoothly in the background.
 
@@ -954,9 +1074,21 @@ class GenoBackgroundService:
                 boot_locked = False
 
             if boot_locked:
+                self._booted_on_gdm = True
                 log.info("Booted on GDM: Vosk mic ready first; warming up LangChain/Ollama in 12s (MCP waits for login).")
                 self._emit_log("INFO", "Pre-login mode active — warming up AI models gently after boot")
                 self._ensure_controller_init_started(reason="staged_boot", delay_seconds=12.0)
+
+                def _gdm_audio_check() -> None:
+                    # GDM's WirePlumber auto-suspends ALSA playback after ~5s; re-probe at +8s if Analog was EBUSY
+                    if not self._stop_event.wait(timeout=8.0):
+                        self._refresh_wireplumber_audio(reason="gdm_settled", only_if_degraded=True)
+
+                threading.Thread(
+                    target=_gdm_audio_check,
+                    name="geno-wireplumber-gdm-check",
+                    daemon=True,
+                ).start()
             else:
                 self._desktop_unlocked_event.set()
                 self._ensure_controller_init_started(reason="startup", delay_seconds=0.0)
@@ -1470,6 +1602,7 @@ class GenoBackgroundService:
                         os.environ[ek] = ev
             self._logged_tray_unavailable = False
             self._desktop_unlocked_event.set()
+            self._schedule_post_login_audio_check(reason="desktop_login")
             self._ensure_controller_init_started(reason="desktop_login")
             if self._worker_ready.is_set() and not self._mcp_startup_synced.is_set():
                 self._mcp_startup_synced.set()
@@ -1578,6 +1711,7 @@ class GenoBackgroundService:
                 return
             self._logged_tray_deferred = False
             self._desktop_unlocked_event.set()
+            self._schedule_post_login_audio_check(reason="desktop_session_detected")
             self._ensure_controller_init_started(reason="desktop_session_detected")
             if self._worker_ready.is_set() and not self._mcp_startup_synced.is_set():
                 self._mcp_startup_synced.set()

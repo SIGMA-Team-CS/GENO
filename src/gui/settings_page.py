@@ -2579,11 +2579,11 @@ class GenoSettingsPage(ctk.CTkFrame):
             self.backend.update_setting(k, val)
             if k == "launch_at_startup":
                 self.show_toast(
-                    "Launch at startup enabled — GENO will open when you log in"
+                    "Launch at startup enabled — GENO background service starts on boot (before login)"
                     if val
-                    else "Launch at startup disabled",
+                    else "Launch at startup disabled — won't auto-start on next boot",
                     accent=TEXT_GREEN if val else TEXT_SECONDARY,
-                    duration_ms=2600,
+                    duration_ms=3000,
                 )
 
         sw = ctk.CTkSwitch(

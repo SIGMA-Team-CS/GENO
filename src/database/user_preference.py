@@ -123,7 +123,7 @@ SYSTEM_PREFERENCE_SPECS: dict[str, SystemPreferenceSpec] = {
         key="launch_at_startup",
         kind="bool",
         default=False,
-        description="Auto-start GENO background service on boot/login.",
+        description="Auto-start GENO background service & tray at device boot (including before login).",
     ),
     "plan": SystemPreferenceSpec(
         key="plan",
