@@ -128,6 +128,8 @@ jobs:
           key: geno-runtime-cache-py314-tk86-v1
 
       - name: Fetch portable Python 3.14, Xft Tk 8.6 & AppImage runtime
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           ./venv/bin/python packaging/fetch_runtime_assets.py
 
