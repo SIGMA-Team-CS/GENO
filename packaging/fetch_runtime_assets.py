@@ -58,8 +58,13 @@ def ensure_standalone_python(minor: str = "3.14") -> Path:
 
     api_url = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
     print("Querying latest astral-sh/python-build-standalone release...", flush=True)
+    cmd = ["curl", "-fsSL", "--retry", "4", "-A", "geno-packager/0.1.0"]
+    gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if gh_token:
+        cmd.extend(["-H", f"Authorization: Bearer {gh_token}"])
+    cmd.append(api_url)
     proc = subprocess.run(
-        ["curl", "-fsSL", "--retry", "4", "-A", "geno-packager/0.1.0", api_url],
+        cmd,
         capture_output=True,
         text=True,
         check=True,
