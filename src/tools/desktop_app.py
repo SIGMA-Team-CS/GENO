@@ -68,9 +68,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Optional
 
@@ -78,16 +80,20 @@ import psutil
 
 try:
     from .app_inspector import (
+        _AtspiBridgeFallbackError,
         _load_dogtail_rawinput,
         _load_dogtail_root,
         analyze_app_support,
     )
+    from .atspi_bridge import call_system_atspi
 except ImportError:
     from app_inspector import (  # type: ignore[no-redef]
+        _AtspiBridgeFallbackError,
         _load_dogtail_rawinput,
         _load_dogtail_root,
         analyze_app_support,
     )
+    from atspi_bridge import call_system_atspi  # type: ignore[no-redef]
 
 CLICKABLE_ROLES = {
     "push button", "button", "toggle button", "switch",
@@ -506,6 +512,10 @@ _COMMON_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "الساعة": ("gnome-clocks", "org.gnome.clocks"),
     "camera": ("snapshot", "org.gnome.Snapshot", "cheese"),
     "الكاميرا": ("snapshot", "org.gnome.Snapshot", "cheese"),
+    "app center": ("snap-store", "app center", "gnome-software", "ubuntu software"),
+    "appcenter": ("snap-store", "app center", "gnome-software", "ubuntu software"),
+    "software": ("snap-store", "app center", "gnome-software"),
+    "متجر التطبيقات": ("snap-store", "app center", "gnome-software"),
 }
 
 _DESKTOP_ENTRY_DIRS: tuple[Path, ...] = (
@@ -533,12 +543,37 @@ def _candidate_tokens(app_name: str) -> list[str]:
     return list(dict.fromkeys(t.lower() for t in tokens if t))
 
 
+def _norm_compact(text: str) -> str:
+    return re.sub(r"[^a-z0-9\u0600-\u06ff]+", "", (text or "").strip().lower())
+
+
+def _fuzzy_score(query: str, candidate: str) -> float:
+    q = (query or "").strip().lower()
+    c = (candidate or "").strip().lower()
+    if not q or not c:
+        return 0.0
+    qc = _norm_compact(q)
+    cc = _norm_compact(c)
+    if q == c or (qc and qc == cc):
+        return 1.0
+    if len(qc) >= 3 and (qc in cc or cc in qc):
+        return 0.90
+    if len(q) >= 3 and (q in c or c in q):
+        return 0.88
+    return SequenceMatcher(None, qc or q, cc or c).ratio()
+
+
 def _find_desktop_entry(app_name: str) -> Optional[Path]:
-    """Find a visible launchable `.desktop` file by filename stem or `Name=` field (skipping `NoDisplay=true` & `url-handler`)."""
+    """Find the best launchable `.desktop` file using exact, space-insensitive, and fuzzy matching.
+
+    Works even with typos, missing spaces (e.g. `Appcenter` -> `App Center` / `snap-store`),
+    or partial app names across Native, Snap, and Flatpak `.desktop` files!
+    """
     tokens = _candidate_tokens(app_name)
     if not tokens:
         return None
-    partial_hit: Optional[Path] = None
+    best_file: Optional[Path] = None
+    best_score = 0.0
     for d in _DESKTOP_ENTRY_DIRS:
         if not d.is_dir():
             continue
@@ -551,30 +586,68 @@ def _find_desktop_entry(app_name: str) -> Optional[Path]:
             if "url-handler" in stem or stem.endswith("-handler"):
                 continue
             try:
-                head = desktop_file.read_text(encoding="utf-8", errors="ignore")[:1600]
+                head = desktop_file.read_text(encoding="utf-8", errors="ignore")[:2400]
             except OSError:
                 continue
             head_low = head.lower()
             if "nodisplay=true" in head_low or "hidden=true" in head_low:
                 continue
-            if stem in tokens or f"{stem}.desktop" in tokens:
-                return desktop_file
-            if partial_hit is None and any(len(t) >= 3 and t in stem for t in tokens):
-                partial_hit = desktop_file
-                continue
+
+            name_val = ""
+            generic_val = ""
+            exec_bin = ""
+            keywords_vals: list[str] = []
             for line in head.splitlines():
-                if line.startswith("Name=") or line.startswith("GenericName="):
-                    val = line.split("=", 1)[1].strip().lower()
-                    if val in tokens:
-                        return desktop_file
-                    if partial_hit is None and any(len(t) >= 3 and t in val for t in tokens):
-                        partial_hit = desktop_file
-                    break
-    return partial_hit
+                if line.startswith("Name=") and not name_val:
+                    name_val = line.split("=", 1)[1].strip()
+                elif line.startswith("GenericName=") and not generic_val:
+                    generic_val = line.split("=", 1)[1].strip()
+                elif line.startswith("Exec=") and not exec_bin:
+                    raw_exec = line.split("=", 1)[1].strip()
+                    if raw_exec:
+                        try:
+                            exec_bin = Path(shlex.split(raw_exec)[0]).name
+                        except Exception:
+                            exec_bin = Path(raw_exec.split()[0]).name
+                elif line.startswith("Keywords="):
+                    keywords_vals = [kw.strip().lower() for kw in line.split("=", 1)[1].split(";") if kw.strip()]
+
+            candidates = [stem, name_val, generic_val, exec_bin]
+            score = 0.0
+            for tok in tokens:
+                for cand in candidates:
+                    if not cand:
+                        continue
+                    s = _fuzzy_score(tok, cand)
+                    if s > score:
+                        score = s
+                if score < 0.75 and keywords_vals and any(tok == kw or _norm_compact(tok) == _norm_compact(kw) for kw in keywords_vals):
+                    score = max(score, 0.74)
+
+            if score >= 1.0:
+                return desktop_file
+            if score > best_score:
+                best_score = score
+                best_file = desktop_file
+
+    return best_file if best_score >= 0.72 else None
+
+
+def _parse_desktop_exec(desktop_file: Path) -> list[str]:
+    """Parse the `Exec=` command from a `.desktop` file, stripping freedesktop `%` placeholders."""
+    try:
+        for line in desktop_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("Exec="):
+                raw_exec = line.split("=", 1)[1].strip()
+                parts = [p for p in shlex.split(raw_exec) if not re.fullmatch(r"%[fFuUdDnNickvm]", p)]
+                return parts
+    except Exception:
+        pass
+    return []
 
 
 def _launch_app_direct(app_name: str) -> Optional[str]:
-    """Launch any installed Linux app via `.desktop` (`gtk-launch`) or binary (`PATH`)."""
+    """Launch any installed Linux app via binary (`PATH`), `.desktop` (`gtk-launch`), or direct `Exec=`."""
     tokens = _candidate_tokens(app_name)
     if not tokens:
         return None
@@ -598,22 +671,39 @@ def _launch_app_direct(app_name: str) -> Optional[str]:
             except Exception:
                 continue
 
-    # 2. Try `.desktop` entry via `gtk-launch` (supports Native, Snap & Flatpak apps!)
+    # 2. Try fuzzy-matched `.desktop` entry via `gtk-launch`, then direct `Exec=` fallback
     desktop = _find_desktop_entry(app_name)
-    if desktop is not None and shutil.which("gtk-launch"):
-        try:
-            subprocess.Popen(
-                ["gtk-launch", desktop.name],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-            )
-            time.sleep(0.5)
-            return f"Opened '{app_name}' via {desktop.name}."
-        except Exception:
-            pass
+    if desktop is not None:
+        if shutil.which("gtk-launch"):
+            try:
+                res = subprocess.run(
+                    ["gtk-launch", desktop.name],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    time.sleep(0.5)
+                    return f"Opened '{app_name}' via {desktop.name}."
+            except Exception:
+                pass
+        exec_cmd = _parse_desktop_exec(desktop)
+        if exec_cmd:
+            try:
+                subprocess.Popen(
+                    exec_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+                time.sleep(0.5)
+                return f"Opened '{app_name}' via {desktop.name}."
+            except Exception:
+                pass
 
     return None
 
@@ -958,14 +1048,92 @@ def _focus_app_window(app_name: str) -> str:
 
 
 def _list_running_gui_apps() -> str:
-    """List currently running applications visible to AT-SPI2."""
-    root = _load_dogtail_root()
-    atspi_apps = list(
-        dict.fromkeys(_safe_str(a, "name") for a in root.applications() if _safe_str(a, "name"))
-    )
+    """List currently running applications visible to AT-SPI2 (with host `/usr/bin/python3` bridge fallback)."""
+    try:
+        root = _load_dogtail_root()
+        atspi_apps = list(
+            dict.fromkeys(_safe_str(a, "name") for a in root.applications() if _safe_str(a, "name"))
+        )
+    except _AtspiBridgeFallbackError as exc:
+        br = call_system_atspi({"op": "list_apps"}, timeout=8.0)
+        if not br.get("ok"):
+            raise RuntimeError(
+                f"AT-SPI2 accessibility bridge unavailable ({br.get('error') or exc}). "
+                "Install python3-pyatspi and python3-gi (or click 'Install Tools' in GENO Settings)."
+            ) from exc
+        atspi_apps = list(
+            dict.fromkeys(str(a.get("name") or "").strip() for a in (br.get("apps") or []) if str(a.get("name") or "").strip())
+        )
     if atspi_apps:
         return "Visible Desktop Applications (AT-SPI2):\n" + "\n".join(f"- {a}" for a in atspi_apps)
     return "No applications are currently visible to AT-SPI2."
+
+
+def _run_via_system_atspi_bridge(
+    app_name: str,
+    action: str,
+    element_name: str,
+    text_data: str,
+    steps: Optional[list[dict[str, Any]] | str],
+    delay: float,
+    stop_on_error: bool,
+    max_elements: int,
+) -> str:
+    """Fallback executor using host `/usr/bin/python3` + system `pyatspi` inside `.deb` / `AppImage`."""
+    if action == "press_key":
+        if not text_data:
+            return "Error: 'text_data' is required for 'press_key'."
+        _focus_or_open_app(app_name, allow_launch=True)
+        combo = (
+            text_data.replace("<Control>", "ctrl+")
+            .replace("<Alt>", "alt+")
+            .replace("<Shift>", "shift+")
+            .replace("<Super>", "super+")
+            .replace("Return", "enter")
+            .replace("Escape", "escape")
+            .lower()
+        )
+        if _send_wayland_hotkey(combo):
+            return f"Successfully pressed shortcut: {text_data}"
+        return f"Error: Could not send shortcut '{text_data}'."
+
+    if action == "sequence":
+        parsed_steps = steps
+        if isinstance(parsed_steps, str):
+            try:
+                parsed_steps = json.loads(parsed_steps)
+            except json.JSONDecodeError as exc:
+                return f"Error: Invalid JSON for 'steps': {exc}"
+        if not isinstance(parsed_steps, list) or not parsed_steps:
+            return "Error: 'steps' must be a non-empty list of step dicts for 'sequence'."
+        payload: dict[str, Any] = {
+            "op": "sequence",
+            "app_name": app_name,
+            "steps": parsed_steps,
+            "delay": delay,
+            "stop_on_error": stop_on_error,
+            "max_elements": max_elements,
+        }
+    else:
+        payload = {
+            "op": "explore" if action == "explore" else "action",
+            "app_name": app_name,
+            "action": action,
+            "element_name": element_name,
+            "text_data": text_data,
+            "max_elements": max_elements,
+        }
+
+    br = call_system_atspi(payload, timeout=15.0)
+    if not br.get("ok") and "not visible in at-spi2" in str(br.get("error") or "").lower():
+        # Auto-launch app once and retry via system AT-SPI2 bridge!
+        launched = _launch_app_direct(app_name)
+        if launched:
+            time.sleep(1.5)
+            br = call_system_atspi(payload, timeout=15.0)
+    if br.get("ok"):
+        return str(br.get("message") or "Done.")
+    return f"Error: {br.get('error') or br.get('message') or 'AT-SPI2 bridge failed.'}"
 
 
 def linux_app_controller(
@@ -1004,7 +1172,7 @@ def linux_app_controller(
         if action in {"focus", "switch", "activate"}:
             return _focus_or_open_app(app_name, allow_launch=True)
 
-        # OPEN / LAUNCH: GNOME Settings shortcut -> smart focus-if-running (never duplicates!) -> launch once -> AT-SPI2 fallback
+        # OPEN / LAUNCH: GNOME Settings shortcut -> smart focus-if-running (never duplicates!) -> fuzzy launch
         if action in {"open", "launch"}:
             if not (app_name or "").strip():
                 return "Error: 'app_name' is required for 'open'."
@@ -1014,9 +1182,23 @@ def linux_app_controller(
             smart_msg = _focus_or_open_app(app_name, allow_launch=True)
             if not smart_msg.startswith("Error:"):
                 return smart_msg
+            return smart_msg
 
-        # Connect ONCE (auto-launch via analyze_app_support if closed)
-        app, launch_err = _get_or_launch_app(app_name)
+        # Connect ONCE (auto-launch via analyze_app_support if closed; fall back to host `/usr/bin/python3`
+        # AT-SPI2 bridge automatically inside bundled `.deb` / `AppImage` runtimes!)
+        try:
+            app, launch_err = _get_or_launch_app(app_name)
+        except _AtspiBridgeFallbackError:
+            return _run_via_system_atspi_bridge(
+                app_name=app_name,
+                action=action,
+                element_name=element_name,
+                text_data=text_data,
+                steps=steps,
+                delay=delay,
+                stop_on_error=stop_on_error,
+                max_elements=max_elements,
+            )
         if not app:
             return f"Error: Could not open or connect to '{app_name}'. {launch_err}"
 

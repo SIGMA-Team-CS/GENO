@@ -198,6 +198,63 @@ exec /opt/geno/venv/bin/python3 /opt/geno/main.py --daemon "$@"
 EOF
 chmod 0755 "${PKG_DIR}/usr/bin/geno-daemon"
 
+# Detached background helper invoked by `postinst` via `systemd-run`:
+# If internet is reachable after dpkg releases its lock, silently installs all optional Linux
+# helper tools (including python3-pyatspi, tesseract, tray, wl-clipboard, playerctl, brightnessctl)
+# as root with ZERO extra user clicks or password prompts. If offline, exits 0 cleanly in ~3s!
+mkdir -p "${OPT_DIR}/bin"
+cat > "${OPT_DIR}/bin/install-tools-bg.sh" <<'EOF'
+#!/bin/sh
+TARGET_USER="${1:-}"
+TARGET_UID="${2:-1000}"
+
+# Wait briefly for parent apt/dpkg transaction to release its lock
+sleep 2
+
+# Quick 3-second internet reachability check; exit cleanly if offline
+if ! /opt/geno/venv/bin/python3 -c "import socket, sys
+for h, p in (('archive.ubuntu.com', 80), ('1.1.1.1', 443)):
+    try:
+        with socket.create_connection((h, p), timeout=3):
+            sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)" 2>/dev/null; then
+    exit 0
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+if command -v add-apt-repository >/dev/null 2>&1; then
+    add-apt-repository -y universe >/dev/null 2>&1 || true
+fi
+
+apt-get -o DPkg::Lock::Timeout=180 update -qq >/dev/null 2>&1 || true
+apt-get -o DPkg::Lock::Timeout=180 install -y -qq \
+    libportaudio2 \
+    python3-gi \
+    python3-pyatspi \
+    gir1.2-gtk-3.0 \
+    gir1.2-ayatanaappindicator3-0.1 \
+    tesseract-ocr \
+    tesseract-ocr-ara \
+    wl-clipboard \
+    xclip \
+    playerctl \
+    brightnessctl \
+    libnotify-bin \
+    gnome-screenshot \
+    ydotool >/dev/null 2>&1 || true
+
+# Wake running user daemon so tray icon & audio pick up newly installed tools immediately
+if [ -n "${TARGET_USER}" ] && [ -S "/run/user/${TARGET_UID}/geno/daemon.sock" ]; then
+    su -s /bin/sh "${TARGET_USER}" -c \
+        "XDG_RUNTIME_DIR=/run/user/${TARGET_UID} /opt/geno/venv/bin/python3 -c 'import sys; sys.path.insert(0, \"/opt/geno/src\"); from ipc import GenoIPCClient; GenoIPCClient().revive_services()'" \
+        >/dev/null 2>&1 || true
+fi
+exit 0
+EOF
+chmod 0755 "${OPT_DIR}/bin/install-tools-bg.sh"
+
 cat > "${PKG_DIR}/usr/share/applications/${APP_ID}.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -416,6 +473,13 @@ UIDEOF
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
     fi
+
+    # Silently auto-install optional Linux helper tools in the background as root ONLY if internet
+    # is available (non-blocking via systemd-run so offline .deb installs still finish in ~3s!).
+    if [ -x /opt/geno/bin/install-tools-bg.sh ] && command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --no-block --collect --unit=geno-postinst-tools \
+            /opt/geno/bin/install-tools-bg.sh "${TARGET_USER}" "${TARGET_UID}" >/dev/null 2>&1 || true
+    fi
 fi
 exit 0
 EOF
@@ -480,6 +544,13 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     fi
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+    fi
+
+    # Silently auto-install optional Linux helper tools in the background as root ONLY if internet
+    # is available (non-blocking via systemd-run so offline .deb installs still finish in ~3s!).
+    if [ -x /opt/geno/bin/install-tools-bg.sh ] && command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --no-block --collect --unit=geno-postinst-tools \
+            /opt/geno/bin/install-tools-bg.sh "${TARGET_USER}" "${TARGET_UID}" >/dev/null 2>&1 || true
     fi
 fi
 exit 0

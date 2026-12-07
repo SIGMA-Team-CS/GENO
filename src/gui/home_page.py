@@ -1283,6 +1283,7 @@ header_right_box = ctk.CTkFrame(header, fg_color="transparent")
 header_right_box.place(relx=1.0, rely=0.45, x=-25, anchor="e")
 
 _header_deps_installing: bool = False
+_header_deps_auto_triggered: bool = False
 _header_missing_deps: list = []
 
 
@@ -1321,27 +1322,48 @@ def _sync_header_deps_button(missing_list=None) -> None:
 def _refresh_header_deps_async() -> None:
     """Check missing Linux helper packages off the Tk main thread."""
     def _worker() -> None:
+        bg_running = False
+        online = False
         try:
-            from system_deps import get_system_deps_status
+            from system_deps import (
+                get_system_deps_status,
+                has_internet_connection,
+                is_bg_tools_install_running,
+            )
 
+            bg_running = is_bg_tools_install_running()
             st = get_system_deps_status()
             missing = list(st.get("missing") or [])
+            if missing and not bg_running and not _header_deps_auto_triggered:
+                online = has_internet_connection(timeout=2.5)
         except Exception:
             missing = []
-        _gui_event_queue.put({"event": "sys_deps_status", "missing": missing})
+        _gui_event_queue.put(
+            {
+                "event": "sys_deps_status",
+                "missing": missing,
+                "bg_running": bg_running,
+                "online": online,
+            }
+        )
 
     threading.Thread(target=_worker, name="geno-header-deps-check", daemon=True).start()
 
 
-def _install_missing_deps_from_header() -> None:
-    """One-click `pkexec` installer triggered directly from the top header."""
-    global _header_deps_installing
+def _install_missing_deps_from_header(*, auto: bool = False) -> None:
+    """One-click or automatic `pkexec` installer triggered directly from the top header."""
+    global _header_deps_installing, _header_deps_auto_triggered
     if _header_deps_installing:
         return
     _header_deps_installing = True
+    _header_deps_auto_triggered = True
     _sync_header_deps_button()
     _show_global_alert_toast(
-        "Installing missing Linux tools (enter password if prompted)...",
+        (
+            "Installing missing Linux tools automatically (enter password if prompted)..."
+            if auto
+            else "Installing missing Linux tools (enter password if prompted)..."
+        ),
         level="warning",
         duration_ms=6500,
     )
@@ -1830,11 +1852,35 @@ def _apply_daemon_event(event: dict) -> None:
         return
 
     if evt_type == "sys_deps_status":
-        _sync_header_deps_button(event.get("missing") or [])
+        global _header_deps_installing, _header_deps_auto_triggered
+        missing = list(event.get("missing") or [])
+        bg_running = bool(event.get("bg_running"))
+        online = bool(event.get("online"))
+        if bg_running:
+            _header_deps_installing = True
+            _sync_header_deps_button(missing)
+            try:
+                app.after(5000, _refresh_header_deps_async)
+            except Exception:
+                pass
+            return
+        if _header_deps_installing and not missing:
+            _header_deps_installing = False
+            _sync_header_deps_button([])
+            _show_global_alert_toast("All Linux helper tools are installed and ready!", level="info", duration_ms=4000)
+            return
+        if _header_deps_installing:
+            _header_deps_installing = False
+        _sync_header_deps_button(missing)
+        if missing and online and not _header_deps_auto_triggered:
+            _header_deps_auto_triggered = True
+            try:
+                app.after(600, lambda: _install_missing_deps_from_header(auto=True))
+            except Exception:
+                pass
         return
 
     if evt_type == "sys_deps_install_done":
-        global _header_deps_installing
         _header_deps_installing = False
         _sync_header_deps_button(event.get("missing") or [])
         if "settings" in pages and hasattr(pages["settings"], "_render_system_deps_row"):

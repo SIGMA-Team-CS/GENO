@@ -34,16 +34,27 @@ def _prepare_atspi_environment() -> None:
             sys.path.append("/usr/lib/python3/dist-packages")
 
 
+class _AtspiBridgeFallbackError(RuntimeError):
+    """Raised when `dogtail` is installed (e.g. `.deb`/`AppImage`) but in-process `gi`/`pyatspi`
+    cannot load in the bundled Python ABI — signals callers to use host `/usr/bin/python3` AT-SPI2 bridge.
+    """
+
+
 def _load_dogtail_root() -> Any:
     """Lazily load Dogtail's AT-SPI2 `root` object without auto-initializing `PonytailHelper` at import time."""
     _prepare_atspi_environment()
     try:
         import dogtail.ponytail_helper as _ph_mod  # type: ignore[import-untyped]
     except ImportError as exc:
-        raise RuntimeError(
-            "GUI automation requires optional dependency 'dogtail' (and system PyGObject / AT-SPI2). "
-            "Install it with: pip install 'geno[gui]' (or pip install dogtail) and "
-            "sudo apt install python3-pyatspi python3-gi"
+        missing_mod = (getattr(exc, "name", None) or "").strip()
+        if missing_mod == "dogtail" or missing_mod.startswith("dogtail.") or "No module named 'dogtail'" in str(exc):
+            raise RuntimeError(
+                "GUI automation requires optional dependency 'dogtail' (and system PyGObject / AT-SPI2). "
+                "Install it with: pip install 'geno[gui]' (or pip install dogtail) and "
+                "sudo apt install python3-pyatspi python3-gi"
+            ) from exc
+        raise _AtspiBridgeFallbackError(
+            f"In-process PyGObject/AT-SPI2 unavailable ({exc}); use system Python AT-SPI2 bridge."
         ) from exc
 
     # Prevent Dogtail from eagerly instantiating PonytailHelper() (and sleeping/connecting to DBus)
@@ -60,8 +71,8 @@ def _load_dogtail_root() -> Any:
     try:
         from dogtail.tree import root  # type: ignore[import-untyped]
     except Exception as exc:
-        raise RuntimeError(
-            f"AT-SPI2 accessibility tree is unavailable ({exc}). "
+        raise _AtspiBridgeFallbackError(
+            f"AT-SPI2 accessibility tree is unavailable in-process ({exc}). "
             "Ensure an active desktop session and AT-SPI2 bus are running."
         ) from exc
     return root
@@ -198,7 +209,8 @@ def analyze_app_support(app_name: str) -> str:
     launched_native_process = None
     atspi_unavailable_reason = ""
 
-    # 1. Check AT-SPI2 (lazily loads dogtail only when analyze_app_support is called)
+    # 1. Check AT-SPI2 (lazily loads dogtail only when analyze_app_support is called;
+    #    falls back to host `/usr/bin/python3` AT-SPI2 bridge inside `.deb`/`AppImage`!)
     root = None
     try:
         root = _load_dogtail_root()
@@ -208,6 +220,24 @@ def analyze_app_support(app_name: str) -> str:
                 supports_atspi = True
                 detected_atspi_name = atspi_name
                 break
+    except _AtspiBridgeFallbackError as exc:
+        try:
+            try:
+                from .atspi_bridge import call_system_atspi, _fuzzy_name_score
+            except ImportError:
+                from atspi_bridge import call_system_atspi, _fuzzy_name_score  # type: ignore[no-redef]
+            br = call_system_atspi({"op": "list_apps"}, timeout=6.0)
+            if br.get("ok"):
+                for entry in br.get("apps") or []:
+                    aname = str(entry.get("name") or "").strip()
+                    if aname and _fuzzy_name_score(app_name_lower, aname) >= 0.72:
+                        supports_atspi = True
+                        detected_atspi_name = aname
+                        break
+            else:
+                atspi_unavailable_reason = str(br.get("error") or exc)
+        except Exception:
+            atspi_unavailable_reason = str(exc)
     except RuntimeError as exc:
         atspi_unavailable_reason = str(exc)
     except Exception:
