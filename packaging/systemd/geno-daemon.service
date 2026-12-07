@@ -1,14 +1,16 @@
 [Unit]
-Description=GENO Background Services (Voice Listener, AI Agent & IPC)
-After=graphical-session.target pipewire.service pulseaudio.service
-PartOf=graphical-session.target
+Description=GENO Background Voice & AI Agent Service
+After=pipewire.service wireplumber.service pipewire-pulse.service pulseaudio.service
+Wants=pipewire.service wireplumber.service pipewire-pulse.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/geno-daemon
-Restart=on-failure
-RestartSec=3
+WorkingDirectory=/opt/geno
 Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/geno-daemon
+Restart=on-failure
+RestartSec=4
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target

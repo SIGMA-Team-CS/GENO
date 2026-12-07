@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
 import logging
 import os
 import queue
@@ -108,7 +109,9 @@ class GenoBackgroundService:
         self._audio_retry_wake = threading.Event()
         self._logged_tray_unavailable: bool = False
         self._cleaned_up: bool = False
+        self._db_ready = threading.Event()
         self._worker_ready = threading.Event()
+        self._tray_lock = threading.Lock()
         self._listening_enabled = threading.Event()
         self._listening_enabled.set()
         self._busy_event = threading.Event()  # set while agent is reasoning/speaking
@@ -851,6 +854,9 @@ class GenoBackgroundService:
                 DatabaseManager.connect()
             self._load_preferences_from_db()
             self._emit_log("OK", "SQLite database & preferences connected")
+            # Wake audio listener IMMEDIATELY (~0.06s!) so pre-login GDM voice unlock works right away
+            # without waiting 15-70s for heavy LangChain / Ollama initialization!
+            self._db_ready.set()
 
             def _bg_sync_backend_url() -> None:
                 try:
@@ -873,27 +879,41 @@ class GenoBackgroundService:
                 daemon=True,
             ).start()
 
-            self._controller = self._init_controller()
-            self._emit_log("OK", f"AI Agent ready ({self._active_provider_name} · {self._active_llm_config.model})")
+            def _bg_init_controller() -> None:
+                try:
+                    ctrl = self._init_controller()
+                    with self._controller_lock:
+                        self._controller = ctrl
+                    self._emit_log("OK", f"AI Agent ready ({self._active_provider_name} · {self._active_llm_config.model})")
+                    threading.Thread(
+                        target=self._sync_mcp_servers,
+                        kwargs={"reason": "startup"},
+                        name="geno-mcp-startup-sync",
+                        daemon=True,
+                    ).start()
+                    start_reminder_watcher(
+                        on_due=self._on_reminders_due,
+                        is_busy=self._is_busy_for_reminder,
+                        post_busy_delay=3.0,
+                        startup_delay=3.5,
+                    )
+                except Exception as exc:
+                    log.exception("Failed to initialize AI Agent controller")
+                    self._emit_log("ERR", f"Agent initialization failed: {exc}")
+                finally:
+                    self._worker_ready.set()
+
             threading.Thread(
-                target=self._sync_mcp_servers,
-                kwargs={"reason": "startup"},
-                name="geno-mcp-startup-sync",
+                target=_bg_init_controller,
+                name="geno-agent-init",
                 daemon=True,
             ).start()
-            start_reminder_watcher(
-                on_due=self._on_reminders_due,
-                is_busy=self._is_busy_for_reminder,
-                post_busy_delay=3.0,
-                startup_delay=3.5,
-            )
         except Exception as exc:
             log.exception("Failed to initialize AI Agent worker")
             self._emit_log("ERR", f"Agent initialization failed: {exc}")
+            self._db_ready.set()
             self._worker_ready.set()
             return
-
-        self._worker_ready.set()
 
         while not self._stop_event.is_set():
             try:
@@ -1038,11 +1058,17 @@ class GenoBackgroundService:
                         self._current_user_text = clean
                         print(f"\n[You] {clean}", flush=True)
                         self._emit_log("HEARD", clean)
-                        self._emit_log("INFO", f"Thinking ({self._active_provider_name} · {self._active_llm_config.model})...")
                         self._broadcast({"event": "transcript", "text": clean})
                         self._start_pending_history_entry(clean)
+                        if not self._worker_ready.is_set():
+                            self._emit_log("INFO", "Finishing AI Agent startup...")
+                            self._worker_ready.wait(timeout=45.0)
                         with self._controller_lock:
                             ctrl = self._controller
+                        if ctrl is None:
+                            self._emit_log("ERR", "AI Agent is not initialized yet")
+                            continue
+                        self._emit_log("INFO", f"Thinking ({self._active_provider_name} · {self._active_llm_config.model})...")
                         ctrl.handle_text(clean)
                     else:
                         self._emit_log("INFO", "No speech recognized in audio clip")
@@ -1054,11 +1080,17 @@ class GenoBackgroundService:
                         self._set_status("reasoning")
                         print(f"\n[You] {text}", flush=True)
                         self._emit_log("HEARD", text)
-                        self._emit_log("INFO", f"Thinking ({self._active_provider_name} · {self._active_llm_config.model})...")
                         self._broadcast({"event": "transcript", "text": text})
                         self._start_pending_history_entry(text)
+                        if not self._worker_ready.is_set():
+                            self._emit_log("INFO", "Finishing AI Agent startup...")
+                            self._worker_ready.wait(timeout=45.0)
                         with self._controller_lock:
                             ctrl = self._controller
+                        if ctrl is None:
+                            self._emit_log("ERR", "AI Agent is not initialized yet")
+                            continue
+                        self._emit_log("INFO", f"Thinking ({self._active_provider_name} · {self._active_llm_config.model})...")
                         ctrl.handle_text(text)
 
                 elif job_type == "reminder":
@@ -1164,8 +1196,8 @@ class GenoBackgroundService:
 
     def _audio_listener_loop(self) -> None:
         log.info("Audio listener thread started.")
-        # Wait briefly until worker & DB are ready so first voice command never races.
-        self._worker_ready.wait(timeout=15.0)
+        # Wait only for DB + preferences (~0.06s) so pre-login GDM wake-word detection starts IMMEDIATELY!
+        self._db_ready.wait(timeout=4.0)
         if self._stop_event.is_set():
             return
 
@@ -1366,6 +1398,20 @@ class GenoBackgroundService:
             return self._handle_mcp_ipc(cmd, request)
 
         if cmd == "revive_services":
+            desktop_env = request.get("desktop_env")
+            if isinstance(desktop_env, dict):
+                for ek in (
+                    "DISPLAY",
+                    "WAYLAND_DISPLAY",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "XDG_RUNTIME_DIR",
+                    "XDG_CURRENT_DESKTOP",
+                    "XDG_SESSION_TYPE",
+                    "XAUTHORITY",
+                ):
+                    ev = str(desktop_env.get(ek) or "").strip()
+                    if ev:
+                        os.environ[ek] = ev
             self._logged_tray_unavailable = False
             if self.enable_tray:
                 self._start_tray_indicator()
@@ -1425,97 +1471,104 @@ class GenoBackgroundService:
     def _start_tray_indicator(self) -> None:
         if not self.enable_tray:
             return
-        if self._tray_proc is not None and self._tray_proc.poll() is None:
-            return
-        tray_script = SRC_ROOT / "gui" / "tray.py"
-        if not tray_script.is_file():
-            return
+        with self._tray_lock:
+            if self._tray_proc is not None and self._tray_proc.poll() is None:
+                return
+            tray_script = SRC_ROOT / "gui" / "tray.py"
+            if not tray_script.is_file():
+                return
 
-        # Build a clean desktop environment for system /usr/bin/python3 (so bundled .deb / AppImage
-        # PYTHONHOME or LD_LIBRARY_PATH never crashes system PyGObject/AppIndicator3, and boot-started
-        # daemons still discover the active Wayland/X11/D-Bus desktop session).
-        tray_env = os.environ.copy()
-        uid = getattr(os, "getuid", lambda: 1000)()
-        rt_dir = tray_env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
-        if os.path.isdir(rt_dir):
-            tray_env.setdefault("XDG_RUNTIME_DIR", rt_dir)
-            bus_sock = os.path.join(rt_dir, "bus")
-            if os.path.exists(bus_sock):
-                tray_env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_sock}")
-            if not tray_env.get("WAYLAND_DISPLAY"):
-                for cand in ("wayland-0", "wayland-1"):
-                    if os.path.exists(os.path.join(rt_dir, cand)):
-                        tray_env["WAYLAND_DISPLAY"] = cand
-                        break
-        if not tray_env.get("DISPLAY"):
-            if os.path.exists("/tmp/.X11-unix/X0"):
-                tray_env["DISPLAY"] = ":0"
-            elif os.path.exists("/tmp/.X11-unix/X1"):
-                tray_env["DISPLAY"] = ":1"
+            # Build a clean desktop environment for system /usr/bin/python3 (so bundled .deb / AppImage
+            # PYTHONHOME or LD_LIBRARY_PATH never crashes system PyGObject/AppIndicator3, and boot-started
+            # daemons still discover the active Wayland/X11/D-Bus desktop session).
+            tray_env = os.environ.copy()
+            uid = getattr(os, "getuid", lambda: 1000)()
+            rt_dir = tray_env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+            if os.path.isdir(rt_dir):
+                tray_env.setdefault("XDG_RUNTIME_DIR", rt_dir)
+                bus_sock = os.path.join(rt_dir, "bus")
+                if os.path.exists(bus_sock):
+                    tray_env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_sock}")
+                if not tray_env.get("WAYLAND_DISPLAY"):
+                    for cand in ("wayland-0", "wayland-1"):
+                        if os.path.exists(os.path.join(rt_dir, cand)):
+                            tray_env["WAYLAND_DISPLAY"] = cand
+                            break
+            if not tray_env.get("DISPLAY"):
+                for x_idx, x_sock in ((":0", "/tmp/.X11-unix/X0"), (":1", "/tmp/.X11-unix/X1")):
+                    if os.path.exists(x_sock):
+                        try:
+                            # Ignore GDM's X11 socket at boot (owned by gdm, not our desktop UID)
+                            if os.stat(x_sock).st_uid == uid:
+                                tray_env["DISPLAY"] = x_idx
+                                break
+                        except OSError:
+                            pass
 
-        if not (tray_env.get("DISPLAY") or tray_env.get("WAYLAND_DISPLAY")):
-            log.info("Deferring tray indicator until a graphical session is available.")
-            return
+            if not (tray_env.get("DISPLAY") or tray_env.get("WAYLAND_DISPLAY")):
+                log.info("Deferring tray indicator until a graphical session is available.")
+                return
 
-        # Prefer system python3 (which ships PyGObject + AppIndicator3 on Ubuntu/GNOME),
-        # falling back to sys.executable if /usr/bin/python3 is unavailable.
-        use_sys_python = os.path.isfile("/usr/bin/python3")
-        tray_python = "/usr/bin/python3" if use_sys_python else sys.executable
-        if use_sys_python:
-            for k in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH", "TCL_LIBRARY", "TK_LIBRARY", "VIRTUAL_ENV"):
-                tray_env.pop(k, None)
+            # Prefer system python3 (which ships PyGObject + AppIndicator3 on Ubuntu/GNOME),
+            # falling back to sys.executable if /usr/bin/python3 is unavailable.
+            use_sys_python = os.path.isfile("/usr/bin/python3")
+            tray_python = "/usr/bin/python3" if use_sys_python else sys.executable
+            if use_sys_python:
+                for k in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH", "TCL_LIBRARY", "TK_LIBRARY", "VIRTUAL_ENV"):
+                    tray_env.pop(k, None)
 
-        icon_path = get_app_icon_path()
-        main_script = PROJECT_ROOT / "main.py"
+            icon_path = get_app_icon_path()
+            main_script = PROJECT_ROOT / "main.py"
 
-        cmd = [
-            tray_python,
-            str(tray_script),
-            "--socket",
-            str(self.socket_path),
-            "--icon",
-            str(icon_path),
-            "--app-python",
-            sys.executable,
-            "--main-script",
-            str(main_script) if main_script.is_file() else "",
-            "--src-root",
-            str(SRC_ROOT),
-            "--daemon-pid",
-            str(os.getpid()),
-        ]
-        tray_log_fh = None
-        try:
-            tray_log_path = get_cache_dir(create=True) / "tray.log"
-            tray_log_fh = open(tray_log_path, "ab")
-        except OSError:
+            cmd = [
+                tray_python,
+                str(tray_script),
+                "--socket",
+                str(self.socket_path),
+                "--icon",
+                str(icon_path),
+                "--app-python",
+                sys.executable,
+                "--main-script",
+                str(main_script) if main_script.is_file() else "",
+                "--src-root",
+                str(SRC_ROOT),
+                "--daemon-pid",
+                str(os.getpid()),
+            ]
             tray_log_fh = None
+            try:
+                tray_log_path = get_cache_dir(create=True) / "tray.log"
+                tray_log_fh = open(tray_log_path, "ab")
+            except OSError:
+                tray_log_fh = None
 
-        try:
-            # NOTE: Never use `preexec_fn` with `ctypes` in a multi-threaded process (fork-unsafe!).
-            # `tray.py` sets `PR_SET_PDEATHSIG` safely inside its own `main()` after `exec()`.
-            self._tray_proc = subprocess.Popen(
-                cmd,
-                env=tray_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=tray_log_fh if tray_log_fh is not None else subprocess.DEVNULL,
-                close_fds=True,
-            )
-            log.info("Ubuntu top bar tray indicator started (PID=%d).", self._tray_proc.pid)
-        except OSError as exc:
-            log.warning("Could not start system tray indicator: %s", exc)
-            self._tray_proc = None
-        finally:
-            if tray_log_fh is not None:
-                try:
-                    tray_log_fh.close()
-                except OSError:
-                    pass
+            try:
+                # NOTE: Never use `preexec_fn` with `ctypes` in a multi-threaded process (fork-unsafe!).
+                # `tray.py` sets `PR_SET_PDEATHSIG` safely inside its own `main()` after `exec()`.
+                self._tray_proc = subprocess.Popen(
+                    cmd,
+                    env=tray_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=tray_log_fh if tray_log_fh is not None else subprocess.DEVNULL,
+                    close_fds=True,
+                )
+                log.info("Ubuntu top bar tray indicator started (PID=%d).", self._tray_proc.pid)
+            except OSError as exc:
+                log.warning("Could not start system tray indicator: %s", exc)
+                self._tray_proc = None
+            finally:
+                if tray_log_fh is not None:
+                    try:
+                        tray_log_fh.close()
+                    except OSError:
+                        pass
 
     def _stop_tray_indicator(self) -> None:
-        proc = self._tray_proc
-        self._tray_proc = None
+        with self._tray_lock:
+            proc = self._tray_proc
+            self._tray_proc = None
         if proc is None:
             return
         try:
@@ -1669,9 +1722,10 @@ class GenoBackgroundService:
 
 def _configure_daemon_logging(level: str, *, log_file: Optional[Path] = None) -> None:
     setup_logging(level)
-    # Only attach a FileHandler when stderr is an interactive terminal; when launched
-    # detached by app.py, stderr is already redirected to daemon.log (avoids duplicate lines).
-    if log_file is not None and sys.stderr.isatty():
+    # Attach a FileHandler whenever stderr is NOT already redirected to daemon.log
+    # (e.g. systemd --user boot launches send stderr to journald, so attaching FileHandler
+    # guarantees `geno --logs` ALWAYS shows pre-login boot logs as well!).
+    if log_file is not None and os.environ.get("GENO_STDERR_IS_LOGFILE") != "1":
         try:
             log_file.parent.mkdir(parents=True, exist_ok=True)
             fh = logging.FileHandler(log_file, encoding="utf-8")
@@ -1715,14 +1769,64 @@ def main(argv=None) -> int:
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
-    # Single-instance guard
+    # Atomic kernel-level single-instance lock so two daemons (e.g. systemd + autostart + GUI)
+    # can NEVER race on startup or spawn duplicate tray icons / fight over the microphone!
+    daemon_lock_fh = None
+    already_locked = False
+    try:
+        lock_path = get_ipc_socket_path().parent / "daemon.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        daemon_lock_fh = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(daemon_lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        daemon_lock_fh.seek(0)
+        daemon_lock_fh.truncate()
+        daemon_lock_fh.write(f"{os.getpid()}\n")
+        daemon_lock_fh.flush()
+    except BlockingIOError:
+        already_locked = True
+        if daemon_lock_fh is not None:
+            try:
+                daemon_lock_fh.close()
+            except OSError:
+                pass
+            daemon_lock_fh = None
+    except OSError:
+        pass
+
+    # Single-instance guard: if daemon is already running (e.g. booted pre-login via systemd --user),
+    # forward any newly available graphical desktop env so the top-bar tray icon starts immediately!
     client = GenoIPCClient()
-    if client.is_daemon_running():
+    if already_locked or client.is_daemon_running():
+        if already_locked and not client.is_daemon_running(timeout=0.25):
+            # Wait briefly for the winning daemon instance to bind its IPC socket
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not client.is_daemon_running(timeout=0.2):
+                time.sleep(0.15)
+        desktop_env = {
+            k: os.environ.get(k, "")
+            for k in (
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "XDG_RUNTIME_DIR",
+                "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_TYPE",
+                "XAUTHORITY",
+            )
+            if os.environ.get(k)
+        }
+        if desktop_env:
+            client.revive_services(desktop_env=desktop_env, timeout=1.5)
         status = client.get_status() or {}
         log.info(
             "GENO Background Service is already running (PID=%s).",
             status.get("pid", "?"),
         )
+        if daemon_lock_fh is not None:
+            try:
+                daemon_lock_fh.close()
+            except OSError:
+                pass
         return 0
 
     service = GenoBackgroundService(

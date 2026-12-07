@@ -329,8 +329,18 @@ class GenoIPCClient:
             timeout=timeout,
         )
 
-    def revive_services(self, *, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
-        return self.request({"cmd": "revive_services"}, timeout=timeout)
+    def revive_services(
+        self,
+        *,
+        desktop_env: Optional[Dict[str, str]] = None,
+        timeout: float = 1.5,
+    ) -> Optional[Dict[str, Any]]:
+        payload: Dict[str, Any] = {"cmd": "revive_services"}
+        if desktop_env:
+            payload["desktop_env"] = {
+                str(k): str(v) for k, v in desktop_env.items() if v
+            }
+        return self.request(payload, timeout=timeout)
 
     def get_mcp_status(self, *, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
         return self.request({"cmd": "mcp_status"}, timeout=timeout)

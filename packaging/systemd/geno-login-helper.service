@@ -1,9 +1,10 @@
 [Unit]
-Description=GENO Secure Voice Login Keyboard Helper (ydotool)
+Description=GENO Secure Voice Login Keyboard Helper (uinput/ydotool)
 After=display-manager.service
 
 [Service]
 Type=simple
+ExecStartPre=-/sbin/modprobe uinput
 # Replace 1000 with your desktop user's UID (`id -u`) if different
 ExecStart=/usr/bin/python3 /opt/geno/src/tools/voice_login.py --serve --allowed-uid 1000 --socket /run/geno-login-helper.sock
 Restart=on-failure

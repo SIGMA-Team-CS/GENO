@@ -264,16 +264,27 @@ def _is_user_linger_enabled(user_name: str) -> bool:
         return False
 
 
-def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> dict[str, object]:
-    """Enable or disable automatic startup of GENO Background Service at device boot.
+def is_launch_at_startup_enabled() -> bool:
+    """Return True if GENO background service is enabled in systemd --user or XDG autostart."""
+    if sys.platform != "linux":
+        return False
+    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    wants_link = xdg_cfg / "systemd" / "user" / "default.target.wants" / "geno-daemon.service"
+    autostart_path = xdg_cfg / "autostart" / f"{APP_ID}.desktop"
+    return wants_link.is_symlink() or wants_link.exists() or autostart_path.is_file()
 
+
+def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> dict[str, object]:
+    """Enable or disable automatic startup of GENO Background Service + Tray ONLY at device boot.
+
+    Never opens the full GUI window automatically on startup!
     Configures:
-      1. `systemd --user` service (`~/.config/systemd/user/geno-daemon.service`) +
+      1. XDG Autostart (`~/.config/autostart/io.github.sigma_team_cs.Geno.desktop`)
+         executing ONLY `geno-daemon` / `--daemon` (starts daemon + tray on desktop login,
+         or hands off live desktop env to an already-booted daemon).
+      2. `systemd --user` service (`~/.config/systemd/user/geno-daemon.service`) +
          `loginctl enable-linger` so the daemon boots automatically with the PC
-         (before graphical sign-in) and retries cleanly while audio initializes.
-      2. XDG Autostart (`~/.config/autostart/io.github.sigma_team_cs.Geno.desktop`)
-         as a lightweight fallback for non-systemd sessions (single-instance lock
-         prevents duplicates).
+         BEFORE graphical sign-in and listens on GDM / Lock Screen.
     """
     result: dict[str, object] = {
         "enabled": bool(enabled),
@@ -310,24 +321,25 @@ def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> 
     systemd_dir = xdg_cfg / "systemd" / "user"
     service_path = systemd_dir / "geno-daemon.service"
 
-    # 1. XDG Autostart entry: opens GENO automatically when the user logs into their desktop
-    #    (which ensures the background daemon + top-bar tray icon + GUI window all start cleanly!).
+    # 1. XDG Autostart entry: starts ONLY the background daemon + top-bar tray icon on desktop login
+    #    (NEVER auto-opens the GUI window!). If the daemon already booted pre-login via systemd --user,
+    #    running `geno-daemon` forwards DISPLAY/WAYLAND_DISPLAY over IPC so the tray icon appears instantly.
     try:
         if enabled:
             autostart_dir.mkdir(parents=True, exist_ok=True)
             autostart_content = (
                 "[Desktop Entry]\n"
                 "Type=Application\n"
-                "Name=GENO\n"
+                "Name=GENO Background Service\n"
                 "GenericName=AI Desktop Voice Assistant\n"
-                "Comment=Launch GENO automatically at system startup\n"
-                f"Exec={gui_exec_cmd}\n"
+                "Comment=Start GENO background voice service and system tray icon at startup\n"
+                f"Exec={daemon_exec_cmd}\n"
                 f"Icon={APP_ID}\n"
                 "Terminal=false\n"
                 "Hidden=false\n"
+                "StartupNotify=false\n"
                 "X-GNOME-Autostart-enabled=true\n"
-                "X-GNOME-Autostart-Delay=3\n"
-                "StartupWMClass=Geno\n"
+                "X-GNOME-Autostart-Delay=2\n"
             )
             autostart_path.write_text(autostart_content, encoding="utf-8")
             try:
@@ -349,7 +361,7 @@ def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> 
             service_content = (
                 "[Unit]\n"
                 "Description=GENO Background Voice & AI Agent Service\n"
-                "After=sound.target pipewire.service wireplumber.service pipewire-pulse.service pulseaudio.service\n"
+                "After=pipewire.service wireplumber.service pipewire-pulse.service pulseaudio.service\n"
                 "Wants=pipewire.service wireplumber.service pipewire-pulse.service\n"
                 "StartLimitIntervalSec=0\n\n"
                 "[Service]\n"
@@ -404,8 +416,10 @@ def apply_launch_at_startup(enabled: bool, app_python: Optional[str] = None) -> 
                     )
                     result["linger_ok"] = (rl.returncode == 0) or _is_user_linger_enabled(user_name)
         else:
+            # IMPORTANT: Never pass `--now` here! Disabling "Launch at startup" must only prevent
+            # future boot auto-start and must NEVER kill the currently running daemon or close the GUI.
             subprocess.run(
-                ["systemctl", "--user", "disable", "--now", "geno-daemon.service"],
+                ["systemctl", "--user", "disable", "geno-daemon.service"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

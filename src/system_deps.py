@@ -246,12 +246,14 @@ def _has_tray_bindings() -> bool:
 
 
 def _has_login_helper_ready() -> bool:
-    """Check whether `ydotool`, `geno-login-helper.service` (or its live socket), and linger are configured."""
-    if not shutil.which("ydotool"):
-        return False
+    """Check whether `geno-login-helper.service` (uinput/ydotool), its live socket, and linger are configured."""
     sock_ok = os.path.exists("/run/geno-login-helper.sock")
-    unit_ok = os.path.isfile("/etc/systemd/system/geno-login-helper.service")
-    if not (sock_ok or unit_ok):
+    unit_ok = (
+        os.path.isfile("/etc/systemd/system/geno-login-helper.service")
+        or os.path.isfile("/usr/lib/systemd/system/geno-login-helper.service")
+    )
+    has_backend = os.path.exists("/dev/uinput") or bool(shutil.which("ydotool"))
+    if not (has_backend and (sock_ok or unit_ok)):
         return False
     try:
         import pwd
@@ -303,10 +305,11 @@ def _build_login_helper_setup_shell_cmd() -> str:
     protect_home = "ProtectHome=true\n" if script_path.startswith("/opt/") else ""
     unit_content = (
         "[Unit]\n"
-        "Description=GENO Secure Voice Login Keyboard Helper (ydotool)\n"
+        "Description=GENO Secure Voice Login Keyboard Helper (uinput/ydotool)\n"
         "After=display-manager.service\n\n"
         "[Service]\n"
         "Type=simple\n"
+        "ExecStartPre=-/sbin/modprobe uinput\n"
         f"ExecStart={py_bin} {script_path} --serve --allowed-uid {uid} --socket /run/geno-login-helper.sock\n"
         "Restart=on-failure\n"
         "RestartSec=3\n"
@@ -328,13 +331,16 @@ def _build_login_helper_setup_shell_cmd() -> str:
     ]
     if username and username != "root":
         # Enable boot-before-login user systemd manager + audio group access to /dev/snd/* on GDM!
-        parts.append(f"(loginctl enable-linger {username} || true)")
+        parts.append(
+            f"(loginctl enable-linger {username} || (mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/{username} && chmod 0644 /var/lib/systemd/linger/{username}) || true)"
+        )
         parts.append(f"(usermod -aG audio {username} || true)")
         if user_home and os.path.isfile("/usr/lib/systemd/user/geno-daemon.service"):
             wants_dir = f"{user_home}/.config/systemd/user/default.target.wants"
             parts.append(
                 f"mkdir -p '{wants_dir}' && "
                 f"ln -sf /usr/lib/systemd/user/geno-daemon.service '{wants_dir}/geno-daemon.service' && "
+                f"chown {uid}:{user_gid} '{user_home}/.config' && "
                 f"chown -R {uid}:{user_gid} '{user_home}/.config/systemd'"
             )
     return " && ".join(parts)

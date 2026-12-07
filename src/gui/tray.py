@@ -15,6 +15,7 @@ Menu actions:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import signal
@@ -428,15 +429,47 @@ def main(argv=None) -> int:
     if not _arm_parent_death_signal(args.daemon_pid):
         return 0
 
-    app = GenoTrayApp(
-        socket_path=Path(args.socket),
-        icon_path=Path(args.icon),
-        app_python=args.app_python,
-        main_script=Path(args.main_script) if args.main_script else None,
-        src_root=Path(args.src_root) if args.src_root else None,
-        daemon_pid=args.daemon_pid,
-    )
-    return app.run()
+    # Kernel-level single-instance lock so two tray icons can NEVER appear in the top bar
+    lock_fh = None
+    try:
+        lock_path = Path(args.socket).parent / "tray.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fh.seek(0)
+        lock_fh.truncate()
+        lock_fh.write(f"{os.getpid()}\n")
+        lock_fh.flush()
+    except BlockingIOError:
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+        return 0
+    except OSError:
+        pass
+
+    try:
+        app = GenoTrayApp(
+            socket_path=Path(args.socket),
+            icon_path=Path(args.icon),
+            app_python=args.app_python,
+            main_script=Path(args.main_script) if args.main_script else None,
+            src_root=Path(args.src_root) if args.src_root else None,
+            daemon_pid=args.daemon_pid,
+        )
+        return app.run()
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

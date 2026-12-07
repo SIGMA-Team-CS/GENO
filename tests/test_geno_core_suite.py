@@ -580,26 +580,42 @@ class TestNewTools(unittest.TestCase):
         self.assertEqual(SYSTEM_PREFERENCE_SPECS["stt_mode"].default, "subscription")
         self.assertEqual(SYSTEM_PREFERENCE_SPECS["stt_mode"].choices, ("subscription", "cloud", "local"))
 
-        # 3) Launch at startup writes XDG autostart pointing to full GUI launcher (not --daemon only)
+        # 3) Launch at startup writes XDG autostart pointing to daemon+tray ONLY (NEVER auto-opens GUI!)
         with tempfile.TemporaryDirectory() as tmp_cfg:
+            seen_cmds = []
+
+            def _fake_run(cmd, *args, **kwargs):
+                seen_cmds.append(list(cmd))
+                return type("R", (), {"returncode": 0, "stdout": "yes"})()
+
             with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp_cfg}), patch.object(
-                paths_mod.subprocess, "run", return_value=type("R", (), {"returncode": 0, "stdout": "yes"})()
+                paths_mod.subprocess, "run", side_effect=_fake_run
             ):
                 res_on = paths_mod.apply_launch_at_startup(True)
                 self.assertTrue(res_on["autostart_ok"])
+                self.assertTrue(paths_mod.is_launch_at_startup_enabled())
                 desk = Path(tmp_cfg) / "autostart" / f"{paths_mod.APP_ID}.desktop"
                 self.assertTrue(desk.is_file())
                 txt = desk.read_text(encoding="utf-8")
                 self.assertIn("X-GNOME-Autostart-enabled=true", txt)
-                self.assertIn("X-GNOME-Autostart-Delay=3", txt)
                 self.assertIn("Hidden=false", txt)
-                self.assertNotIn("--daemon", txt)
+                self.assertTrue(
+                    "--daemon" in txt or "geno-daemon" in txt,
+                    f"Autostart must launch daemon+tray only, not GUI: {txt}",
+                )
                 wants = Path(tmp_cfg) / "systemd" / "user" / "default.target.wants" / "geno-daemon.service"
                 self.assertTrue(wants.is_symlink() or wants.exists())
 
+                seen_cmds.clear()
                 paths_mod.apply_launch_at_startup(False)
                 self.assertFalse(desk.exists())
                 self.assertFalse(wants.is_symlink() or wants.exists())
+                self.assertFalse(paths_mod.is_launch_at_startup_enabled())
+                # Turning OFF "Launch at startup" must NEVER pass `--now` (would kill live daemon & close GUI!)
+                self.assertFalse(
+                    any("--now" in cmd for cmd in seen_cmds),
+                    f"apply_launch_at_startup(False) must NOT use --now: {seen_cmds}",
+                )
 
         # 4) Offline .deb build uses Suggests (never Recommends) so offline apt install doesn't stall
         deb_script = (paths_mod.PROJECT_ROOT / "packaging" / "deb" / "build_deb.sh").read_text(encoding="utf-8")
@@ -660,7 +676,14 @@ class TestNewTools(unittest.TestCase):
         self.assertEqual(sl.parse_voice_login_password("unlock screen with password one two three"), "123")
         self.assertIsNone(sl.parse_voice_login_password("افتح يوتيوب وشغل قرآن"))
 
-        # 4) Unix-socket keyboard helper enforces locked-screen check & types via ydotool
+        # 3b) Native /dev/uinput keymap covers digits, letters, uppercase, and password symbols
+        for sample_ch in "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()-_=+ ":
+            self.assertIn(sample_ch, sl._ASCII_KEYMAP, f"Missing uinput keycode for {sample_ch!r}")
+        self.assertEqual(sl._ASCII_KEYMAP["1"], (2, False))
+        self.assertEqual(sl._ASCII_KEYMAP["A"], (30, True))
+        self.assertEqual(sl._ASCII_KEYMAP["@"], (3, True))
+
+        # 4) Unix-socket keyboard helper enforces locked-screen check & types via uinput/ydotool
         typed = []
         enters = []
         with tempfile.TemporaryDirectory() as tmp:

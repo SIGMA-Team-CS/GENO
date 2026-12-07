@@ -57,6 +57,7 @@ def ensure_background_daemon_running(
         cmd.append("--no-voice")
 
     env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
     existing_pp = env.get("PYTHONPATH", "")
     src_str = str(SRC_ROOT)
     if src_str not in existing_pp.split(os.pathsep):
@@ -65,6 +66,7 @@ def ensure_background_daemon_running(
     daemon_log_path = get_cache_dir(create=True) / "daemon.log"
     try:
         log_fh = open(daemon_log_path, "ab")
+        env["GENO_STDERR_IS_LOGFILE"] = "1"
     except OSError:
         log_fh = None
 

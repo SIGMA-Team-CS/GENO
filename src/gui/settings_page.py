@@ -245,6 +245,15 @@ class GenoBackend:
         except Exception:
             pass
 
+        # Mirror actual OS boot-service state if systemd/autostart is enabled
+        try:
+            from paths import is_launch_at_startup_enabled
+
+            if is_launch_at_startup_enabled():
+                default_state["launch_at_startup"] = True
+        except Exception:
+            pass
+
         if default_state.get("selected_provider") not in PROVIDER_BY_NAME:
             default_state["selected_provider"] = default_provider.name
         if default_state.get("stt_provider") not in STT_PROVIDER_BY_NAME:
@@ -1917,7 +1926,7 @@ class GenoSettingsPage(ctk.CTkFrame):
         self._make_toggle_row(
             sys_card,
             title="Launch at startup",
-            subtitle="Start GENO automatically when device boots",
+            subtitle="Start GENO background service & tray on boot",
             key="launch_at_startup",
             divider=True,
         )

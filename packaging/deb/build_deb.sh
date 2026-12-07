@@ -221,12 +221,12 @@ if [[ -f "${PROJECT_ROOT}/data/${APP_ID}.metainfo.xml" ]]; then
     chmod 0644 "${PKG_DIR}/usr/share/metainfo/${APP_ID}.metainfo.xml"
 fi
 
-# Install system-level systemd user service template for device-boot startup
+# Install system-level systemd user service template for device-boot startup (daemon + tray ONLY, never GUI)
 mkdir -p "${PKG_DIR}/usr/lib/systemd/user"
 cat > "${PKG_DIR}/usr/lib/systemd/user/geno-daemon.service" <<'EOF'
 [Unit]
 Description=GENO Background Voice & AI Agent Service
-After=sound.target pipewire.service wireplumber.service pipewire-pulse.service pulseaudio.service
+After=pipewire.service wireplumber.service pipewire-pulse.service pulseaudio.service
 Wants=pipewire.service wireplumber.service pipewire-pulse.service
 StartLimitIntervalSec=0
 
@@ -336,18 +336,61 @@ if [ "$1" = "configure" ]; then
         TARGET_GID="$(id -g "${TARGET_USER}" 2>/dev/null || echo 1000)"
         TARGET_HOME="$(getent passwd "${TARGET_USER}" 2>/dev/null | cut -d: -f6 || true)"
 
-        # Enable systemd user linger + audio group + default.target boot service so GENO boots BEFORE GDM sign-in!
+        # Enable systemd user linger + audio group + default.target boot service so GENO daemon boots BEFORE GDM sign-in!
         if command -v loginctl >/dev/null 2>&1; then
             loginctl enable-linger "${TARGET_USER}" >/dev/null 2>&1 || true
+        fi
+        # Direct linger fallback in case logind DBus wasn't reachable during package install
+        if [ ! -f "/var/lib/systemd/linger/${TARGET_USER}" ]; then
+            mkdir -p /var/lib/systemd/linger >/dev/null 2>&1 || true
+            touch "/var/lib/systemd/linger/${TARGET_USER}" >/dev/null 2>&1 || true
+            chmod 0644 "/var/lib/systemd/linger/${TARGET_USER}" >/dev/null 2>&1 || true
         fi
         if command -v usermod >/dev/null 2>&1; then
             usermod -aG audio "${TARGET_USER}" >/dev/null 2>&1 || true
         fi
         if [ -n "${TARGET_HOME}" ] && [ -d "${TARGET_HOME}" ]; then
+            if [ ! -d "${TARGET_HOME}/.config" ]; then
+                mkdir -p "${TARGET_HOME}/.config" >/dev/null 2>&1 || true
+                chown "${TARGET_UID}:${TARGET_GID}" "${TARGET_HOME}/.config" >/dev/null 2>&1 || true
+            fi
             WANTS_DIR="${TARGET_HOME}/.config/systemd/user/default.target.wants"
             mkdir -p "${WANTS_DIR}" >/dev/null 2>&1 || true
+            # Remove any stale per-user unit copy so /usr/lib/systemd/user/geno-daemon.service is always authoritative
+            rm -f "${TARGET_HOME}/.config/systemd/user/geno-daemon.service" >/dev/null 2>&1 || true
             ln -sf /usr/lib/systemd/user/geno-daemon.service "${WANTS_DIR}/geno-daemon.service" >/dev/null 2>&1 || true
             chown -R "${TARGET_UID}:${TARGET_GID}" "${TARGET_HOME}/.config/systemd" >/dev/null 2>&1 || true
+
+            # Write daemon-only XDG autostart (starts daemon + tray ONLY on login, NEVER opens GUI window!)
+            # Also upgrades any older autostart entry that pointed to /usr/bin/geno.
+            AUTOSTART_DIR="${TARGET_HOME}/.config/autostart"
+            mkdir -p "${AUTOSTART_DIR}" >/dev/null 2>&1 || true
+            cat > "${AUTOSTART_DIR}/${APP_ID}.desktop" <<AUTOEOF
+[Desktop Entry]
+Type=Application
+Name=GENO Background Service
+GenericName=AI Desktop Voice Assistant
+Comment=Start GENO background voice service and system tray icon at startup
+Exec=/usr/bin/geno-daemon
+Icon=${APP_ID}
+Terminal=false
+Hidden=false
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=2
+AUTOEOF
+            chmod 0644 "${AUTOSTART_DIR}/${APP_ID}.desktop" >/dev/null 2>&1 || true
+            chown -R "${TARGET_UID}:${TARGET_GID}" "${AUTOSTART_DIR}" >/dev/null 2>&1 || true
+        fi
+
+        # Reload & activate user systemd manager immediately so geno-daemon.service is live right away
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl start "user@${TARGET_UID}.service" >/dev/null 2>&1 || true
+            if [ -S "/run/user/${TARGET_UID}/bus" ]; then
+                su -s /bin/sh "${TARGET_USER}" -c \
+                    "XDG_RUNTIME_DIR=/run/user/${TARGET_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${TARGET_UID}/bus systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/${TARGET_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${TARGET_UID}/bus systemctl --user enable geno-daemon.service && XDG_RUNTIME_DIR=/run/user/${TARGET_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${TARGET_UID}/bus systemctl --user restart geno-daemon.service" \
+                    >/dev/null 2>&1 || true
+            fi
         fi
     fi
 
@@ -356,6 +399,7 @@ if [ "$1" = "configure" ]; then
         mkdir -p /etc/systemd/system/geno-login-helper.service.d
         cat > /etc/systemd/system/geno-login-helper.service.d/uid.conf <<UIDEOF
 [Service]
+ExecStartPre=-/sbin/modprobe uinput
 ExecStart=
 ExecStart=/usr/bin/python3 /opt/geno/src/tools/voice_login.py --serve --allowed-uid ${TARGET_UID} --socket /run/geno-login-helper.sock
 UIDEOF
@@ -386,6 +430,16 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         systemctl disable --now geno-login-helper.service >/dev/null 2>&1 || true
         rm -rf /etc/systemd/system/geno-login-helper.service.d /etc/systemd/system/geno-login-helper.service >/dev/null 2>&1 || true
         systemctl daemon-reload >/dev/null 2>&1 || true
+        # Stop active user systemd geno-daemon.service instances so systemd doesn't loop 203/EXEC after removal
+        for rt_dir in /run/user/*; do
+            [ -S "$rt_dir/bus" ] || continue
+            u_id="$(basename "$rt_dir")"
+            u_name="$(id -nu "$u_id" 2>/dev/null || true)"
+            [ -n "$u_name" ] || continue
+            su -s /bin/sh "$u_name" -c \
+                "XDG_RUNTIME_DIR=$rt_dir DBUS_SESSION_BUS_ADDRESS=unix:path=$rt_dir/bus systemctl --user disable --now geno-daemon.service" \
+                >/dev/null 2>&1 || true
+        done
     fi
     rm -f /run/geno-login-helper.sock /run/geno-ydotool.sock >/dev/null 2>&1 || true
     if [ -x /usr/bin/geno ]; then

@@ -146,6 +146,7 @@ class Engine:
             last_partial = ""
             was_paused = False
             pre_roll: "deque[bytes]" = deque(maxlen=2)
+            last_chunk_at = time.monotonic()
 
             while self.__stop_event is None or not self.__stop_event.is_set():
                 if self._is_paused():
@@ -160,12 +161,14 @@ class Engine:
                         was_paused = True
                     if self.__manual_stop_event is not None:
                         self.__manual_stop_event.clear()
+                    last_chunk_at = time.monotonic()
                     time.sleep(0.1)
                     continue
 
                 if was_paused:
                     self.__listener.clear_queue()
                     self.__rec.Reset()
+                    last_chunk_at = time.monotonic()
                     was_paused = False
 
                 # Handle manual Start/Stop recording triggers from Home Orb / Space key
@@ -210,9 +213,10 @@ class Engine:
 
                 try:
                     audio_float = self.__listener.get_chunk(timeout=0.1)
+                    last_chunk_at = time.monotonic()
                 except queue.Empty:
+                    now = time.monotonic()
                     if self.__listener.is_recording:
-                        now = time.monotonic()
                         if has_spoken and (now - last_speech_time) >= self.__silence_timeout:
                             trim_sec = max(0.0, self.__silence_timeout - 0.5)
                             has_spoken, last_partial = self._finish_recording(
@@ -223,6 +227,10 @@ class Engine:
                             self.__rec.Reset()
                             self._emit_state("waiting")
                             last_partial = ""
+                    elif (now - last_chunk_at) >= 12.0:
+                        # PipeWire/ALSA stream stalled (e.g. boot GDM -> desktop audio handoff):
+                        # exit stream cleanly so `_audio_listener_loop` re-initializes PortAudio.
+                        raise RuntimeError("Audio input stream stalled for >12s — reinitializing microphone")
                     continue
 
                 clean_bytes = self.__listener.reduce_noise(audio_float)

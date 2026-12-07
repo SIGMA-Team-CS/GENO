@@ -20,6 +20,7 @@ Architecture:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import grp
 import json
 import os
@@ -41,6 +42,185 @@ YDOTOOL_SOCKET = os.environ.get("YDOTOOL_SOCKET", GENO_YDOTOOL_SOCKET)
 
 _MAX_ATTEMPTS_PER_MIN = 5
 _MANAGED_YDOTOOLD_PROC: Optional[subprocess.Popen] = None
+_MANAGED_UINPUT_KB: Optional["_UInputKeyboard"] = None
+
+# Linux kernel /dev/uinput & evdev constants (<linux/uinput.h>, <linux/input-event-codes.h>)
+_EV_SYN = 0x00
+_EV_KEY = 0x01
+_SYN_REPORT = 0
+_BUS_USB = 0x03
+_UI_DEV_CREATE = 0x5501
+_UI_DEV_DESTROY = 0x5502
+_UI_DEV_SETUP = 0x405C5503   # _IOW('U', 3, struct uinput_setup [92 bytes])
+_UI_SET_EVBIT = 0x40045564   # _IOW('U', 100, int)
+_UI_SET_KEYBIT = 0x40045565  # _IOW('U', 101, int)
+_KEY_ENTER = 28
+_KEY_LEFTSHIFT = 42
+
+# US-QWERTY ASCII -> (evdev_keycode, needs_shift)
+_ASCII_KEYMAP: dict[str, tuple[int, bool]] = {
+    "1": (2, False), "!": (2, True),
+    "2": (3, False), "@": (3, True),
+    "3": (4, False), "#": (4, True),
+    "4": (5, False), "$": (5, True),
+    "5": (6, False), "%": (6, True),
+    "6": (7, False), "^": (7, True),
+    "7": (8, False), "&": (8, True),
+    "8": (9, False), "*": (9, True),
+    "9": (10, False), "(": (10, True),
+    "0": (11, False), ")": (11, True),
+    "-": (12, False), "_": (12, True),
+    "=": (13, False), "+": (13, True),
+    "\t": (15, False),
+    "q": (16, False), "Q": (16, True),
+    "w": (17, False), "W": (17, True),
+    "e": (18, False), "E": (18, True),
+    "r": (19, False), "R": (19, True),
+    "t": (20, False), "T": (20, True),
+    "y": (21, False), "Y": (21, True),
+    "u": (22, False), "U": (22, True),
+    "i": (23, False), "I": (23, True),
+    "o": (24, False), "O": (24, True),
+    "p": (25, False), "P": (25, True),
+    "[": (26, False), "{": (26, True),
+    "]": (27, False), "}": (27, True),
+    "a": (30, False), "A": (30, True),
+    "s": (31, False), "S": (31, True),
+    "d": (32, False), "D": (32, True),
+    "f": (33, False), "F": (33, True),
+    "g": (34, False), "G": (34, True),
+    "h": (35, False), "H": (35, True),
+    "j": (36, False), "J": (36, True),
+    "k": (37, False), "K": (37, True),
+    "l": (38, False), "L": (38, True),
+    ";": (39, False), ":": (39, True),
+    "'": (40, False), '"': (40, True),
+    "`": (41, False), "~": (41, True),
+    "\\": (43, False), "|": (43, True),
+    "z": (44, False), "Z": (44, True),
+    "x": (45, False), "X": (45, True),
+    "c": (46, False), "C": (46, True),
+    "v": (47, False), "V": (47, True),
+    "b": (48, False), "B": (48, True),
+    "n": (49, False), "N": (49, True),
+    "m": (50, False), "M": (50, True),
+    ",": (51, False), "<": (51, True),
+    ".": (52, False), ">": (52, True),
+    "/": (53, False), "?": (53, True),
+    " ": (57, False),
+}
+
+
+class _UInputKeyboard:
+    """Zero-dependency pure-Python Linux `/dev/uinput` virtual keyboard.
+
+    Runs inside root-owned `geno-login-helper.service` so password typing on GDM
+    and GNOME Lock Screen NEVER fails due to `ydotool` CLI version or socket bugs.
+    """
+
+    def __init__(self, device_path: str = "/dev/uinput") -> None:
+        self._fd: Optional[int] = None
+        fd = os.open(device_path, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(fd, _UI_SET_EVBIT, _EV_KEY)
+            fcntl.ioctl(fd, _UI_SET_EVBIT, _EV_SYN)
+            all_codes = {code for code, _ in _ASCII_KEYMAP.values()} | {_KEY_ENTER, _KEY_LEFTSHIFT}
+            for code in sorted(all_codes):
+                fcntl.ioctl(fd, _UI_SET_KEYBIT, code)
+            name = b"GENO Voice Login Keyboard"
+            setup = struct.pack("HHHH80sI", _BUS_USB, 0x1234, 0x5678, 1, name.ljust(80, b"\x00"), 0)
+            fcntl.ioctl(fd, _UI_DEV_SETUP, setup)
+            fcntl.ioctl(fd, _UI_DEV_CREATE)
+            self._fd = fd
+            # Give udev / libinput / Mutter a brief moment to attach the virtual keyboard
+            time.sleep(0.35)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    def _emit(self, ev_type: int, code: int, value: int) -> None:
+        if self._fd is None:
+            raise RuntimeError("uinput keyboard is closed")
+        now = time.time()
+        sec = int(now)
+        usec = int((now - sec) * 1_000_000)
+        os.write(self._fd, struct.pack("llHHi", sec, usec, ev_type, code, value))
+
+    def _syn(self) -> None:
+        self._emit(_EV_SYN, _SYN_REPORT, 0)
+
+    def press_key(self, code: int, *, shift: bool = False, delay_s: float = 0.035) -> None:
+        if shift:
+            self._emit(_EV_KEY, _KEY_LEFTSHIFT, 1)
+            self._syn()
+            time.sleep(0.01)
+        self._emit(_EV_KEY, code, 1)
+        self._syn()
+        time.sleep(0.015)
+        self._emit(_EV_KEY, code, 0)
+        self._syn()
+        if shift:
+            time.sleep(0.01)
+            self._emit(_EV_KEY, _KEY_LEFTSHIFT, 0)
+            self._syn()
+        if delay_s > 0:
+            time.sleep(delay_s)
+
+    def type_text(self, text: str, *, delay_ms: int = 35) -> None:
+        delay_s = max(0.01, float(delay_ms) / 1000.0)
+        for ch in str(text):
+            if ch not in _ASCII_KEYMAP:
+                raise ValueError(f"Unsupported non-ASCII keyboard character: {ch!r}")
+        for ch in str(text):
+            code, need_shift = _ASCII_KEYMAP[ch]
+            self.press_key(code, shift=need_shift, delay_s=delay_s)
+
+    def press_enter(self) -> None:
+        self.press_key(_KEY_ENTER, shift=False, delay_s=0.04)
+
+    def close(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is not None:
+            try:
+                fcntl.ioctl(fd, _UI_DEV_DESTROY)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _uinput_available() -> bool:
+    return os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.W_OK)
+
+
+def _get_uinput_keyboard() -> Optional[_UInputKeyboard]:
+    global _MANAGED_UINPUT_KB
+    if _MANAGED_UINPUT_KB is not None and _MANAGED_UINPUT_KB._fd is not None:
+        return _MANAGED_UINPUT_KB
+    if not _uinput_available():
+        return None
+    try:
+        _MANAGED_UINPUT_KB = _UInputKeyboard()
+        _log("Initialized native /dev/uinput virtual keyboard for lock-screen login")
+        return _MANAGED_UINPUT_KB
+    except Exception as exc:
+        _log(f"Native /dev/uinput unavailable ({exc}); will fall back to ydotool")
+        _MANAGED_UINPUT_KB = None
+        return None
+
+
+def _close_uinput_keyboard() -> None:
+    global _MANAGED_UINPUT_KB
+    kb = _MANAGED_UINPUT_KB
+    _MANAGED_UINPUT_KB = None
+    if kb is not None:
+        kb.close()
 
 
 def _log(msg: str) -> None:
@@ -148,10 +328,52 @@ def _run_ydotool(args: list[str], *, timeout: float) -> None:
 
 
 def ydotool_type(text: str, delay_ms: int = 35) -> None:
-    _run_ydotool(["type", "-d", str(delay_ms), "--", str(text)], timeout=15)
+    """Type login text via native `/dev/uinput` first, falling back to `ydotool` CLI."""
+    text_str = str(text)
+    if all(ch in _ASCII_KEYMAP for ch in text_str):
+        kb = _get_uinput_keyboard()
+        if kb is not None:
+            try:
+                kb.type_text(text_str, delay_ms=delay_ms)
+                return
+            except OSError as exc:
+                _log(f"/dev/uinput write failed ({exc}); recreating virtual keyboard")
+                _close_uinput_keyboard()
+                kb2 = _get_uinput_keyboard()
+                if kb2 is not None:
+                    kb2.type_text(text_str, delay_ms=delay_ms)
+                    return
+
+    # Fallback: try modern ydotool v1.x flags first, then Ubuntu ydotool v0.1.8 flags
+    last_err: Optional[Exception] = None
+    for args in (
+        ["type", "-d", str(delay_ms), "--", text_str],
+        ["type", "--key-delay", str(delay_ms), text_str],
+        ["type", text_str],
+    ):
+        try:
+            _run_ydotool(args, timeout=15)
+            return
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
 
 
 def ydotool_press_enter() -> None:
+    """Press Enter via native `/dev/uinput` first, falling back to `ydotool` CLI."""
+    kb = _get_uinput_keyboard()
+    if kb is not None:
+        try:
+            kb.press_enter()
+            return
+        except OSError as exc:
+            _log(f"/dev/uinput enter failed ({exc}); recreating virtual keyboard")
+            _close_uinput_keyboard()
+            kb2 = _get_uinput_keyboard()
+            if kb2 is not None:
+                kb2.press_enter()
+                return
     _run_ydotool(["key", "28:1", "28:0"], timeout=5)
 
 
@@ -308,7 +530,10 @@ def serve_login_helper(
         _log(f"Warning: could not chown/chmod socket {socket_path}: {exc}")
 
     srv.listen(4)
-    ydotoold_proc = _ensure_ydotoold_running()
+    # Pre-initialize native /dev/uinput keyboard when running as root so Mutter/GDM attaches it early;
+    # only start fallback ydotoold if /dev/uinput is unavailable.
+    uinput_kb = _get_uinput_keyboard() if getattr(os, "geteuid", lambda: 1000)() == 0 else None
+    ydotoold_proc = None if uinput_kb is not None else _ensure_ydotoold_running()
     if stop_event is not None:
         srv.settimeout(0.2)
     if ready_event is not None and hasattr(ready_event, "set"):
@@ -385,6 +610,7 @@ def serve_login_helper(
                     conn.sendall(json.dumps({"ok": False, "error": f"ydotool_error: {exc}"}).encode("utf-8"))
     finally:
         srv.close()
+        _close_uinput_keyboard()
         managed = _MANAGED_YDOTOOLD_PROC or ydotoold_proc
         if managed is not None and managed.poll() is None:
             try:
