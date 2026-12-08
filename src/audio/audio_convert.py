@@ -852,10 +852,10 @@ def _transcribe_with_api_client(
             from concurrent.futures import ThreadPoolExecutor
 
             with ThreadPoolExecutor(max_workers=2) as pool:
-                fut_ar = pool.submit(_call_whisper_api, client, model_name, path_file, stt_prompt, "ar", wav_bytes)
-                fut_en = pool.submit(_call_whisper_api, client, model_name, path_file, stt_prompt, "en", wav_bytes)
-                ar_text, ar_score = _extract_groq_text_and_score(fut_ar.result(), stt_prompt)
-                en_text, en_score = _extract_groq_text_and_score(fut_en.result(), stt_prompt)
+                fut_ar = pool.submit(_call_whisper_api, client, model_name, path_file, DEFAULT_STT_PROMPT_AR, "ar", wav_bytes)
+                fut_en = pool.submit(_call_whisper_api, client, model_name, path_file, DEFAULT_STT_PROMPT_EN, "en", wav_bytes)
+                ar_text, ar_score = _extract_groq_text_and_score(fut_ar.result(), DEFAULT_STT_PROMPT_AR)
+                en_text, en_score = _extract_groq_text_and_score(fut_en.result(), DEFAULT_STT_PROMPT_EN)
 
             if ar_text and not en_text:
                 final_text = ar_text
@@ -1141,10 +1141,17 @@ _ENGLISH_VOICES = (
 )
 
 
+_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
+_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+
+
 def _is_arabic_tts(text: str, language: str) -> bool:
-    """Route to Arabic voices whenever text contains Arabic script (or language is Arabic)."""
-    if text and _ARABIC_CHAR_RE.search(text):
+    """Route to Arabic voices when text contains Arabic letters, English voices when text is Latin-only."""
+    clean = str(text or "")
+    if _ARABIC_LETTER_RE.search(clean):
         return True
+    if _LATIN_LETTER_RE.search(clean):
+        return False
     return not str(language or "").startswith(("e", "E"))
 
 

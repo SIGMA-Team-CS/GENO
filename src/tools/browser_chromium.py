@@ -183,7 +183,14 @@ def _wait_for_human_captcha(page: Page, timeout: float = DEFAULT_CAPTCHA_TIMEOUT
     )
     deadline = time.monotonic() + float(timeout)
     while time.monotonic() < deadline:
-        time.sleep(1.0)
+        try:
+            from agent.langchain_agent import is_turn_cancelled
+
+            if is_turn_cancelled():
+                return False
+        except Exception:
+            pass
+        time.sleep(0.5)
         if page.is_closed():
             return False
         if not _is_captcha_page(page):

@@ -466,6 +466,25 @@ def _atspi_desktop_summary(max_items: int = 45) -> str:
                 break
         return "\n".join(lines)
     except Exception:
+        # Portable `.deb`/`AppImage` fallback: query AT-SPI2 via host `/usr/bin/python3` bridge
+        try:
+            try:
+                from .atspi_bridge import call_system_atspi
+            except ImportError:
+                from atspi_bridge import call_system_atspi  # type: ignore[no-redef]
+
+            res = call_system_atspi({"action": "list_apps"})
+            if res.get("ok"):
+                lines = []
+                for item in (res.get("apps") or [])[:max_items]:
+                    aname = str(item.get("name") or "").strip()
+                    if not aname or aname.lower() in ("gnome-shell", "mutter-x11-frames"):
+                        continue
+                    wins = [str(w).strip() for w in (item.get("windows") or []) if str(w).strip()]
+                    lines.append(f"- {aname}: {' | '.join(dict.fromkeys(wins))}" if wins else f"- {aname}")
+                return "\n".join(lines)
+        except Exception:
+            pass
         return ""
 
 

@@ -785,6 +785,9 @@ _ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
 
 
+_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
+
+
 def _infer_reply_language(user_text: str, explicit_language: Optional[str] = None) -> Optional[str]:
     """Resolve reply language from explicit preference or user utterance script."""
     lang = (explicit_language or "").strip().lower()
@@ -793,14 +796,19 @@ def _infer_reply_language(user_text: str, explicit_language: Optional[str] = Non
     text = (user_text or "").strip()
     if not text:
         return None
-    ar_count = len(_ARABIC_CHAR_RE.findall(text))
+    ar_count = len(_ARABIC_LETTER_RE.findall(text))
     en_count = len(_LATIN_CHAR_RE.findall(text))
-    # Even mixed Arabic commands containing English brand names (e.g. "أسامة Zero") should reply in Arabic
-    if ar_count >= 3 or (ar_count > 0 and ar_count >= en_count):
+    if ar_count == 0:
+        return "en" if en_count > 0 else None
+    if en_count == 0:
         return "ar"
-    if en_count > 0:
-        return "en"
-    return None
+    words = [w for w in re.split(r"\s+", text) if w]
+    ar_words = sum(1 for w in words if _ARABIC_LETTER_RE.search(w))
+    en_words = sum(1 for w in words if _LATIN_CHAR_RE.search(w) and not _ARABIC_LETTER_RE.search(w))
+    first_is_ar = bool(words and _ARABIC_LETTER_RE.search(words[0]))
+    if first_is_ar or ar_words >= en_words:
+        return "ar"
+    return "en"
 
 
 def _build_language_directive(language: Optional[str]) -> Optional[SystemMessage]:
@@ -1155,6 +1163,20 @@ def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
     `max_wait_s`), and retries cleanly up to `max_retries` times.
     """
 
+    def _cancellable_sleep(total_s: float) -> None:
+        remaining = max(0.0, float(total_s))
+        if remaining <= 0.0:
+            return
+        if _TURN_CANCEL_CHECKER is None:
+            time.sleep(remaining)
+            return
+        while remaining > 0.0:
+            raise_if_turn_cancelled()
+            step = min(0.25, remaining)
+            time.sleep(step)
+            remaining -= step
+        raise_if_turn_cancelled()
+
     @wrap_model_call
     def retry_on_tpm_and_transient(request: Any, handler: Any) -> Any:
         attempts = 0
@@ -1190,7 +1212,7 @@ def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
                         attempts,
                         max_retries,
                     )
-                    time.sleep(sleep_s)
+                    _cancellable_sleep(sleep_s)
                     continue
 
                 # Transient network / 5xx / generic 429 / Groq Harmony output_parse_failed
@@ -1221,7 +1243,7 @@ def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
                     max_retries,
                     str(exc).splitlines()[0][:120],
                 )
-                time.sleep(sleep_s)
+                _cancellable_sleep(sleep_s)
 
     return retry_on_tpm_and_transient
 
@@ -1806,7 +1828,14 @@ class GenoLangChainAgent:
         language: Optional[str] = None,
     ) -> List[BaseMessage]:
         """Build the message list passed into `react_agent` for a new user turn."""
-        msgs: List[BaseMessage] = list(self.chat_history)
+        msgs: List[BaseMessage] = [
+            m
+            for m in self.chat_history
+            if not (
+                isinstance(m, SystemMessage)
+                and "STRICT OUTPUT LANGUAGE" in str(getattr(m, "content", "") or "")
+            )
+        ]
         resolved_lang = _infer_reply_language(user_text, language)
         lang_msg = _build_language_directive(resolved_lang)
         if lang_msg is not None:
@@ -1948,6 +1977,37 @@ class GenoLangChainAgent:
                     config={"configurable": {"thread_id": tid}},
                 )
                 parsed = self._parse_react_result(result, tid)
+                if not parsed.interrupted and parsed.text and resolved_lang in ("ar", "en"):
+                    has_ar_letters = bool(_ARABIC_LETTER_RE.search(parsed.text))
+                    wrong_lang = (
+                        (resolved_lang == "ar" and not has_ar_letters)
+                        or (resolved_lang == "en" and has_ar_letters)
+                    )
+                    if wrong_lang:
+                        log.warning("Solo reply violated language lock (%s); translating cleanly.", resolved_lang)
+                        target_lang_name = "Arabic with diacritics (العربية بالتشكيل)" if resolved_lang == "ar" else "English"
+                        try:
+                            tr_resp = self.model.invoke(
+                                [
+                                    SystemMessage(
+                                        content=(
+                                            f"Translate/rewrite the assistant's reply strictly into {target_lang_name}. "
+                                            "Keep the exact same facts, numbers, and names. Output ONLY the rewritten spoken reply (no markdown, no punctuation)."
+                                        )
+                                    ),
+                                    HumanMessage(content=parsed.text),
+                                ]
+                            )
+                            tr_txt = _clean_spoken_reply(self._extract_text_content(getattr(tr_resp, "content", tr_resp)))
+                            if tr_txt:
+                                parsed = AgentTurnResult(
+                                    text=tr_txt,
+                                    interrupted=False,
+                                    executed_records=parsed.executed_records,
+                                    thread_id=parsed.thread_id,
+                                )
+                        except Exception:
+                            pass
         finally:
             _ACTIVE_REACT_THREAD_ID.reset(tok)
         if not parsed.interrupted:

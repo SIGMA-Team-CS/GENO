@@ -649,9 +649,32 @@ class GenoAgentTeam:
             verified = _TEAM_VERIFIED_DOMAINS.get()
 
             if tname == "web_search":
+                act_ws = str(args.get("action") or "search").strip().lower()
+                raw_fetch_url = str(args.get("url") or "").strip()
+                orig_user = _TEAM_CURRENT_USER_TEXT.get() or ""
+                vset = verified if verified is not None else set()
+                # Prevent fetching an unverified guessed domain (e.g. `https://brand.com`):
+                # auto-convert into `action='search'` so the official URL is discovered immediately!
+                if act_ws == "fetch" and raw_fetch_url:
+                    host = _extract_host(raw_fetch_url)
+                    if host and not _is_host_verified(host, orig_user, vset):
+                        brand_q = host.split(".")[0]
+                        log.warning(
+                            "Auto-converted unverified web_search(fetch, %r) -> web_search(search, %r)",
+                            raw_fetch_url[:80],
+                            brand_q,
+                        )
+                        new_tc = dict(tc)
+                        new_args = dict(args)
+                        new_args["action"] = "search"
+                        new_args["query"] = str(args.get("query") or "").strip() or brand_q
+                        new_args.pop("url", None)
+                        new_tc["args"] = new_args
+                        request = request.override(tool_call=new_tc)
+                        args = new_args
                 # If the model blindly appended `.com` to a brand query when the user never said `.com`, strip it
                 raw_q = str(args.get("query") or "").strip()
-                orig_user_low = re.sub(r"\s*\.\s*", ".", (_TEAM_CURRENT_USER_TEXT.get() or "").lower())
+                orig_user_low = re.sub(r"\s*\.\s*", ".", orig_user.lower())
                 if raw_q and ".com" in raw_q.lower() and ".com" not in orig_user_low:
                     clean_q = re.sub(r"\.com\b", "", raw_q, flags=re.IGNORECASE).strip()
                     if clean_q:
@@ -1332,7 +1355,12 @@ class GenoAgentTeam:
                         # Ephemeral per-turn directives (clock, live state, language lock): keep ONLY the LATEST one!
                         if "[CURRENT LOCAL DATE & TIME]" in c or "[LIVE SESSION STATE" in c:
                             latest_ctx_block = c
-                        elif "[REPLY LANGUAGE LOCK" in c or "STRICT REPLY LANGUAGE" in c or "LANGUAGE RULE" in c:
+                        elif (
+                            "[REPLY LANGUAGE LOCK" in c
+                            or "STRICT REPLY LANGUAGE" in c
+                            or "STRICT OUTPUT LANGUAGE" in c
+                            or "LANGUAGE RULE" in c
+                        ):
                             latest_lock_block = c
                         elif c not in seen_sys:
                             seen_sys.add(c)
@@ -1639,11 +1667,14 @@ class GenoAgentTeam:
             raise_if_turn_cancelled()
             eff_lang = str(state.get("language") or "").strip().lower()
             if eff_lang not in ("ar", "en"):
-                eff_lang = "ar" if re.search(r"[\u0600-\u06FF]", user_txt or "") else "en"
+                from agent.langchain_agent import _infer_reply_language
+
+                eff_lang = _infer_reply_language(user_txt or "") or "en"
             if txt:
+                has_ar_letters = bool(re.search(r"[\u0621-\u064A\u0671-\u06D3]", txt))
                 wrong_lang = (
-                    (eff_lang == "ar" and not re.search(r"[\u0600-\u06FF]", txt))
-                    or (eff_lang == "en" and bool(re.search(r"[\u0600-\u06FF]", txt)))
+                    (eff_lang == "ar" and not has_ar_letters)
+                    or (eff_lang == "en" and has_ar_letters)
                 )
                 if wrong_lang:
                     log.warning("Final reply violated language lock (%s); translating cleanly.", eff_lang)
@@ -1800,8 +1831,9 @@ class GenoAgentTeam:
         state_hint = self._format_session_state_prompt(thread_id)
         eff_lang = (language or "").strip().lower()
         if eff_lang not in ("ar", "en"):
-            has_ar = bool(re.search(r"[\u0600-\u06FF]", user_text or ""))
-            eff_lang = "ar" if has_ar else "en"
+            from agent.langchain_agent import _infer_reply_language
+
+            eff_lang = _infer_reply_language(user_text or "") or "en"
         if eff_lang == "en":
             lang_lock = (
                 "[REPLY LANGUAGE LOCK — STRICT]: CRITICAL: You MUST write your final spoken reply strictly in ENGLISH ONLY. "
