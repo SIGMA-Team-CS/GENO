@@ -152,7 +152,7 @@ def _run_text_mode_standalone(config, *, enable_tts: bool = False) -> int:
     def _speak_response(response_text: str) -> None:
         if not enable_tts or not response_text:
             return
-        from audio.audio_convert import delete_audio, say
+        from audio.audio_convert import delete_audio, sanitize_for_speech, say
         from audio.player import Player
         from database.user_preference import UserPreferenceManager
 
@@ -167,16 +167,34 @@ def _run_text_mode_standalone(config, *, enable_tts: bool = False) -> int:
             voice_style = str(prefs.get("voice_style", "Calm"))
             speaking_speed = int(prefs.get("speaking_speed", 45))
             volume = int(prefs.get("volume", 70))
+            tts_provider = (
+                config.tts.provider
+                if (os.environ.get("GENO_TTS_PROVIDER") or "").strip()
+                else str(prefs.get("tts_provider", config.tts.provider))
+            )
+            tts_voice = (
+                config.tts.voice
+                if (os.environ.get("GENO_TINY_VOCA_VOICE") or "").strip()
+                else str(prefs.get("tts_voice", config.tts.voice))
+            )
+            tts_fallback = (
+                config.tts.fallback_to_edge
+                if "GENO_TTS_FALLBACK" in os.environ
+                else bool(prefs.get("tts_fallback_to_edge", config.tts.fallback_to_edge))
+            )
         except Exception:
             voice_style, speaking_speed, volume = "Calm", 45, 70
+            tts_provider = config.tts.provider
+            tts_voice = config.tts.voice
+            tts_fallback = config.tts.fallback_to_edge
 
         if volume <= 0:
             return
 
         audio_path = None
         try:
-            clean_text = re.sub(r"[^\w\s]", "", response_text)
-            for _ in range(3):
+            clean_text = sanitize_for_speech(response_text) or response_text.strip()
+            for _ in range(2):
                 try:
                     audio_path = asyncio.run(
                         say(
@@ -184,12 +202,15 @@ def _run_text_mode_standalone(config, *, enable_tts: bool = False) -> int:
                             lang,
                             voice_style=voice_style,
                             speaking_speed=speaking_speed,
+                            provider=tts_provider,
+                            voice=tts_voice,
+                            allow_fallback=tts_fallback,
                         )
                     )
                     if audio_path:
                         break
                 except Exception:
-                    time.sleep(1)
+                    time.sleep(0.5)
             if audio_path:
                 Player().play_file(audio_path, volume=volume)
         except Exception as exc:

@@ -34,9 +34,20 @@ class AgentConfig:
 
 
 @dataclass(frozen=True)
+class TTSConfig:
+    provider: str = "tiny_voca"
+    voice: str = "arcs_female"
+    fallback_to_edge: bool = True
+    model_dir: str = ""
+    device: str = "cpu"
+    local_files_only: bool = False
+
+
+@dataclass(frozen=True)
 class Config:
     llm: LLMConfig = field(default_factory=LLMConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
+    tts: TTSConfig = field(default_factory=TTSConfig)
 
 
 def load_env_file(path: Optional[Path] = None) -> None:
@@ -133,5 +144,26 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         log_level=env.get("GENO_LOG_LEVEL", "INFO").upper(),
     )
 
-    return Config(llm=llm, agent=agent)
+    raw_tts_provider = env.get("GENO_TTS_PROVIDER", TTSConfig.provider).strip().lower()
+    if raw_tts_provider in ("tiny-voca", "tinyvoca", "local"):
+        raw_tts_provider = "tiny_voca"
+    elif raw_tts_provider in ("edge-tts", "edge_tts", "edgetts", "cloud"):
+        raw_tts_provider = "edge"
+    elif raw_tts_provider not in ("tiny_voca", "edge"):
+        raw_tts_provider = TTSConfig.provider
+
+    raw_tts_voice = env.get("GENO_TINY_VOCA_VOICE", TTSConfig.voice).strip()
+    if raw_tts_voice not in ("arcs_female", "arcs_male"):
+        raw_tts_voice = TTSConfig.voice
+
+    tts_cfg = TTSConfig(
+        provider=raw_tts_provider,
+        voice=raw_tts_voice,
+        fallback_to_edge=_get_bool(env, "GENO_TTS_FALLBACK", True),
+        model_dir=env.get("GENO_TINY_VOCA_MODEL_DIR", "").strip(),
+        device=env.get("GENO_TINY_VOCA_DEVICE", "cpu").strip() or "cpu",
+        local_files_only=_get_bool(env, "GENO_TINY_VOCA_LOCAL_ONLY", False),
+    )
+
+    return Config(llm=llm, agent=agent, tts=tts_cfg)
 load_config()
