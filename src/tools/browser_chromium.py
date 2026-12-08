@@ -970,9 +970,11 @@ def web_app_controller(
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}", timeout=15000)
             try:
                 page = _pick_page(browser, tab_index=tab_index)
+                page.set_default_timeout(20000)
+                page.set_default_navigation_timeout(20000)
 
                 if action == "sequence":
                     if isinstance(steps, str):
@@ -1070,7 +1072,10 @@ def web_app_controller(
                 return msg
             finally:
                 # Disconnects CDP client only; keeps the user's browser/Electron app open
-                browser.close()
+                try:
+                    browser.close()
+                except Exception:
+                    pass
     except Exception as exc:
         return f"Failed to execute '{action}' on '{app_name}': {exc}"
 

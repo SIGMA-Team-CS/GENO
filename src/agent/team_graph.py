@@ -215,12 +215,14 @@ PARENT_SUPERVISOR_PROMPT = (
     "Orchestration Rules:\n"
     "1. AUTONOMOUS PLANNING: Never wait for the user to name a tool or UI button. For vague/screen requests ('what is displayed?', 'check what's there', 'play it', 'شوفلي إيه اللي قدامي'), "
     "call `delegate_subagent` with `['browser']` (if `[LIVE SESSION STATE]` has an active browser) or `['vision_ocr', 'screen_gui']` to observe first, then act and report REAL titles/results.\n"
-    "2. CONCRETE DELEGATION: Pass a clear action in `task` (never a bare tool name) and 1-3 exact names in `tools`. "
+    "2. BILINGUAL & CONCRETE DELEGATION: Users often speak Arabic / Egyptian colloquial (including minor speech-to-text typos or Arabic phonetic spellings of English brand/app/website names). "
+    "Understand the real intent first and write a clean, concrete `task` (never a bare tool name, and NEVER pass spoken filler words like 'go to'/'arooh' as the search query — use the clean entity/brand name!). Pass 1-3 exact names in `tools`. "
     "Always use `['desktop_app']` FIRST to open, close, or switch/focus ANY Linux app (e.g. VS Code, Firefox, Chrome, Terminal, Calculator, Settings — NEVER use `screen_gui` OCR clicking just to switch/focus an app!), "
-    "`['file_manager']` for local files/folders (never `run_shell`), `['web_search']` or `['web_search', 'file_manager']` for researching live facts/prices/exchange rates/news/weather/multi-day web data (especially when saving results into files — NEVER use `browser` for plain data research!), `['audio_media']` for volume/media, `['system_settings']` for battery/CPU/RAM/brightness/Wi-Fi/Bluetooth/theme.\n"
+    "`['file_manager']` for local files/folders (never `run_shell`), `['web_search']` or `['web_search', 'file_manager']` ONLY for researching live facts/prices/exchange rates/news/weather (returns text; does NOT open a website in the browser for the user), `['audio_media']` for volume/media, `['system_settings']` for battery/CPU/RAM/brightness/Wi-Fi/Bluetooth/theme.\n"
     "3. UNIVERSAL WEB, FILTER & CREATOR VERIFICATION: Use `['browser']` with `browser='default'` unless a specific browser is requested or active in `[LIVE SESSION STATE]`. "
-    "NEVER open placeholder URLs like `example.com`, and NEVER guess a website domain (NEVER blindly append `.com` to a brand/company name like `itlegend.com`!) or creator/channel URL slugs (like `/c/Name` or `/@Name`)! "
-    "Whenever the user asks to go to / open a named company, platform, university, or brand website WITHOUT giving an explicit URL (and it is NOT already in `[LIVE SESSION STATE]` `last_search_urls`), ALWAYS delegate with `tools=['web_search', 'browser']` so the sub-agent runs `web_search` FIRST to verify the real official domain, then opens that verified URL in `browser`! "
+    "For YouTube searches, channels, or playing a creator's latest video, delegate `tools=['browser']` directly on `https://www.youtube.com/results?search_query=<query>` (NEVER use `['web_search']` alone to browse or play YouTube videos!). "
+    "NEVER open placeholder URLs like `example.com`, and NEVER guess a website domain (NEVER blindly append `.com` to a brand/company name) or creator/channel URL slugs (like `/c/Name` or `/@Name`)! "
+    "Whenever the user asks to go to / visit / open a named company, platform, university, or brand website WITHOUT giving an explicit URL (and it is NOT already in `[LIVE SESSION STATE]` `last_search_urls`), ALWAYS delegate with `tools=['web_search', 'browser']` (NEVER `['web_search']` alone!) so the sub-agent runs `web_search(action='search')` FIRST to find the real official domain, then opens that verified URL in `browser(action='navigate')`! "
     "When asked to open the website you just searched for ('go to their website', 'open the first one'), use the exact URL from `last_search_urls` in `[LIVE SESSION STATE]`! "
     "When asked for `latest`/`newest`/`cheapest`/`top` OR content BY a specific creator/channel/brand on ANY website: instruct the sub-agent to search on the site first, call `explore`, "
     "use the site's `Filters`/`Sort`/`Upload date`/`Latest` controls OR open the creator's REAL `(channel)`/profile link shown in `explore`, AND check `(meta: \"...\")` creator + date before clicking! "
@@ -1099,39 +1101,22 @@ class GenoAgentTeam:
         return tuple(hints)
 
     def _build_parent_supervisor_prompt(self) -> str:
-        """Build Parent Supervisor prompt dynamically including any connected external MCP tools."""
+        """Build Parent Supervisor prompt dynamically using the unified PARENT_SUPERVISOR_PROMPT + live MCP tools."""
+        static_catalog = get_parent_tool_catalog()
         dynamic_catalog = get_parent_tool_catalog(extra_tools=list(self._tool_map.values()))
         has_mcp = any(
             k.startswith("mcp__") or (getattr(v, "metadata", None) or {}).get("source") == "mcp"
             for k, v in self._tool_map.items()
         )
-        mcp_rule = (
-            "\n6. For connected external apps listed with `mcp__*` tools above (e.g. Gmail, GitHub, Slack, Figma, Notion, Calendar), "
-            "ALWAYS delegate the matching `mcp__*` tool(s) directly instead of opening a browser."
-            if has_mcp
-            else ""
-        )
-        return (
-            "You are GENO's Parent Orchestrator (Supervisor) on Linux.\n"
-            "You have ONE delegation tool: `delegate_subagent(task, tools)`.\n"
-            "Pick ONLY the 1-3 exact tool names needed for each subtask from this catalog — "
-            "the system automatically equips the Sub-Agent with ONLY those tools plus their full parameter documentation!\n\n"
-            "Available Tools:\n"
-            + dynamic_catalog
-            + "\n\nRules:\n"
-            "1. Pass a clear, concrete `task` (exact URLs, names, panel names, values) AND the minimal `tools` list (1-3 tool names). NEVER pass a bare tool name as `task`.\n"
-            "   For ALL local file/folder tasks (creating folders, creating/writing/appending/reading files, listing, moving, copying, deleting, or fuzzy searching), use `tools=['file_manager']` (or `['web_search', 'file_manager']` to fetch info and save to files) — NEVER use `run_shell` for simple file/folder tasks!\n"
-            "2. For YouTube search+play, give the direct URL `https://www.youtube.com/results?search_query=<query>` with `tools=['chrome_browser']` (add `'screen_gui'` only if DOM fails).\n"
-            "3. When the user says 'الإعدادات' or 'Settings' WITHOUT explicitly naming Chrome/Firefox/browser, ALWAYS mean Ubuntu GNOME System Settings (`gnome-control-center`) — NEVER Chrome (`chrome://settings`) or Google websites! "
-            "Use `tools=['desktop_app', 'screen_gui']` and instruct `desktop_app(action='open', app_name='gnome-control-center', text_data='system')` (Region & Language is inside 'system'). "
-            "If the user says 'تغيير اللغة العربي / للعربي / إلى العربية', the target language is ARABIC (switch TO Arabic). "
-            "Note: On Ubuntu GNOME, to actually change 'Your Account -> Language' via shell (if UI clicking fails), use `gdbus call --system --dest org.freedesktop.Accounts --object-path /org/freedesktop/Accounts/User$(id -u) --method org.freedesktop.Accounts.User.SetLanguage <locale>` (pick an installed locale from `locale -a`, e.g. `ar_EG.UTF-8` or `en_US.UTF-8`) — `localectl` alone does NOT change Your Account language!\n"
-            "4. Keep delegations concise (1-2 focused sub-agent calls max per turn). Check the `[Executed: ...]` trace returned by each sub-agent: if it stopped early, delegate the remaining step(s) with adjusted instructions — NEVER repeat the exact same failed delegation or jump to Chrome for local system settings.\n"
-            "5. Synthesize the final answer based ONLY on actual executed tool results."
-            + mcp_rule
-            + " "
-            + _SPOKEN_STYLE_RULE
-        )
+        prompt = PARENT_SUPERVISOR_PROMPT.replace(static_catalog, dynamic_catalog, 1)
+        if has_mcp:
+            mcp_rule = (
+                "\n6. EXTERNAL MCP APPS: For connected external apps listed with `mcp__*` tools above "
+                "(e.g. Gmail, GitHub, Slack, Figma, Notion, Calendar), ALWAYS delegate the matching "
+                "`mcp__*` tool(s) directly instead of opening a browser."
+            )
+            prompt = prompt.replace(_SPOKEN_STYLE_RULE, mcp_rule + "\n" + _SPOKEN_STYLE_RULE, 1)
+        return prompt
 
     def _build_parent_agent(self) -> Any:
         if self._parent_agent is not None:
