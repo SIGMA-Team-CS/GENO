@@ -76,7 +76,7 @@ sequenceDiagram
     participant DB as SQLite DB (history + memory)
     participant Agent as Solo Agent / LangGraph Team
     participant Tools as Linux & Web Tools
-    participant TTS as Edge-TTS & Player
+    participant TTS as Tiny-Voca (Local PyTorch) / Edge TTS Fallback & Player
     participant GUI as GUI Process (Home & History)
 
     Note over User,Audio: Phase 1: Hands-Free Capture
@@ -207,7 +207,7 @@ flowchart LR
     subgraph Storage["Local User Data & Security"]
         SQLite[("SQLite DB (~/.local/share/geno/geno.db)\nHistory, Preferences, Tasks, Vector Memory, Pre-Login JWT")]
         Keyring[("OS Keyring (secretstorage)\nLLM Keys, STT Keys, Main Auth JWT")]
-        HFCache[("HuggingFace Cache\nFaster-Whisper turbo (int8)")]
+        HFCache[("Local Model Store / HF Cache\nFaster-Whisper turbo (int8) + Tiny-Voca & CATT")]
         OllamaStore[("Ollama Store\nLocal Bilingual LLMs")]
     end
 
