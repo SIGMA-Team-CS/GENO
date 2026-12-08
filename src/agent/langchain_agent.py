@@ -2007,7 +2007,7 @@ class GenoLangChainAgent:
         tool_obj = self._tool_map.get(tool_name)
 
         if tool_obj is None:
-            log.error(
+            log.warning(
                 "Unknown tool requested: %s",
                 tool_name,
             )
@@ -2018,9 +2018,10 @@ class GenoLangChainAgent:
             return str(result)
 
         except Exception:
-            log.exception(
+            log.warning(
                 "Tool execution failed: %s",
                 tool_name,
+                exc_info=True,
             )
             return None
 
@@ -2302,7 +2303,7 @@ class GenoLangChainAgent:
             return final_text
 
         except Exception:
-            log.exception("Agent processing failed")
+            log.warning("Agent tool loop hit error; falling back to direct response.", exc_info=True)
 
             result = self.generate_response(text)
 

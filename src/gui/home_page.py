@@ -793,7 +793,10 @@ def _handle_google_auth():
 def _handle_forgot_password(email):
     if auth_overlay and auth_overlay.winfo_exists():
         if email and "@" in email:
-            auth_overlay.show_error(f"Reset link sent to {email}")
+            if hasattr(auth_overlay, "show_info"):
+                auth_overlay.show_info(f"Reset link sent to {email}")
+            else:
+                auth_overlay.show_error(f"Reset link sent to {email}")
         else:
             auth_overlay.show_error("Enter your email above first, then click Forgot password.")
 
@@ -851,11 +854,11 @@ def set_status(
     keep_reply = preserve_recent_reply and (time.monotonic() - _last_response_ts) < 8.0
 
     if stage == "paused":
-        status_tag.configure(text="●   P A U S E D", text_color="#F87171")
+        status_tag.configure(text="●   P A U S E D", text_color="#F59E0B")
         main_title.configure(text="Listening paused")
         if not keep_reply:
             sub_title.configure(text="Wake word 'GENO' is paused. Click the orb or Resume from the top bar.")
-        linux_text.configure(text="Paused", text_color="#F87171")
+        linux_text.configure(text="Paused", text_color="#F59E0B")
         return
 
     if stage == "generating_voice":
@@ -1889,9 +1892,11 @@ def _apply_daemon_event(event: dict) -> None:
             except Exception:
                 pass
         ok_flag = bool(event.get("ok"))
+        msg_txt = str(event.get("message") or ("Missing tools installed!" if ok_flag else "Install failed."))
+        lvl = "success" if ok_flag else ("warning" if "cancelled" in msg_txt.lower() else "error")
         _show_global_alert_toast(
-            str(event.get("message") or ("Missing tools installed!" if ok_flag else "Install failed.")),
-            level="success" if ok_flag else "error",
+            msg_txt,
+            level=lvl,
             duration_ms=6000,
         )
         return

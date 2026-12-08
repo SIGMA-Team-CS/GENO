@@ -2659,7 +2659,7 @@ def screen_controller(
     except (RuntimeError, LookupError, ValueError) as exc:
         return f"Error: {exc}"
     except Exception as exc:
-        log.exception("screen_controller error")
+        log.warning("screen_controller error: %s", exc, exc_info=True)
         return f"Failed to execute screen_controller('{act}'): {exc}"
 
 

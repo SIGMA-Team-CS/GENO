@@ -542,17 +542,26 @@ class GenoBackgroundService:
             for rec in result:
                 if isinstance(rec, dict):
                     executed_tools.append(rec)
-                    tname = rec.get("tool") or rec.get("action") or "tool"
-                    targs = rec.get("arguments") or {}
-                    tstatus = str(rec.get("status", "success")).lower()
-                    summary = f"{tname}({targs})" if targs else str(tname)
-                    self._emit_log("CMD", summary)
-                    if tstatus in ("failed", "error"):
-                        self._emit_log("ERR", f"{tname} failed")
-                    elif tstatus in ("rejected", "cancelled"):
-                        self._emit_log("INFO", f"{tname} cancelled by user")
+            any_tool_succeeded = any(
+                str(r.get("status", "success")).lower() not in ("failed", "error", "rejected", "cancelled")
+                for r in executed_tools
+            )
+            recovered_in_turn = (not error_code) and any_tool_succeeded
+            for rec in executed_tools:
+                tname = rec.get("tool") or rec.get("action") or "tool"
+                targs = rec.get("arguments") or {}
+                tstatus = str(rec.get("status", "success")).lower()
+                summary = f"{tname}({targs})" if targs else str(tname)
+                self._emit_log("CMD", summary)
+                if tstatus in ("failed", "error"):
+                    if recovered_in_turn:
+                        self._emit_log("INFO", f"{tname} retried with another approach")
                     else:
-                        self._emit_log("OK", f"{tname} completed")
+                        self._emit_log("ERR", f"{tname} failed")
+                elif tstatus in ("rejected", "cancelled"):
+                    self._emit_log("INFO", f"{tname} cancelled by user")
+                else:
+                    self._emit_log("OK", f"{tname} completed")
 
         if not message:
             log.warning(
@@ -690,7 +699,10 @@ class GenoBackgroundService:
                 return serialized
             except Exception as exc:
                 log.warning("External MCP sync (%s) failed: %s", reason, exc)
-                self._emit_log("ERR", f"MCP Client sync failed: {exc}")
+                if reason == "startup":
+                    self._emit_log("INFO", f"MCP Client sync deferred: {exc}")
+                else:
+                    self._emit_log("ERR", f"MCP Client sync failed: {exc}")
                 return {}
 
     def _shutdown_mcp(self) -> None:
@@ -1446,9 +1458,10 @@ class GenoBackgroundService:
                 retry_delay = min(10.0, 3.0 + (attempt - 1) * 2.0)
                 if attempt <= 3:
                     log.warning("Audio listener error on attempt %d (retrying in %.0fs): %s", attempt, retry_delay, exc)
+                    self._emit_log("INFO", f"Waiting for audio device — retrying in {int(retry_delay)}s...")
                 else:
                     log.debug("Audio listener still waiting for audio device (attempt %d): %s", attempt, exc)
-                self._emit_log("ERR", f"Audio device not ready ({exc}) — retrying in {int(retry_delay)}s...")
+                    self._emit_log("ERR", f"Audio device not ready ({exc}) — retrying in {int(retry_delay)}s...")
                 self._audio_retry_wake.clear()
                 self._audio_retry_wake.wait(timeout=retry_delay)
         log.info("Audio listener thread stopped.")

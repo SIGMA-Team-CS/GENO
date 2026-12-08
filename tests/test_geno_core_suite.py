@@ -692,9 +692,11 @@ class TestNewTools(unittest.TestCase):
 
             ready_evt = threading.Event()
             stop_evt = threading.Event()
+            clears = []
             with patch.object(sl, "is_login_or_lock_screen", side_effect=lambda: (locked_state["locked"], locked_state["mode"])), \
                  patch.object(sl, "ydotool_type", side_effect=lambda txt, delay_ms=35: typed.append(txt)), \
                  patch.object(sl, "ydotool_press_enter", side_effect=lambda: enters.append(1)), \
+                 patch.object(sl, "ydotool_clear_input", side_effect=lambda: clears.append(1)), \
                  patch.object(sl.time, "sleep", return_value=None):
                 t = threading.Thread(
                     target=sl.serve_login_helper,
@@ -716,13 +718,35 @@ class TestNewTools(unittest.TestCase):
                     self.assertIn("session_not_locked", err_u)
                     self.assertEqual(typed, [])
 
-                    # Must SUCCEED when on lock screen!
+                    # Must SUCCEED when on lock screen (no pre-Enter)!
                     locked_state["locked"] = True
                     locked_state["mode"] = "locked"
                     ok_l, msg_l = sl.send_system_login_password("1234", socket_path=sock_path)
                     self.assertTrue(ok_l, msg_l)
                     self.assertEqual(typed, ["1234"])
                     self.assertEqual(len(enters), 1)
+                    self.assertEqual(len(clears), 0)
+
+                    # GDM Attempt 1: opens password box (pre-Enter) + submits (2 Enters total)
+                    typed.clear()
+                    enters.clear()
+                    clears.clear()
+                    locked_state["mode"] = "gdm"
+                    ok_g1, msg_g1 = sl.send_system_login_password("wrong1", socket_path=sock_path)
+                    self.assertTrue(ok_g1, msg_g1)
+                    self.assertEqual(typed, ["wrong1"])
+                    self.assertEqual(len(enters), 2)
+                    self.assertEqual(len(clears), 0)
+
+                    # GDM Attempt 2 (retry after wrong password): NO extra pre-Enter (1 Enter only + Ctrl+A/Backspace clear!)
+                    typed.clear()
+                    enters.clear()
+                    clears.clear()
+                    ok_g2, msg_g2 = sl.send_system_login_password("right2", socket_path=sock_path)
+                    self.assertTrue(ok_g2, msg_g2)
+                    self.assertEqual(typed, ["right2"])
+                    self.assertEqual(len(enters), 1)
+                    self.assertEqual(len(clears), 1)
                 finally:
                     stop_evt.set()
                     t.join(timeout=2.0)

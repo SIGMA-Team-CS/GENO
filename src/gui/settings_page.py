@@ -2077,7 +2077,12 @@ class GenoSettingsPage(ctk.CTkFrame):
                         self.on_sys_deps_changed()
                     except Exception:
                         pass
-                self.show_toast(msg, accent=TEXT_GREEN if ok else ACCENT_RED, duration_ms=5500)
+                toast_acc = (
+                    TEXT_GREEN
+                    if ok
+                    else ("#F59E0B" if "cancelled" in str(msg).lower() else ACCENT_RED)
+                )
+                self.show_toast(msg, accent=toast_acc, duration_ms=5500)
 
             if self.winfo_exists():
                 self.after(0, _done)
@@ -5217,7 +5222,7 @@ class GenoSettingsPage(ctk.CTkFrame):
     # ==========================================================================
     #  BOTTOM-LEFT TOAST NOTIFICATION
     # ==========================================================================
-    def show_toast(self, message: str, accent=ACCENT_RED, duration_ms=3000):
+    def show_toast(self, message: str, accent=TEXT_SECONDARY, duration_ms=3000):
         if self.toast_timer:
             self.after_cancel(self.toast_timer)
         if self.toast_frame and self.toast_frame.winfo_exists():

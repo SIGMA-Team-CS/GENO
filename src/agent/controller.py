@@ -83,7 +83,7 @@ class GenoController:
             # Fallback if a custom/older agent only accepts (user_text, assistant_text)
             save_fn(user_text, assistant_text)
         except Exception:
-            log.exception("Failed to record turn into agent memory")
+            log.warning("Failed to record turn into agent memory", exc_info=True)
 
     def _resolve_active_language(self, text: str) -> str:
         """Honor explicit `stt_language` ('ar'|'en') from Settings; fall back to auto-detection."""

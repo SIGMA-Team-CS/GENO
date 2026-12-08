@@ -54,8 +54,18 @@ _UI_DEV_DESTROY = 0x5502
 _UI_DEV_SETUP = 0x405C5503   # _IOW('U', 3, struct uinput_setup [92 bytes])
 _UI_SET_EVBIT = 0x40045564   # _IOW('U', 100, int)
 _UI_SET_KEYBIT = 0x40045565  # _IOW('U', 101, int)
+_KEY_ESC = 1
+_KEY_BACKSPACE = 14
 _KEY_ENTER = 28
+_KEY_LEFTCTRL = 29
+_KEY_A = 30
 _KEY_LEFTSHIFT = 42
+
+# GNOME GDM keeps the password input field open after a failed password attempt for ~60s
+# before auto-cancelling back to the user list. Tracking this window avoids pressing an extra
+# Enter on retry (which would submit an empty password and trigger a PAM lockout delay).
+_GDM_PROMPT_OPEN_TTL_S = 55.0
+_PAM_RETRY_COOLDOWN_S = 3.0
 
 # US-QWERTY ASCII -> (evdev_keycode, needs_shift)
 _ASCII_KEYMAP: dict[str, tuple[int, bool]] = {
@@ -124,7 +134,14 @@ class _UInputKeyboard:
         try:
             fcntl.ioctl(fd, _UI_SET_EVBIT, _EV_KEY)
             fcntl.ioctl(fd, _UI_SET_EVBIT, _EV_SYN)
-            all_codes = {code for code, _ in _ASCII_KEYMAP.values()} | {_KEY_ENTER, _KEY_LEFTSHIFT}
+            all_codes = {code for code, _ in _ASCII_KEYMAP.values()} | {
+                _KEY_ESC,
+                _KEY_BACKSPACE,
+                _KEY_ENTER,
+                _KEY_LEFTCTRL,
+                _KEY_A,
+                _KEY_LEFTSHIFT,
+            }
             for code in sorted(all_codes):
                 fcntl.ioctl(fd, _UI_SET_KEYBIT, code)
             name = b"GENO Voice Login Keyboard"
@@ -180,6 +197,22 @@ class _UInputKeyboard:
 
     def press_enter(self) -> None:
         self.press_key(_KEY_ENTER, shift=False, delay_s=0.04)
+
+    def clear_input(self) -> None:
+        """Select all (`Ctrl+A`) and press `Backspace` to clear any leftover characters safely."""
+        self._emit(_EV_KEY, _KEY_LEFTCTRL, 1)
+        self._syn()
+        time.sleep(0.01)
+        self._emit(_EV_KEY, _KEY_A, 1)
+        self._syn()
+        time.sleep(0.015)
+        self._emit(_EV_KEY, _KEY_A, 0)
+        self._syn()
+        time.sleep(0.01)
+        self._emit(_EV_KEY, _KEY_LEFTCTRL, 0)
+        self._syn()
+        time.sleep(0.03)
+        self.press_key(_KEY_BACKSPACE, shift=False, delay_s=0.04)
 
     def close(self) -> None:
         fd = self._fd
@@ -377,6 +410,28 @@ def ydotool_press_enter() -> None:
     _run_ydotool(["key", "28:1", "28:0"], timeout=5)
 
 
+def ydotool_clear_input() -> None:
+    """Clear the focused password input via `Ctrl+A` + `Backspace` (never submits Enter)."""
+    kb = _get_uinput_keyboard()
+    if kb is not None:
+        try:
+            kb.clear_input()
+            return
+        except OSError as exc:
+            _log(f"/dev/uinput clear_input failed ({exc}); recreating virtual keyboard")
+            _close_uinput_keyboard()
+            kb2 = _get_uinput_keyboard()
+            if kb2 is not None:
+                kb2.clear_input()
+                return
+    try:
+        _run_ydotool(["key", "29:1", "30:1", "30:0", "29:0"], timeout=5)
+        time.sleep(0.03)
+        _run_ydotool(["key", "14:1", "14:0"], timeout=5)
+    except Exception as exc:
+        _log(f"ydotool clear_input fallback skipped: {exc}")
+
+
 def gdm_ready() -> bool:
     try:
         res = subprocess.run(
@@ -467,15 +522,25 @@ def is_login_or_lock_screen() -> Tuple[bool, str]:
     return False, "unlocked"
 
 
-def _perform_login_keystrokes(password: str, *, mode: str = "locked", press_enter_before: Optional[bool] = None) -> None:
-    """Type the password into GDM or the GNOME lock screen using ydotool."""
+def _perform_login_keystrokes(
+    password: str,
+    *,
+    mode: str = "locked",
+    press_enter_before: Optional[bool] = None,
+    clear_before: bool = False,
+) -> None:
+    """Type the password into GDM or the GNOME lock screen using `/dev/uinput` or `ydotool`."""
     need_pre_enter = (mode == "gdm") if press_enter_before is None else bool(press_enter_before)
     if need_pre_enter:
         _log("Pressing Enter to open GDM password box")
         ydotool_press_enter()
         time.sleep(0.8)
+    elif clear_before:
+        _log(f"Clearing existing password field before retry (mode={mode})")
+        ydotool_clear_input()
+        time.sleep(0.15)
 
-    _log(f"Typing login password via ydotool (mode={mode}, len={len(password)})")
+    _log(f"Typing login password (mode={mode}, len={len(password)}, pre_enter={need_pre_enter}, clear={clear_before})")
     ydotool_type(password, delay_ms=35)
     time.sleep(0.35)
     ydotool_press_enter()
@@ -540,6 +605,11 @@ def serve_login_helper(
         ready_event.set()
     _log(f"geno-login-helper listening on {socket_path} (allowed_uid={allowed_uid})")
     recent_attempts: deque[float] = deque(maxlen=_MAX_ATTEMPTS_PER_MIN)
+    # Track whether GDM's password prompt is already open (after a previous attempt) so retries
+    # do NOT press an extra Enter (which submits an empty password and triggers PAM lockout).
+    gdm_prompt_open_until: float = 0.0
+    last_attempt_at: float = 0.0
+    last_attempt_mode: str = ""
 
     try:
         while stop_event is None or not stop_event.is_set():
@@ -569,6 +639,11 @@ def serve_login_helper(
                 action = str(req.get("action") or "").strip().lower()
                 if action == "ping":
                     allowed_now, mode = is_login_or_lock_screen()
+                    if mode != "gdm":
+                        gdm_prompt_open_until = 0.0
+                    if not allowed_now:
+                        last_attempt_at = 0.0
+                        last_attempt_mode = ""
                     conn.sendall(
                         json.dumps({"ok": True, "screen_locked": allowed_now, "mode": mode}).encode("utf-8")
                     )
@@ -587,7 +662,11 @@ def serve_login_helper(
                     continue
 
                 allowed_now, mode = is_login_or_lock_screen()
+                if mode != "gdm":
+                    gdm_prompt_open_until = 0.0
                 if not allowed_now and not req.get("force_test"):
+                    last_attempt_at = 0.0
+                    last_attempt_mode = ""
                     _log("Refused login password injection while desktop session is unlocked")
                     conn.sendall(json.dumps({"ok": False, "error": "session_not_locked"}).encode("utf-8"))
                     continue
@@ -597,16 +676,55 @@ def serve_login_helper(
                     conn.sendall(json.dumps({"ok": False, "error": "invalid_password"}).encode("utf-8"))
                     continue
 
-                recent_attempts.append(now)
+                # Determine whether GDM's password box is already open from a recent retry
+                explicit_pre_enter = req.get("press_enter_before")
+                is_retry_same_mode = (
+                    last_attempt_at > 0.0
+                    and last_attempt_mode == mode
+                    and (now - last_attempt_at) < _GDM_PROMPT_OPEN_TTL_S
+                )
+                if explicit_pre_enter is not None:
+                    eff_pre_enter = bool(explicit_pre_enter)
+                elif mode == "gdm":
+                    eff_pre_enter = not (gdm_prompt_open_until > now)
+                else:
+                    eff_pre_enter = False
+
+                eff_clear_before = bool(req.get("clear_before", is_retry_same_mode and not eff_pre_enter))
+
+                # Wait out brief PAM rejection spin-lock if retrying immediately after a wrong password
+                if is_retry_same_mode and not req.get("force_test"):
+                    since_last = now - last_attempt_at
+                    if 0.0 < since_last < _PAM_RETRY_COOLDOWN_S:
+                        wait_s = _PAM_RETRY_COOLDOWN_S - since_last
+                        _log(f"Waiting {wait_s:.2f}s for PAM retry cooldown before typing")
+                        time.sleep(wait_s)
+
+                recent_attempts.append(time.monotonic())
                 try:
                     _perform_login_keystrokes(
                         password,
                         mode=mode,
-                        press_enter_before=req.get("press_enter_before"),
+                        press_enter_before=eff_pre_enter,
+                        clear_before=eff_clear_before,
                     )
-                    conn.sendall(json.dumps({"ok": True, "mode": mode}).encode("utf-8"))
+                    done_at = time.monotonic()
+                    last_attempt_at = done_at
+                    last_attempt_mode = mode
+                    if mode == "gdm":
+                        gdm_prompt_open_until = done_at + _GDM_PROMPT_OPEN_TTL_S
+                    conn.sendall(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "mode": mode,
+                                "pre_enter": eff_pre_enter,
+                                "cleared": eff_clear_before,
+                            }
+                        ).encode("utf-8")
+                    )
                 except Exception as exc:
-                    _log(f"ydotool execution failed: {exc}")
+                    _log(f"Login keystroke execution failed: {exc}")
                     conn.sendall(json.dumps({"ok": False, "error": f"ydotool_error: {exc}"}).encode("utf-8"))
     finally:
         srv.close()

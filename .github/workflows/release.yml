@@ -33,7 +33,7 @@ jobs:
 
     steps:
       - name: Checkout repository (with full tag history)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -102,7 +102,7 @@ jobs:
           python3.14 -c "import _tkinter; print('Tkinter OK:', _tkinter.__file__)"
 
       - name: Cache pip packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-py314-${{ hashFiles('requirements.txt') }}
@@ -122,7 +122,7 @@ jobs:
             tests/test_lazy_gui_imports.py -v
 
       - name: Cache portable runtime assets
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: packaging/cache
           key: geno-runtime-cache-py314-tk86-v1
