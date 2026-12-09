@@ -402,20 +402,60 @@ def _build_shell_confirmation_middleware(
                     log.info("Executing user-approved MCP tool '%s' on %s", desc.remote_name, desc.server_name)
                     return handler(request)
 
-        # 1. Always confirm file/folder deletion (move to Trash) via `file_manager` / `file_search`
+        # 1. Always validate & confirm file/folder deletion (move to Trash) via `file_manager` / `file_search`
         if tc_name in ("file_manager", "file_search"):
             args = tc.get("args") or {}
             act = str(args.get("action") or "").strip().lower()
-            if act in ("delete", "remove", "rm", "unlink", "rmdir", "trash") and confirm_destructive:
+            if act in ("delete", "remove", "rm", "del", "unlink", "rmdir", "trash"):
                 target_path = str(args.get("path") or args.get("query") or "").strip()
-                log.info("Requesting user confirmation before deleting path: %s", target_path)
+                resolved_target = None
+                try:
+                    from tools.file_manager import _is_protected_delete_target, _resolve_user_path
+
+                    resolved_target = _resolve_user_path(target_path)
+                    if resolved_target is None or not resolved_target.exists():
+                        log.info(
+                            "Skipping delete confirmation — path does not exist: %s",
+                            target_path,
+                        )
+                        return ToolMessage(
+                            content=(
+                                f"Error: Path '{target_path}' does not exist. "
+                                "Do NOT guess filenames — call file_manager(action='search', query=..., search_path=...) "
+                                "FIRST to find the exact existing file path before requesting deletion."
+                            ),
+                            tool_call_id=tc.get("id") or "call_delete_missing",
+                            name=tc_name,
+                        )
+                    if _is_protected_delete_target(resolved_target):
+                        log.warning(
+                            "Blocked delete of protected directory before confirmation: %s",
+                            resolved_target,
+                        )
+                        return ToolMessage(
+                            content=(
+                                f"Error: Refusing to delete protected directory '{resolved_target}'. "
+                                "To delete a specific file inside it, call file_manager(action='search', search_path=..., query=...) "
+                                "FIRST to get the exact file path."
+                            ),
+                            tool_call_id=tc.get("id") or "call_delete_protected",
+                            name=tc_name,
+                        )
+                except Exception:
+                    pass
+
+                if not confirm_destructive:
+                    return handler(request)
+
+                display_path = str(resolved_target) if resolved_target is not None else target_path
+                log.info("Requesting user confirmation before deleting path: %s", display_path)
                 approved = interrupt(
                     {
                         "tool": tc_name,
                         "action": "delete",
-                        "path": target_path,
-                        "script": f"trash {target_path}",
-                        "reason": f"moving '{target_path}' to Trash",
+                        "path": display_path,
+                        "script": f"trash {display_path}",
+                        "reason": f"moving '{display_path}' to Trash",
                     }
                 )
                 if not approved:
@@ -423,14 +463,14 @@ def _build_shell_confirmation_middleware(
                         content=json.dumps(
                             {
                                 "status": "rejected",
-                                "reason": f"User declined deleting '{target_path}'. Do NOT delete it.",
+                                "reason": f"User declined deleting '{display_path}'. Do NOT delete it.",
                             },
                             ensure_ascii=False,
                         ),
                         tool_call_id=tc.get("id") or "call_delete_rejected",
                         name=tc_name,
                     )
-                log.info("Executing user-approved delete for path: %s", target_path)
+                log.info("Executing user-approved delete for path: %s", display_path)
                 return handler(request)
 
         # 1b. Always confirm destructive PC power actions (`shutdown`, `reboot`, `suspend`, `logout`)

@@ -927,32 +927,51 @@ class TestNewTools(unittest.TestCase):
         self.assertEqual(res_list, "LIST_OK")
         self.assertEqual(ran["n"], 1)
 
-        # 3) file_manager(action='delete') rejected -> must NOT call handler!
-        deleted = {"n": 0}
-        captured_payload: dict = {}
-        req_del = SimpleNamespace(
-            tool_call={"name": "file_manager", "id": "c2", "args": {"action": "delete", "path": "/home/cobra/test_dir"}}
+        # 3) file_manager(action='delete') on non-existent or protected path must reject BEFORE interrupt()
+        missing_interrupts: list = []
+        req_missing = SimpleNamespace(
+            tool_call={"name": "file_manager", "id": "c2m", "args": {"action": "delete", "path": "/tmp/geno_nonexistent_test_file_xyz"}}
         )
+        req_desktop = SimpleNamespace(
+            tool_call={"name": "file_manager", "id": "c2p", "args": {"action": "delete", "path": str(Path.home() / "Desktop")}}
+        )
+        with patch.object(la, "interrupt", side_effect=lambda p: (missing_interrupts.append(p), True)[1]):
+            res_missing = mw.wrap_tool_call(req_missing, lambda _r: "SHOULD_NOT_RUN")
+            res_desktop = mw.wrap_tool_call(req_desktop, lambda _r: "SHOULD_NOT_RUN")
+        self.assertEqual(missing_interrupts, [])
+        self.assertIn("does not exist", str(res_missing.content))
+        self.assertIn("protected directory", str(res_desktop.content).lower())
 
-        def _fake_interrupt_reject(payload):
-            captured_payload.update(payload)
-            return False
+        # 4) file_manager(action='delete') on real existing path: rejected -> must NOT call handler; approved -> executes!
+        import tempfile
 
-        with patch.object(la, "interrupt", side_effect=_fake_interrupt_reject):
-            res_rej = mw.wrap_tool_call(req_del, lambda _r: (deleted.__setitem__("n", deleted["n"] + 1) or "DELETED"))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            real_target = Path(tmpdir) / "test_dir"
+            real_target.mkdir()
+            deleted = {"n": 0}
+            captured_payload: dict = {}
+            req_del = SimpleNamespace(
+                tool_call={"name": "file_manager", "id": "c2", "args": {"action": "delete", "path": str(real_target)}}
+            )
 
-        self.assertEqual(deleted["n"], 0)
-        self.assertEqual(captured_payload.get("tool"), "file_manager")
-        self.assertEqual(captured_payload.get("action"), "delete")
-        self.assertEqual(captured_payload.get("path"), "/home/cobra/test_dir")
-        rej_body = json.loads(res_rej.content)
-        self.assertEqual(rej_body["status"], "rejected")
+            def _fake_interrupt_reject(payload):
+                captured_payload.update(payload)
+                return False
 
-        # 4) file_manager(action='delete') approved -> executes handler!
-        with patch.object(la, "interrupt", return_value=True):
-            res_ok = mw.wrap_tool_call(req_del, lambda _r: (deleted.__setitem__("n", deleted["n"] + 1) or "DELETED"))
-        self.assertEqual(deleted["n"], 1)
-        self.assertEqual(res_ok, "DELETED")
+            with patch.object(la, "interrupt", side_effect=_fake_interrupt_reject):
+                res_rej = mw.wrap_tool_call(req_del, lambda _r: (deleted.__setitem__("n", deleted["n"] + 1) or "DELETED"))
+
+            self.assertEqual(deleted["n"], 0)
+            self.assertEqual(captured_payload.get("tool"), "file_manager")
+            self.assertEqual(captured_payload.get("action"), "delete")
+            self.assertEqual(captured_payload.get("path"), str(real_target.resolve()))
+            rej_body = json.loads(res_rej.content)
+            self.assertEqual(rej_body["status"], "rejected")
+
+            with patch.object(la, "interrupt", return_value=True):
+                res_ok = mw.wrap_tool_call(req_del, lambda _r: (deleted.__setitem__("n", deleted["n"] + 1) or "DELETED"))
+            self.assertEqual(deleted["n"], 1)
+            self.assertEqual(res_ok, "DELETED")
 
         # 5) GenoController._handle_react_turn must format Arabic/English delete confirmation cleanly
         from agent.controller import GenoController, State

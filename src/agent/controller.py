@@ -593,21 +593,51 @@ class GenoController:
                 return
 
             pending = self._pending_interrupt or {}
-            if str(pending.get("kind") or "").lower() == "mcp":
-                srv_name = str(pending.get("server_name") or "external app")
-                rem_action = str(pending.get("remote_tool") or "action").replace("_", " ")
-                pending_desc = f"Pending external action '{rem_action}' on {srv_name}."
+            is_ar = (self.current_language or "ar").lower().startswith("ar")
+            tool_name_p = str(pending.get("tool") or "").strip().lower()
+            kind_p = str(pending.get("kind") or "").strip().lower()
+            action_p = str(pending.get("action") or "").strip().lower()
+
+            if kind_p == "mcp" or tool_name_p.startswith("mcp__"):
+                srv_name = str(pending.get("server_name") or pending.get("server_id") or "external app").strip()
+                rem_action = str(pending.get("remote_tool") or tool_name_p).replace("_", " ").replace("-", " ").strip()
+                response = (
+                    f"لَمْ أَفْهَمْ رَدَّكَ. هَلْ تُرِيدُ تَنْفِيذَ {rem_action} عَلَى {srv_name}؟ قُلْ نَعَمْ أَوْ لَا"
+                    if is_ar
+                    else f"I didn't catch that. Should I run {rem_action} on {srv_name}? Please say yes or no."
+                )
+            elif tool_name_p in ("file_manager", "file_search") and action_p == "delete":
+                target_path = str(pending.get("path") or "").strip()
+                short_name = os.path.basename(target_path.rstrip("/\\")) or target_path or "this item"
+                response = (
+                    f"لَمْ أَفْهَمْ رَدَّكَ. هَلْ تُرِيدُ نَقْلَ {short_name} إِلَى سَلَّةِ الْمَحْذُوفَاتِ؟ قُلْ نَعَمْ أَوْ لَا"
+                    if is_ar
+                    else f"I didn't catch that. Should I move {short_name} to Trash? Please say yes or no."
+                )
+            elif tool_name_p == "system_power" and action_p in ("shutdown", "reboot", "suspend", "logout"):
+                power_labels_ar = {
+                    "shutdown": "إِيقَافَ تَشْغِيلِ الْجِهَازِ",
+                    "reboot": "إِعَادَةَ تَشْغِيلِ الْجِهَازِ",
+                    "suspend": "وَضْعَ الْجِهَازِ فِي وَضْعِ السُّكُونِ",
+                    "logout": "تَسْجِيلَ الْخُرُوجِ مِنَ الْجَلْسَةِ",
+                }
+                power_labels_en = {
+                    "shutdown": "shut down the computer",
+                    "reboot": "restart the computer",
+                    "suspend": "put the computer to sleep",
+                    "logout": "log out of your session",
+                }
+                response = (
+                    f"لَمْ أَفْهَمْ رَدَّكَ. هَلْ تُرِيدُ {power_labels_ar[action_p]}؟ قُلْ نَعَمْ أَوْ لَا"
+                    if is_ar
+                    else f"I didn't catch that. Should I {power_labels_en[action_p]}? Please say yes or no."
+                )
             else:
-                pending_desc = f"Pending shell command: {pending.get('script', '')}."
-            response = self._llm_response(
-                tool_name="confirmation",
-                tool_result=(
-                    f"{pending_desc} "
-                    f"The user replied '{text}', which was unclear. "
-                    "Briefly ask them to answer yes or no to proceed. "
-                    "Do not execute any action or invent new details."
-                ),
-            )
+                response = (
+                    "لَمْ أَفْهَمْ رَدَّكَ. هَلْ تُرِيدُ تَنْفِيذَ الْأَمْرِ؟ قُلْ نَعَمْ أَوْ لَا"
+                    if is_ar
+                    else "I didn't catch that. Should I proceed with the command? Please say yes or no."
+                )
             self.on_result(
                 None,
                 awaiting_confirmation=True,

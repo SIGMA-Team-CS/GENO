@@ -1241,14 +1241,46 @@ class GenoBackgroundService:
                     else:
                         stt_log_msg = f"Transcribing voice command via Cloud Whisper ({lang_badge})..."
                     self._emit_log("INFO", stt_log_msg)
+
+                    stt_aborted = threading.Event()
+
+                    def _transcribe_cancellable_sync() -> Optional[str]:
+                        done_ev = threading.Event()
+                        holder: Dict[str, Any] = {"text": None, "exc": None}
+
+                        def _stt_worker() -> None:
+                            try:
+                                holder["text"] = sound_to_text(
+                                    str(audio_path),
+                                    process_offline=use_offline_stt,
+                                    stt_mode=stt_mode,
+                                    prelogin_mode=locked_prelogin,
+                                    language=stt_lang,
+                                )
+                            except Exception as exc:
+                                holder["exc"] = exc
+                            finally:
+                                done_ev.set()
+                                if stt_aborted.is_set():
+                                    try:
+                                        delete_audio(str(audio_path))
+                                    except Exception:
+                                        pass
+
+                        threading.Thread(target=_stt_worker, name="geno-stt-transcribe", daemon=True).start()
+                        while not done_ev.wait(timeout=0.05):
+                            if self._stop_event.is_set() or self._cancel_turn_event.is_set():
+                                stt_aborted.set()
+                                return None
+                        if self._stop_event.is_set() or self._cancel_turn_event.is_set():
+                            stt_aborted.set()
+                            return None
+                        if holder["exc"] is not None:
+                            raise holder["exc"]
+                        return holder["text"]
+
                     try:
-                        transcript = sound_to_text(
-                            str(audio_path),
-                            process_offline=use_offline_stt,
-                            stt_mode=stt_mode,
-                            prelogin_mode=locked_prelogin,
-                            language=stt_lang,
-                        )
+                        transcript = _transcribe_cancellable_sync()
                     except STTNotConfiguredError as exc:
                         if self._cancel_turn_event.is_set():
                             continue
@@ -1265,10 +1297,11 @@ class GenoBackgroundService:
                         self._emit_log("ERR", f"Speech-to-text failed: {exc}")
                         continue
                     finally:
-                        try:
-                            delete_audio(str(audio_path))
-                        except Exception:
-                            log.exception("Audio deletion error")
+                        if not stt_aborted.is_set():
+                            try:
+                                delete_audio(str(audio_path))
+                            except Exception:
+                                log.exception("Audio deletion error")
 
                     if self._cancel_turn_event.is_set():
                         continue

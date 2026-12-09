@@ -562,9 +562,14 @@ def _is_ar_or_en_letter(ch: str) -> bool:
     return False
 
 
+_NON_ARABIC_EXT_CHARS = frozenset("\u0679\u067E\u0686\u0688\u0691\u0698\u06AF\u06BA\u06BE\u06C1\u06D2")
+
+
 def _has_foreign_script(text: str) -> bool:
-    """Return True if text contains letters outside Arabic and English (e.g. CJK, Cyrillic, Hindi, Turkish)."""
+    """Return True if text contains letters outside standard Arabic and English (e.g. CJK, Cyrillic, Hindi, Urdu/Persian-only)."""
     for ch in text or "":
+        if ch in _NON_ARABIC_EXT_CHARS:
+            return True
         if ch.isalpha() and not _is_ar_or_en_letter(ch):
             return True
     return False

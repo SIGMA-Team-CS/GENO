@@ -548,15 +548,12 @@ class SherpaKwsEngine:
                 if self._manual_stop_event is not None and self._manual_stop_event.is_set():
                     self._manual_stop_event.clear()
                     if self._listener.is_recording:
-                        if has_spoken:
-                            log("\n[Manual Stop -> Processing recorded command]")
-                            has_spoken = self._finish_recording(trim_trailing_seconds=0.0, has_spoken=True)
-                        else:
-                            self._listener.cancel_recording()
-                            self._reset_kws_stream()
-                            self._emit_state("waiting")
-                            self._play_sound_async(self._stop_sound)
-                            has_spoken = False
+                        log("\n[Manual Stop -> Recording cancelled by user]")
+                        self._listener.cancel_recording()
+                        self._reset_kws_stream()
+                        self._emit_state("waiting")
+                        self._play_sound_async(self._stop_sound)
+                        has_spoken = False
                     else:
                         self._emit_state("waiting")
                     continue
