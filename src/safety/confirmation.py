@@ -5,6 +5,30 @@ import re
 from typing import Optional
 
 
+ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
+LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+
+
+def detect_script_language(text: str, *, default: Optional[str] = "en") -> Optional[str]:
+    """Detect Arabic vs. English from real script letters (ignoring Arabic punctuation like `،`)."""
+    clean = (text or "").strip()
+    if not clean:
+        return default
+    ar_letters = len(ARABIC_LETTER_RE.findall(clean))
+    en_letters = len(LATIN_LETTER_RE.findall(clean))
+    if ar_letters == 0:
+        return "en" if en_letters > 0 else default
+    if en_letters == 0:
+        return "ar"
+    words = [w for w in re.split(r"\s+", clean) if w]
+    ar_words = sum(1 for w in words if ARABIC_LETTER_RE.search(w))
+    en_words = sum(1 for w in words if LATIN_LETTER_RE.search(w) and not ARABIC_LETTER_RE.search(w))
+    first_is_ar = bool(words and ARABIC_LETTER_RE.search(words[0]))
+    if first_is_ar or ar_words >= en_words:
+        return "ar"
+    return "en"
+
+
 class ConfirmationResult(str, Enum):
     YES = "yes"
     NO = "no"
@@ -23,7 +47,8 @@ class ConfirmationHandler:
 
     NO_WORDS = {
         "no", "nope", "nah", "cancel", "cancelled", "stop", "abort", "decline", "never mind", "dont", "don't",
-        "لا", "لأ", "الغاء", "الغي", "مش موافق", "بلاش", "توقف", "وقف", "ارفض", "لا شكرا", "مش عايز",
+        "لا", "لأ", "لآ", "لاء", "لاا", "لأه", "لأا", "لے",
+        "الغاء", "الغي", "مش موافق", "بلاش", "توقف", "وقف", "ارفض", "لا شكرا", "مش عايز",
     }
 
     _DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
@@ -85,24 +110,9 @@ class ConfirmationHandler:
 
         return ConfirmationResult.UNKNOWN
 
-    _AR_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
-    _LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+    _AR_LETTER_RE = ARABIC_LETTER_RE
+    _LATIN_LETTER_RE = LATIN_LETTER_RE
 
     def detect_language(self, text: str) -> str:
         """Detect Arabic vs. English from real script letters (ignoring Arabic punctuation like `،`)."""
-        clean = (text or "").strip()
-        if not clean:
-            return "en"
-        ar_letters = len(self._AR_LETTER_RE.findall(clean))
-        if ar_letters == 0:
-            return "en"
-        en_letters = len(self._LATIN_LETTER_RE.findall(clean))
-        if en_letters == 0:
-            return "ar"
-        words = [w for w in re.split(r"\s+", clean) if w]
-        ar_words = sum(1 for w in words if self._AR_LETTER_RE.search(w))
-        en_words = sum(1 for w in words if self._LATIN_LETTER_RE.search(w) and not self._AR_LETTER_RE.search(w))
-        first_is_ar = bool(words and self._AR_LETTER_RE.search(words[0]))
-        if first_is_ar or ar_words >= en_words:
-            return "ar"
-        return "en"
+        return detect_script_language(text, default="en") or "en"

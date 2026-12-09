@@ -65,7 +65,8 @@ voice = [
 ]
 tts-local = [
     "onnxruntime>=1.20.0",
-    "catt-tashkeel==1.0.2",
+    # NOTE: Install `catt-tashkeel==1.0.2` separately with `--no-deps` (matching requirements.txt & CI)
+    # because its wheel metadata requires the ~375 MB `onnxruntime-gpu` package instead of CPU `onnxruntime`.
     "huggingface_hub>=0.24.0",
     "soundfile>=0.12.1",
 ]

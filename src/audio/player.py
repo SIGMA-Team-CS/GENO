@@ -24,6 +24,8 @@ class Player:
 
     def _play_file_cli_fallback(self, file_path: str, volume: float | None, stop_event: threading.Event | None) -> bool:
         """Fallback to PipeWire/PulseAudio native CLI player if PortAudio output fails on GDM."""
+        if self._stop_event.is_set() or (stop_event is not None and stop_event.is_set()):
+            return False
         cmd: list[str] | None = None
         if shutil.which("pw-play"):
             vol_f = 1.0 if volume is None else max(0.05, min(1.0, float(volume) / 100.0))
@@ -50,8 +52,12 @@ class Player:
                 if self._stop_event.is_set() or (stop_event is not None and stop_event.is_set()):
                     try:
                         proc.terminate()
-                    except OSError:
-                        pass
+                        proc.wait(timeout=0.3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                     return False
                 if time.monotonic() >= deadline:
                     try:
@@ -90,7 +96,7 @@ class Player:
 
         try:
             data, fs = sf.read(file_path, dtype="float32")
-            if stop_event is not None and stop_event.is_set():
+            if self._stop_event.is_set() or (stop_event is not None and stop_event.is_set()):
                 return False
             if gain < 0.999:
                 data = np.clip(data * gain, -1.0, 1.0)
@@ -100,7 +106,10 @@ class Player:
             deadline = time.monotonic() + duration_s + 0.5
             while time.monotonic() < deadline:
                 if self._stop_event.is_set() or (stop_event is not None and stop_event.is_set()):
-                    sd.stop()
+                    try:
+                        sd.stop()
+                    except Exception:
+                        pass
                     return False
                 try:
                     stream = sd.get_stream()
@@ -111,6 +120,8 @@ class Player:
                 time.sleep(0.025)
             return not (self._stop_event.is_set() or (stop_event is not None and stop_event.is_set()))
         except Exception:
+            if self._stop_event.is_set() or (stop_event is not None and stop_event.is_set()):
+                return False
             return self._play_file_cli_fallback(str(file_path), vol_pct, stop_event)
 
     def stop(self):

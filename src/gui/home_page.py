@@ -909,13 +909,28 @@ def toggle_listening():
     - غير كده: يبدأ أو يوقف تسجيل أمر صوتي فوراً بدون تعطيل كلمة GENO.
     """
     if system_status in ("reasoning", "speaking"):
-        set_status("waiting", detail="Stopped. Press Space or click the orb to speak.")
+        set_status("waiting", detail="Stopping...")
         if GenoIPCClient is not None:
             def _interrupt():
                 client = GenoIPCClient()
                 reply = client.interrupt()
                 if reply and reply.get("ok"):
-                    _gui_event_queue.put({"event": "status", "status": "waiting"})
+                    if reply.get("still_cancelling"):
+                        _gui_event_queue.put(
+                            {
+                                "event": "status",
+                                "status": "reasoning",
+                                "detail": "Stopping current request...",
+                            }
+                        )
+                    else:
+                        _gui_event_queue.put(
+                            {
+                                "event": "status",
+                                "status": "waiting",
+                                "detail": "Stopped. Press Space or click the orb to speak.",
+                            }
+                        )
             threading.Thread(target=_interrupt, name="geno-gui-interrupt", daemon=True).start()
         return
 
@@ -934,8 +949,16 @@ def toggle_listening():
                 action = reply.get("action")
                 if action == "start_recording":
                     _gui_event_queue.put({"event": "status", "status": "listening"})
-                elif action == "stop_recording":
+                elif action in ("stop_recording", "interrupted"):
                     _gui_event_queue.put({"event": "status", "status": "waiting"})
+            elif reply and reply.get("error") == "busy":
+                _gui_event_queue.put(
+                    {
+                        "event": "log",
+                        "level": "INFO",
+                        "message": "Still stopping the previous request — try again in a moment.",
+                    }
+                )
             else:
                 _gui_event_queue.put(
                     {

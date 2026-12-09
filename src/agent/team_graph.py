@@ -1242,7 +1242,10 @@ class GenoAgentTeam:
                 msgs = [SystemMessage(content=chat_sys), *list(state.get("messages") or [])]
                 try:
                     resp = mdl.invoke(msgs)
+                except TurnCancelledError:
+                    raise
                 except Exception:
+                    raise_if_turn_cancelled()
                     fb = self.parent_model if mdl is self.subagent_model else self.subagent_model
                     if fb is mdl:
                         raise
@@ -1508,6 +1511,9 @@ class GenoAgentTeam:
                     return False
                 if all(str(r.get("tool") or "").strip().lower() == "delegate_subagent" for r in records):
                     return True
+                # Never retry destructive power actions automatically after a real OS error (avoids duplicate confirmations)
+                if any(str(r.get("tool") or "").strip().lower() == "system_power" for r in records):
+                    return False
                 last_failed = str(records[-1].get("status") or "").lower() == "failed"
                 last_res_low = str(records[-1].get("result") or "").lower()
                 return last_failed or "[executed: none]" in last_res_low or last_res_low.startswith("blocked ")
@@ -1697,6 +1703,8 @@ class GenoAgentTeam:
                         tr_txt = clean_fn(_msg_to_text(getattr(tr_resp, "content", tr_resp)))
                         if tr_txt:
                             txt = tr_txt
+                    except TurnCancelledError:
+                        raise
                     except Exception:
                         pass
 

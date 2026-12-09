@@ -42,6 +42,11 @@ from agent.tools import (
     shell_confirmation_granted,
 )
 from config import LLMConfig
+from safety.confirmation import (
+    ARABIC_LETTER_RE as _ARABIC_LETTER_RE,
+    LATIN_LETTER_RE as _LATIN_CHAR_RE,
+    detect_script_language,
+)
 from tools.run_shell import script_needs_confirmation
 from tools.system_power import DESTRUCTIVE_POWER_ACTIONS, normalize_power_action
 
@@ -140,6 +145,115 @@ def is_turn_cancelled() -> bool:
 def raise_if_turn_cancelled() -> None:
     if is_turn_cancelled():
         raise TurnCancelledError("Turn cancelled by user.")
+
+
+_ACTIVE_LLM_TRANSPORTS_LOCK = threading.Lock()
+_ACTIVE_LLM_TRANSPORTS: set[Any] = set()
+
+
+def _abort_transport_sockets(transport: Any) -> int:
+    """Force-close any active TCP sockets inside an httpx/httpx2 transport pool.
+
+    Closing the client socket sends immediate TCP EOF (`context canceled`) to local
+    Ollama (halting CPU/GPU token generation in <10 ms) and unblocks `socket.recv()`
+    on remote providers (Groq/Gemini/Apps Script) immediately.
+    """
+    import socket
+
+    closed = 0
+    cur = transport
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        pool = getattr(cur, "_pool", None)
+        if pool is not None:
+            for conn in list(getattr(pool, "_connections", []) or []):
+                inner_conn = getattr(conn, "_connection", None)
+                ns = (
+                    getattr(inner_conn, "_network_stream", None)
+                    or getattr(conn, "_network_stream", None)
+                )
+                sock = getattr(ns, "_sock", None) if ns is not None else None
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                        closed += 1
+                    except OSError:
+                        pass
+                elif ns is not None and hasattr(ns, "close"):
+                    try:
+                        ns.close()
+                        closed += 1
+                    except Exception:
+                        pass
+        cur = getattr(cur, "_inner", None)
+    return closed
+
+
+def abort_active_llm_requests() -> int:
+    """Abort every in-flight LLM HTTP request immediately on user interrupt or shutdown."""
+    with _ACTIVE_LLM_TRANSPORTS_LOCK:
+        active = list(_ACTIVE_LLM_TRANSPORTS)
+    closed = 0
+    for tr in active:
+        try:
+            closed += _abort_transport_sockets(tr)
+        except Exception:
+            pass
+    return closed
+
+
+def _wrap_cancellable_transport(inner_transport: Any, httpx_mod: Any) -> Any:
+    """Wrap an httpx/httpx2 BaseTransport so active requests abort immediately on interrupt."""
+
+    class _CancellableLLMTransport(httpx_mod.BaseTransport):
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def handle_request(self, request: Any) -> Any:
+            raise_if_turn_cancelled()
+            with _ACTIVE_LLM_TRANSPORTS_LOCK:
+                _ACTIVE_LLM_TRANSPORTS.add(self)
+            try:
+                response = self._inner.handle_request(request)
+                raise_if_turn_cancelled()
+                return response
+            except TurnCancelledError:
+                raise
+            except Exception:
+                if is_turn_cancelled():
+                    raise TurnCancelledError("Turn cancelled by user.") from None
+                raise
+            finally:
+                with _ACTIVE_LLM_TRANSPORTS_LOCK:
+                    _ACTIVE_LLM_TRANSPORTS.discard(self)
+
+        def close(self) -> None:
+            try:
+                _abort_transport_sockets(self._inner)
+            except Exception:
+                pass
+            self._inner.close()
+
+    return _CancellableLLMTransport(inner_transport)
+
+
+def _build_cancellable_http_client(*, timeout: float = 45.0, transport: Any = None) -> Any:
+    """Build an httpx2/httpx Client whose in-flight requests abort immediately on interrupt."""
+    try:
+        import httpx2 as _httpx  # type: ignore[import-not-found]
+    except ImportError:
+        import httpx as _httpx
+
+    inner = transport if transport is not None else _httpx.HTTPTransport()
+    return _httpx.Client(
+        timeout=timeout,
+        transport=_wrap_cancellable_transport(inner, _httpx),
+    )
 
 _HIGH_RISK_SHELL_TOKENS = (
     "rm ", "rm\t", "rmdir ", "unlink ", "shred ", "sudo ", "su ", "kill ", "pkill ", "killall ",
@@ -288,20 +402,60 @@ def _build_shell_confirmation_middleware(
                     log.info("Executing user-approved MCP tool '%s' on %s", desc.remote_name, desc.server_name)
                     return handler(request)
 
-        # 1. Always confirm file/folder deletion (move to Trash) via `file_manager` / `file_search`
+        # 1. Always validate & confirm file/folder deletion (move to Trash) via `file_manager` / `file_search`
         if tc_name in ("file_manager", "file_search"):
             args = tc.get("args") or {}
             act = str(args.get("action") or "").strip().lower()
-            if act in ("delete", "remove", "rm", "unlink", "rmdir", "trash") and confirm_destructive:
+            if act in ("delete", "remove", "rm", "del", "unlink", "rmdir", "trash"):
                 target_path = str(args.get("path") or args.get("query") or "").strip()
-                log.info("Requesting user confirmation before deleting path: %s", target_path)
+                resolved_target = None
+                try:
+                    from tools.file_manager import _is_protected_delete_target, _resolve_user_path
+
+                    resolved_target = _resolve_user_path(target_path)
+                    if resolved_target is None or not resolved_target.exists():
+                        log.info(
+                            "Skipping delete confirmation — path does not exist: %s",
+                            target_path,
+                        )
+                        return ToolMessage(
+                            content=(
+                                f"Error: Path '{target_path}' does not exist. "
+                                "Do NOT guess filenames — call file_manager(action='search', query=..., search_path=...) "
+                                "FIRST to find the exact existing file path before requesting deletion."
+                            ),
+                            tool_call_id=tc.get("id") or "call_delete_missing",
+                            name=tc_name,
+                        )
+                    if _is_protected_delete_target(resolved_target):
+                        log.warning(
+                            "Blocked delete of protected directory before confirmation: %s",
+                            resolved_target,
+                        )
+                        return ToolMessage(
+                            content=(
+                                f"Error: Refusing to delete protected directory '{resolved_target}'. "
+                                "To delete a specific file inside it, call file_manager(action='search', search_path=..., query=...) "
+                                "FIRST to get the exact file path."
+                            ),
+                            tool_call_id=tc.get("id") or "call_delete_protected",
+                            name=tc_name,
+                        )
+                except Exception:
+                    pass
+
+                if not confirm_destructive:
+                    return handler(request)
+
+                display_path = str(resolved_target) if resolved_target is not None else target_path
+                log.info("Requesting user confirmation before deleting path: %s", display_path)
                 approved = interrupt(
                     {
                         "tool": tc_name,
                         "action": "delete",
-                        "path": target_path,
-                        "script": f"trash {target_path}",
-                        "reason": f"moving '{target_path}' to Trash",
+                        "path": display_path,
+                        "script": f"trash {display_path}",
+                        "reason": f"moving '{display_path}' to Trash",
                     }
                 )
                 if not approved:
@@ -309,14 +463,14 @@ def _build_shell_confirmation_middleware(
                         content=json.dumps(
                             {
                                 "status": "rejected",
-                                "reason": f"User declined deleting '{target_path}'. Do NOT delete it.",
+                                "reason": f"User declined deleting '{display_path}'. Do NOT delete it.",
                             },
                             ensure_ascii=False,
                         ),
                         tool_call_id=tc.get("id") or "call_delete_rejected",
                         name=tc_name,
                     )
-                log.info("Executing user-approved delete for path: %s", target_path)
+                log.info("Executing user-approved delete for path: %s", display_path)
                 return handler(request)
 
         # 1b. Always confirm destructive PC power actions (`shutdown`, `reboot`, `suspend`, `logout`)
@@ -787,10 +941,6 @@ def _clean_spoken_reply(text: str) -> str:
 
 
 _ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
-_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
-
-
-_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
 
 
 def _infer_reply_language(user_text: str, explicit_language: Optional[str] = None) -> Optional[str]:
@@ -798,22 +948,7 @@ def _infer_reply_language(user_text: str, explicit_language: Optional[str] = Non
     lang = (explicit_language or "").strip().lower()
     if lang in ("ar", "en"):
         return lang
-    text = (user_text or "").strip()
-    if not text:
-        return None
-    ar_count = len(_ARABIC_LETTER_RE.findall(text))
-    en_count = len(_LATIN_CHAR_RE.findall(text))
-    if ar_count == 0:
-        return "en" if en_count > 0 else None
-    if en_count == 0:
-        return "ar"
-    words = [w for w in re.split(r"\s+", text) if w]
-    ar_words = sum(1 for w in words if _ARABIC_LETTER_RE.search(w))
-    en_words = sum(1 for w in words if _LATIN_CHAR_RE.search(w) and not _ARABIC_LETTER_RE.search(w))
-    first_is_ar = bool(words and _ARABIC_LETTER_RE.search(words[0]))
-    if first_is_ar or ar_words >= en_words:
-        return "ar"
-    return "en"
+    return detect_script_language(user_text, default=None)
 
 
 def _build_language_directive(language: Optional[str]) -> Optional[SystemMessage]:
@@ -1133,10 +1268,10 @@ def _build_repeat_explore_guard_middleware():
                 eff_act = act or "search"
                 q_key = re.sub(r"\s+", " ", str(args.get("query") or args.get("url") or "").strip().lower())
                 sig = (tname, eff_act, q_key)
+                if tid not in seen_web_search_by_thread and len(seen_web_search_by_thread) >= 64:
+                    oldest_tid = next(iter(seen_web_search_by_thread))
+                    seen_web_search_by_thread.pop(oldest_tid, None)
                 seen_ws = seen_web_search_by_thread.setdefault(tid, set())
-                if len(seen_web_search_by_thread) > 64:
-                    seen_web_search_by_thread.clear()
-                    seen_ws = seen_web_search_by_thread.setdefault(tid, set())
                 if (eff_act, q_key) in seen_ws:
                     return ToolMessage(
                         content=(
@@ -1479,109 +1614,135 @@ def _build_gemini_http_client(*, timeout: float = 45.0, transport: Any = None) -
 
     Gemini 2.5 / 3 / 4 thinking models emit `extra_content.google.thought_signature` on
     assistant `tool_calls` and reject subsequent turns with HTTP 400 if it is stripped
-    (which `langchain-openai` currently does). This client transparently caches each
-    returned `extra_content` by `tool_call.id` and re-injects it on follow-up requests
-    (falling back to Google's documented `skip_thought_signature_validator` sentinel when
-    a tool call was synthesized or recovered without a prior signature).
+    (which `langchain-openai` currently does). This client wraps the underlying transport
+    using public httpx `BaseTransport` / `Request` APIs (without mutating private
+    `request._content`) and leaves streaming (`text/event-stream` / `stream=True`)
+    responses unbuffered.
     """
     try:
         import httpx2 as _httpx  # type: ignore[import-not-found]
     except ImportError:
         import httpx as _httpx
 
-    def _on_request(request: Any) -> None:
-        if request.method != "POST" or not str(request.url.path).endswith("/chat/completions"):
-            return
-        try:
-            raw = request.read()
-            body = json.loads(raw.decode("utf-8")) if raw else None
-        except Exception:
-            return
-        if not isinstance(body, dict):
-            return
+    class _GeminiThoughtSignatureTransport(_httpx.BaseTransport):
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
 
-        messages = body.get("messages")
-        if not isinstance(messages, list):
-            return
+        def _rewrite_request(self, request: Any) -> tuple[Any, bool]:
+            if request.method != "POST" or not str(request.url.path).endswith("/chat/completions"):
+                return request, False
+            try:
+                raw = request.read()
+                body = json.loads(raw.decode("utf-8")) if raw else None
+            except Exception:
+                return request, False
+            if not isinstance(body, dict):
+                return request, False
 
-        modified = False
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            role = msg.get("role")
-            if role == "assistant":
-                tcs = msg.get("tool_calls")
-                if isinstance(tcs, list) and tcs:
-                    for tc in tcs:
+            is_stream_req = bool(body.get("stream"))
+            messages = body.get("messages")
+            if not isinstance(messages, list):
+                return request, is_stream_req
+
+            modified = False
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                role = msg.get("role")
+                if role == "assistant":
+                    tcs = msg.get("tool_calls")
+                    if isinstance(tcs, list) and tcs:
+                        for tc in tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            ec = tc.get("extra_content")
+                            has_sig = (
+                                isinstance(ec, dict)
+                                and isinstance(ec.get("google"), dict)
+                                and bool(ec["google"].get("thought_signature"))
+                            )
+                            if not has_sig:
+                                tc_id = str(tc.get("id") or "").strip()
+                                cached = _get_gemini_thought_signature(tc_id)
+                                tc["extra_content"] = cached or {
+                                    "google": {"thought_signature": _GEMINI_SKIP_THOUGHT_SIG}
+                                }
+                                modified = True
+                elif role == "tool":
+                    if msg.get("content") is None or msg.get("content") == "":
+                        msg["content"] = "OK"
+                        modified = True
+
+            if not modified:
+                return request, is_stream_req
+
+            new_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers = _httpx.Headers(request.headers)
+            headers["content-length"] = str(len(new_bytes))
+            rebuilt = _httpx.Request(
+                method=request.method,
+                url=request.url,
+                headers=headers,
+                content=new_bytes,
+                extensions=dict(getattr(request, "extensions", None) or {}),
+            )
+            return rebuilt, is_stream_req
+
+        def handle_request(self, request: Any) -> Any:
+            out_request, is_stream_req = self._rewrite_request(request)
+            response = self._inner.handle_request(out_request)
+
+            if not str(out_request.url.path).endswith("/chat/completions"):
+                return response
+
+            ctype = str(response.headers.get("content-type") or "").lower()
+            # Never buffer streaming SSE responses
+            if (is_stream_req or "text/event-stream" in ctype) and response.status_code < 400:
+                return response
+            if "json" not in ctype and response.status_code < 400:
+                return response
+
+            try:
+                raw = response.read()
+            except Exception:
+                return response
+
+            if response.status_code >= 400:
+                snippet = raw.decode("utf-8", errors="replace").strip()[:500]
+                log.warning("Gemini API HTTP %d: %s", response.status_code, snippet)
+                return response
+
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception:
+                return response
+            if isinstance(data, dict):
+                for choice in data.get("choices") or []:
+                    if not isinstance(choice, dict):
+                        continue
+                    msg = choice.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    for tc in msg.get("tool_calls") or []:
                         if not isinstance(tc, dict):
                             continue
+                        tc_id = str(tc.get("id") or "").strip()
                         ec = tc.get("extra_content")
-                        has_sig = (
-                            isinstance(ec, dict)
-                            and isinstance(ec.get("google"), dict)
-                            and bool(ec["google"].get("thought_signature"))
-                        )
-                        if not has_sig:
-                            tc_id = str(tc.get("id") or "").strip()
-                            cached = _get_gemini_thought_signature(tc_id)
-                            tc["extra_content"] = cached or {
-                                "google": {"thought_signature": _GEMINI_SKIP_THOUGHT_SIG}
-                            }
-                            modified = True
-            elif role == "tool":
-                if msg.get("content") is None or msg.get("content") == "":
-                    msg["content"] = "OK"
-                    modified = True
+                        if tc_id and isinstance(ec, dict) and ec:
+                            _cache_gemini_thought_signature(tc_id, ec)
+            return response
 
-        if modified:
-            new_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
-            request._content = new_bytes
-            request.headers["content-length"] = str(len(new_bytes))
+        def close(self) -> None:
+            self._inner.close()
 
-    def _on_response(response: Any) -> None:
-        if not str(response.url.path).endswith("/chat/completions"):
-            return
-        ctype = str(response.headers.get("content-type") or "").lower()
-        if "json" not in ctype and response.status_code < 400:
-            return
-        try:
-            raw = response.read()
-        except Exception:
-            return
-        if response.status_code >= 400:
-            snippet = raw.decode("utf-8", errors="replace").strip()[:500]
-            log.warning("Gemini API HTTP %d: %s", response.status_code, snippet)
-            return
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except Exception:
-            return
-        if not isinstance(data, dict):
-            return
-        for choice in data.get("choices") or []:
-            if not isinstance(choice, dict):
-                continue
-            msg = choice.get("message")
-            if not isinstance(msg, dict):
-                continue
-            for tc in msg.get("tool_calls") or []:
-                if not isinstance(tc, dict):
-                    continue
-                tc_id = str(tc.get("id") or "").strip()
-                ec = tc.get("extra_content")
-                if tc_id and isinstance(ec, dict) and ec:
-                    _cache_gemini_thought_signature(tc_id, ec)
-
-    client_kwargs: Dict[str, Any] = {
-        "timeout": timeout,
-        "event_hooks": {
-            "request": [_on_request],
-            "response": [_on_response],
-        },
-    }
-    if transport is not None:
-        client_kwargs["transport"] = transport
-    return _httpx.Client(**client_kwargs)
+    inner_transport = transport if transport is not None else _httpx.HTTPTransport()
+    return _httpx.Client(
+        timeout=timeout,
+        transport=_wrap_cancellable_transport(
+            _GeminiThoughtSignatureTransport(inner_transport),
+            _httpx,
+        ),
+    )
 
 
 def build_chat_model(config: LLMConfig) -> ChatOpenAI:
@@ -1600,26 +1761,37 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
     is_groq = "groq.com" in base_url.lower()
     is_apps_script = "script.google.com" in base_url.lower()
     is_gemini = "generativelanguage.googleapis.com" in base_url.lower()
+    effective_timeout = (
+        min(max(float(config.timeout or 150.0), 150.0), 180.0)
+        if is_local_ollama
+        else max(float(config.timeout or 45.0), 45.0)
+    )
     kwargs: Dict[str, Any] = {
         "model": config.model,
         "api_key": config.api_key or "not-configured",
         "base_url": base_url,
-        "timeout": max(float(config.timeout), 180.0) if is_local_ollama else config.timeout,
+        "timeout": effective_timeout if is_local_ollama else config.timeout,
         "max_tokens": config.max_tokens,
         # Disable SDK-level blocking Retry-After sleeps on Groq/Ollama/GAS so fallback & quota
         # errors respond immediately without multi-second stalls.
         "max_retries": 0 if (is_local_ollama or is_groq or is_apps_script) else 1,
     }
     if is_apps_script:
+        import httpx as _std_httpx
         from backend_client import build_apps_script_http_client
 
         kwargs["http_client"] = build_apps_script_http_client(
             base_url,
-            timeout=max(float(config.timeout or 45.0), 45.0),
+            timeout=effective_timeout,
+            transport=_wrap_cancellable_transport(_std_httpx.HTTPTransport(), _std_httpx),
         )
     elif is_gemini:
         kwargs["http_client"] = _build_gemini_http_client(
-            timeout=max(float(config.timeout or 45.0), 45.0),
+            timeout=effective_timeout,
+        )
+    else:
+        kwargs["http_client"] = _build_cancellable_http_client(
+            timeout=effective_timeout,
         )
     if model_supports_temperature(base_url, config.model):
         kwargs["temperature"] = config.temperature
