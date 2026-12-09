@@ -510,9 +510,241 @@ class TestPhase2OAuthPKCE(unittest.TestCase):
             auth_type=AuthType.OAUTH,
         )
         provider = build_oauth_provider(cfg, interactive=False)
+        self.assertEqual(provider.context.client_metadata.token_endpoint_auth_method, "none")
         redirect_fn = getattr(provider, "redirect_handler", None) or provider.context.redirect_handler
         with self.assertRaises(OAuthInteractionRequiredError):
             asyncio.run(redirect_fn("https://auth.notion.so/authorize"))
+
+    def test_client_secret_basic_omits_client_id_from_token_body(self) -> None:
+        """RFC 6749 §2.3: client_secret_basic must not send client_id in both Basic header and form body."""
+        import base64
+        import urllib.parse
+
+        cfg = MCPServerConfig(
+            id="notion",
+            name="Notion",
+            transport=TransportType.STREAMABLE_HTTP,
+            url="https://mcp.notion.com/mcp",
+            auth_type=AuthType.OAUTH,
+        )
+        cb = LoopbackOAuthCallbackServer()
+        cb.start()
+        try:
+            provider = build_oauth_provider(cfg, interactive=True, callback_server=cb)
+            provider.context.client_info = OAuthClientInformationFull(
+                client_id="cid_notion_123",
+                client_secret="csec_notion_456",
+                token_endpoint_auth_method="client_secret_basic",
+                redirect_uris=[cb.redirect_uri],  # type: ignore[list-item]
+            )
+            provider.context.current_tokens = OAuthToken(
+                access_token="old_tok",
+                refresh_token="ref_tok_789",
+            )
+
+            async def _build_requests():
+                exch = await provider._exchange_token_authorization_code("code_abc", "verifier_xyz_" + "a" * 35)
+                refr = await provider._refresh_token()
+                return exch, refr
+
+            exch_req, refr_req = asyncio.run(_build_requests())
+            expected_basic = base64.b64encode(b"cid_notion_123:csec_notion_456").decode()
+            for req in (exch_req, refr_req):
+                self.assertEqual(req.headers.get("Authorization"), f"Basic {expected_basic}")
+                form = urllib.parse.parse_qs(req.content.decode("utf-8"))
+                self.assertNotIn("client_id", form)
+                self.assertNotIn("client_secret", form)
+
+            # Verify client_secret_post still puts client_id & client_secret in body without Basic header
+            provider.context.client_info.token_endpoint_auth_method = "client_secret_post"
+            exch_post, _ = asyncio.run(_build_requests())
+            self.assertNotIn("Authorization", exch_post.headers)
+            post_form = urllib.parse.parse_qs(exch_post.content.decode("utf-8"))
+            self.assertEqual(post_form.get("client_id"), ["cid_notion_123"])
+            self.assertEqual(post_form.get("client_secret"), ["csec_notion_456"])
+        finally:
+            cb.stop()
+
+    def test_metadata_adapts_auth_method_when_server_disallows_none(self) -> None:
+        from mcp.shared.auth import OAuthMetadata
+
+        cfg = MCPServerConfig(
+            id="strict-as",
+            name="Strict AS",
+            transport=TransportType.STREAMABLE_HTTP,
+            url="https://mcp.strict.example/mcp",
+            auth_type=AuthType.OAUTH,
+        )
+        provider = build_oauth_provider(cfg, interactive=False)
+        self.assertEqual(provider.context.client_metadata.token_endpoint_auth_method, "none")
+
+        provider.context.oauth_metadata = OAuthMetadata(
+            issuer="https://mcp.strict.example",  # type: ignore[arg-type]
+            authorization_endpoint="https://mcp.strict.example/authorize",  # type: ignore[arg-type]
+            token_endpoint="https://mcp.strict.example/token",  # type: ignore[arg-type]
+            token_endpoint_auth_methods_supported=["client_secret_basic"],
+        )
+        self.assertEqual(
+            provider.context.client_metadata.token_endpoint_auth_method,
+            "client_secret_basic",
+        )
+
+    def test_strict_rfc6749_token_exchange_and_non_interactive_no_dcr(self) -> None:
+        """End-to-end check against a strict Notion-like OAuth server rejecting multi-auth token requests."""
+        import json
+        import urllib.parse
+
+        import httpx2
+
+        cfg = MCPServerConfig(
+            id="notion-e2e",
+            name="Notion E2E",
+            transport=TransportType.STREAMABLE_HTTP,
+            url="https://mcp.notion.example/mcp",
+            auth_type=AuthType.OAUTH,
+        )
+        register_calls: list[dict[str, Any]] = []
+        token_calls: list[tuple[str | None, dict[str, list[str]]]] = []
+        server_issued_token = "notion_access_tok_ok"
+
+        def _mock_handler(request: httpx2.Request) -> httpx2.Response:
+            path = request.url.path
+            if path == "/.well-known/oauth-protected-resource":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "resource": "https://mcp.notion.example",
+                        "authorization_servers": ["https://mcp.notion.example"],
+                        "scopes_supported": ["default"],
+                    },
+                )
+            if path == "/.well-known/oauth-authorization-server":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "issuer": "https://mcp.notion.example",
+                        "authorization_endpoint": "https://mcp.notion.example/authorize",
+                        "token_endpoint": "https://mcp.notion.example/token",
+                        "registration_endpoint": "https://mcp.notion.example/register",
+                        "response_types_supported": ["code"],
+                        "grant_types_supported": ["authorization_code", "refresh_token"],
+                        "token_endpoint_auth_methods_supported": ["client_secret_basic", "none"],
+                    },
+                )
+            if path == "/register":
+                payload = json.loads(request.content.decode("utf-8"))
+                register_calls.append(payload)
+                # Simulate a server that substitutes client_secret_basic + issues a secret (RFC 7591 §3.2.1)
+                return httpx2.Response(
+                    201,
+                    json={
+                        "client_id": "dyn_cid_1",
+                        "client_secret": "dyn_csec_1",
+                        "token_endpoint_auth_method": "client_secret_basic",
+                        "redirect_uris": payload["redirect_uris"],
+                    },
+                )
+            if path == "/token":
+                auth_hdr = request.headers.get("Authorization")
+                form = urllib.parse.parse_qs(request.content.decode("utf-8"))
+                token_calls.append((auth_hdr, form))
+                # Strict RFC 6749 §2.3 check (mirrors Notion MCP server behavior)
+                if auth_hdr and auth_hdr.startswith("Basic ") and ("client_id" in form or "client_secret" in form):
+                    return httpx2.Response(
+                        400,
+                        json={
+                            "error": "invalid_request",
+                            "error_description": "Client must not use multiple authentication methods",
+                        },
+                    )
+                return httpx2.Response(
+                    200,
+                    json={
+                        "access_token": server_issued_token,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": "notion_refresh_ok",
+                    },
+                )
+            if path == "/mcp":
+                if request.headers.get("Authorization") == f"Bearer {server_issued_token}":
+                    return httpx2.Response(200, json={"ok": True})
+                return httpx2.Response(401, json={"error": "unauthorized"})
+            return httpx2.Response(404)
+
+        with _InMemoryKeyring():
+            creds = MCPCredentialStore()
+
+            # 1) Non-interactive 401 must raise OAuthInteractionRequiredError WITHOUT hitting /register
+            async def _run_non_interactive() -> None:
+                provider = build_oauth_provider(cfg, creds, interactive=False)
+                async with httpx2.AsyncClient(transport=httpx2.MockTransport(_mock_handler), auth=provider) as client:
+                    await client.post(cfg.url, json={"jsonrpc": "2.0", "method": "ping", "id": 1})
+
+            with self.assertRaises(OAuthInteractionRequiredError):
+                asyncio.run(_run_non_interactive())
+            self.assertEqual(register_calls, [])
+            self.assertIsNone(creds.get_oauth_client_info(cfg.id))
+
+            # Seed a legacy stale `:0` client registration (no tokens) to verify interactive mode discards it
+            creds.set_oauth_client_info(
+                cfg.id,
+                {
+                    "client_id": "stale_port0_cid",
+                    "client_secret": "stale_secret",
+                    "token_endpoint_auth_method": "client_secret_basic",
+                    "redirect_uris": ["http://127.0.0.1:0/oauth/callback"],
+                },
+            )
+
+            # 2) Interactive OAuth flow completes cleanly even when server assigns client_secret_basic
+            cb = LoopbackOAuthCallbackServer()
+            cb_uri = cb.start()
+            try:
+                def _auto_approve(auth_url: str) -> None:
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)
+                    state = qs["state"][0]
+                    redirect_uri = qs["redirect_uri"][0]
+                    threading.Thread(
+                        target=lambda: urllib.request.urlopen(
+                            f"{redirect_uri}?code=auth_code_ok&state={urllib.parse.quote(state)}"
+                        ).read(),
+                        daemon=True,
+                    ).start()
+
+                async def _run_interactive() -> int:
+                    provider = build_oauth_provider(
+                        cfg,
+                        creds,
+                        interactive=True,
+                        callback_server=cb,
+                        on_authorize_url=_auto_approve,
+                        callback_timeout=5.0,
+                    )
+                    async with httpx2.AsyncClient(
+                        transport=httpx2.MockTransport(_mock_handler), auth=provider
+                    ) as client:
+                        resp = await client.post(cfg.url, json={"jsonrpc": "2.0", "method": "ping", "id": 2})
+                        return resp.status_code
+
+                status = asyncio.run(_run_interactive())
+                self.assertEqual(status, 200)
+                self.assertEqual(len(register_calls), 1)
+                self.assertEqual(register_calls[0]["redirect_uris"], [cb_uri])
+                self.assertEqual(register_calls[0]["token_endpoint_auth_method"], "none")
+                self.assertEqual(len(token_calls), 1)
+                auth_hdr, form = token_calls[0]
+                self.assertIsNotNone(auth_hdr)
+                assert auth_hdr is not None
+                self.assertTrue(auth_hdr.startswith("Basic "))
+                self.assertNotIn("client_id", form)
+                self.assertNotIn("client_secret", form)
+                stored_tok = creds.get_oauth_tokens(cfg.id)
+                self.assertIsNotNone(stored_tok)
+                assert stored_tok is not None
+                self.assertEqual(stored_tok.get("access_token"), server_issued_token)
+            finally:
+                cb.stop()
 
 
 if __name__ == "__main__":
