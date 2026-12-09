@@ -129,16 +129,45 @@ def _to_mono_float32(samples: Any) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
+DEFAULT_TARGET_ACTIVE_RMS = 0.16  # ~-15.9 dBFS active speech loudness (clear & balanced at 70-100% volume)
+DEFAULT_MAX_GAIN = 10.0  # +20 dB safety cap so silence/noise is never over-amplified
+
+
+def _soft_limit(audio: np.ndarray, peak_limit: float) -> np.ndarray:
+    """Smoothly limit transient peaks above `0.85 * peak_limit` without harsh clipping."""
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if peak <= peak_limit:
+        return audio
+    knee = 0.85 * peak_limit
+    headroom = max(peak_limit - knee, 1e-4)
+    abs_x = np.abs(audio)
+    over = abs_x > knee
+    if np.any(over):
+        limited = np.array(audio, dtype=np.float32, copy=True)
+        excess = abs_x[over] - knee
+        limited[over] = np.sign(audio[over]) * (knee + headroom * np.tanh(excess / headroom))
+        audio = limited
+    final_peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if final_peak > peak_limit:
+        audio = audio * (peak_limit / final_peak)
+    return audio
+
+
 def normalize_audio_waveform(
     samples: Any,
     sample_rate: int,
     *,
     target_sample_rate: Optional[int] = None,
     peak_limit: float = 0.95,
+    target_rms: Optional[float] = DEFAULT_TARGET_ACTIVE_RMS,
+    max_gain: float = DEFAULT_MAX_GAIN,
     remove_dc: bool = True,
 ) -> tuple[np.ndarray, int]:
-    """Normalize generated audio to mono float32 within `[-peak_limit, peak_limit]`.
+    """Normalize generated audio loudness and peaks to mono float32 within `[-peak_limit, peak_limit]`.
 
+    Measures active-speech RMS (ignoring quiet pauses) and boosts quiet TTS waveforms
+    (such as Tiny-Voca's ~-28 dBFS raw output) up to `target_rms` (~-16 dBFS), applying
+    a smooth soft-knee limiter above `0.85 * peak_limit` to prevent clipping.
     Optionally resamples cleanly via polyphase filtering when `target_sample_rate`
     differs from `sample_rate`.
     """
@@ -165,10 +194,21 @@ def normalize_audio_waveform(
         audio = resample_poly(audio, up, down).astype(np.float32, copy=False)
         out_sr = dst_sr
 
-    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
     limit = max(0.1, min(0.99, float(peak_limit)))
-    if peak > limit:
-        audio = audio * (limit / peak)
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+
+    # Active-speech RMS loudness normalization (boosts quiet neural TTS outputs cleanly)
+    if target_rms is not None and target_rms > 0.0 and peak > 1e-4:
+        activity_floor = max(0.005, 0.05 * peak)
+        active = audio[np.abs(audio) >= activity_floor]
+        ref = active if active.size >= 64 else audio
+        active_rms = float(np.sqrt(np.mean(np.square(ref, dtype=np.float64))))
+        if active_rms > 1e-5:
+            gain = min(float(max_gain), float(target_rms) / active_rms)
+            if gain > 1.01:
+                audio = audio * np.float32(gain)
+
+    audio = _soft_limit(audio, limit)
     audio = np.clip(audio, -1.0, 1.0)
     return np.ascontiguousarray(audio, dtype=np.float32), out_sr
 
@@ -180,6 +220,7 @@ def write_normalized_wav(
     *,
     target_sample_rate: Optional[int] = None,
     peak_limit: float = 0.95,
+    target_rms: Optional[float] = DEFAULT_TARGET_ACTIVE_RMS,
 ) -> tuple[str, float, int]:
     """Normalize waveform and atomically write a mono 16-bit PCM WAV file.
 
@@ -192,6 +233,7 @@ def write_normalized_wav(
         sample_rate,
         target_sample_rate=target_sample_rate,
         peak_limit=peak_limit,
+        target_rms=target_rms,
     )
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)

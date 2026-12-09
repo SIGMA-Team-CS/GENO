@@ -64,6 +64,20 @@ class TestSpeechSanitizationAndNormalization(unittest.TestCase):
         self.assertLess(abs(float(norm.mean())), 1e-2)
         self.assertLessEqual(float(np.max(np.abs(norm))), 0.9501)
 
+    def test_normalize_waveform_boosts_quiet_tiny_voca_speech_without_clipping(self) -> None:
+        # Simulate Tiny-Voca raw output (~-28 dBFS active RMS, peak ~0.14) with leading/trailing silence
+        t = np.linspace(0.0, 0.4, 9600, endpoint=False, dtype=np.float32)
+        quiet_speech = 0.055 * np.sin(2.0 * np.pi * 220.0 * t)
+        padded = np.concatenate([np.zeros(2400, dtype=np.float32), quiet_speech, np.zeros(2400, dtype=np.float32)])
+
+        norm, sr = normalize_audio_waveform(padded, 24000, peak_limit=0.95)
+        self.assertEqual(sr, 24000)
+        active = norm[np.abs(norm) >= 0.005]
+        active_rms = float(np.sqrt(np.mean(active ** 2)))
+        peak = float(np.max(np.abs(norm)))
+        self.assertGreaterEqual(active_rms, 0.14)
+        self.assertLessEqual(peak, 0.9501)
+
     def test_normalize_waveform_resamples_cleanly(self) -> None:
         t = np.linspace(0.0, 0.5, 12000, endpoint=False, dtype=np.float32)
         wave = 0.5 * np.sin(2.0 * np.pi * 300.0 * t)
