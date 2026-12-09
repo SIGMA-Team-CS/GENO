@@ -143,7 +143,9 @@ def _get_brightness_pct() -> tuple[bool, str]:
             timeout=3,
         )
         if ok_g:
-            m = re.search(r"(-?\d+)", out_g)
+            # gdbus prints variants like `(<int32 50>,)`, `(<uint32 50>,)`, `(<50>,)`, or `(<-1>,)`.
+            # Match the numeric value inside `<...>` so type prefixes like `int32` are never captured.
+            m = re.search(r"<\s*(?:[A-Za-z0-9_]+\s+)?(-?\d+)\s*>", out_g)
             if m:
                 val = int(m.group(1))
                 if 0 <= val <= 100:

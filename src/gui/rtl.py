@@ -122,8 +122,11 @@ def _reshape_arabic_pure(text: str) -> str:
     return "".join(out)
 
 
+_LTR_ALNUM = r"A-Za-z0-9\u0660-\u0669\u06F0-\u06F9"
+# Allow punctuation/separators only *inside* an LTR run (e.g. `1,000.50`, `2026-12-09`, URLs),
+# never trailing/leading punctuation so `,` or `-` after a word/number is not flipped to the wrong side.
 _LTR_RUN_RE = re.compile(
-    r"[A-Za-z0-9\u0660-\u0669\u06F0-\u06F9][A-Za-z0-9\u0660-\u0669\u06F0-\u06F9._:/+,\u066B\u066C-]*"
+    rf"[{_LTR_ALNUM}](?:[{_LTR_ALNUM}._:/+,\u066B\u066C-]*[{_LTR_ALNUM}])?"
 )
 
 

@@ -534,7 +534,11 @@ class GenoController:
                         True,
                         thread_id=thread_id,
                     )
-                except Exception:
+                except Exception as exc:
+                    if type(exc).__name__ == "TurnCancelledError":
+                        log.info("Approved ReAct turn cancelled cleanly by user.")
+                        self._reset()
+                        return
                     log.exception("Failed to resume ReAct turn after approval")
                     response = self._llm_response(
                         tool_name="confirmation",
@@ -561,7 +565,11 @@ class GenoController:
                     )
                     response = str(getattr(turn, "text", "") or "").strip()
                     executed_records = list(getattr(turn, "executed_records", None) or [])
-                except Exception:
+                except Exception as exc:
+                    if type(exc).__name__ == "TurnCancelledError":
+                        log.info("Cancelled ReAct turn aborted cleanly by user.")
+                        self._reset()
+                        return
                     log.exception("Failed to resume ReAct turn after cancellation")
 
                 if not response:

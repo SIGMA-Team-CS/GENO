@@ -342,6 +342,21 @@ class GenoBackgroundService:
             except Exception:
                 pass
 
+        # Clear any pending destructive confirmation so interrupting a confirmation
+        # prompt does not hijack the user's next command as a yes/no reply.
+        try:
+            with self._controller_lock:
+                ctrl = self._controller
+            if ctrl is not None:
+                st = getattr(ctrl, "state", None)
+                st_val = getattr(st, "value", str(st or "")).lower()
+                if st_val == "confirming" or getattr(ctrl, "_pending_thread_id", None):
+                    reset_fn = getattr(ctrl, "_reset", None)
+                    if callable(reset_fn):
+                        reset_fn()
+        except Exception:
+            pass
+
         # Drain any queued follow-up commands (preserve None shutdown sentinel if present)
         saw_shutdown = False
         while True:
@@ -355,9 +370,23 @@ class GenoBackgroundService:
         if saw_shutdown:
             self._command_queue.put(None)
 
+        # Give the worker thread a brief window to unwind TTS/playback and clear _busy_event
+        # so immediate wake-word detection or Space/orb clicks work right after interrupting.
+        wait_deadline = time.monotonic() + 0.5
+        while self._busy_event.is_set() and time.monotonic() < wait_deadline:
+            time.sleep(0.02)
+        still_busy = self._busy_event.is_set()
+
         self._emit_log("INFO", f"Interrupted by user (was {prev_status})")
-        self._set_status("waiting", detail="Stopped.")
-        return {"ok": True, "action": "interrupted", "previous_status": prev_status, "status": "waiting"}
+        detail_msg = "Stopping current request..." if still_busy else "Stopped."
+        self._set_status("waiting", detail=detail_msg)
+        return {
+            "ok": True,
+            "action": "interrupted",
+            "previous_status": prev_status,
+            "status": "waiting",
+            "still_cancelling": still_busy,
+        }
 
     def _speak(self, text: str, *, force: bool = False) -> bool:
         if not text or (not self.enable_tts and not force):
@@ -390,28 +419,58 @@ class GenoBackgroundService:
         )
         self._emit_log("INFO", "Generating voice audio...")
 
-        async def _say_cancellable(clean: str) -> Optional[str]:
-            task = asyncio.create_task(
-                say(
-                    clean,
-                    language,
-                    voice_style=voice_style,
-                    speaking_speed=speaking_speed,
-                    provider=tts_provider,
-                    voice=tts_voice,
-                    allow_fallback=tts_fallback,
-                )
-            )
-            while not task.done():
+        def _say_cancellable_sync(clean: str) -> Optional[str]:
+            """Run TTS synthesis in a detached daemon thread so interrupt returns in <50 ms.
+
+            Using `asyncio.run(...)` with `asyncio.to_thread(...)` blocks inside
+            `loop.shutdown_default_executor(wait=True)` even after task cancellation,
+            which previously kept `_busy_event` set (and the mic muted) until synthesis finished.
+            """
+            done_ev = threading.Event()
+            aborted = threading.Event()
+            holder: Dict[str, Any] = {"path": None, "exc": None}
+
+            def _worker() -> None:
+                try:
+                    res_path = asyncio.run(
+                        say(
+                            clean,
+                            language,
+                            voice_style=voice_style,
+                            speaking_speed=speaking_speed,
+                            provider=tts_provider,
+                            voice=tts_voice,
+                            allow_fallback=tts_fallback,
+                        )
+                    )
+                    if aborted.is_set() or self._stop_event.is_set() or self._cancel_turn_event.is_set():
+                        if res_path:
+                            try:
+                                delete_audio(res_path)
+                            except Exception:
+                                pass
+                        return
+                    holder["path"] = res_path
+                except Exception as exc:
+                    holder["exc"] = exc
+                finally:
+                    done_ev.set()
+
+            threading.Thread(target=_worker, name="geno-tts-synth", daemon=True).start()
+            while not done_ev.wait(timeout=0.05):
                 if self._stop_event.is_set() or self._cancel_turn_event.is_set():
-                    task.cancel()
-                    try:
-                        await task
-                    except BaseException:
-                        pass
+                    aborted.set()
                     return None
-                await asyncio.sleep(0.08)
-            return task.result()
+            if aborted.is_set() or self._stop_event.is_set() or self._cancel_turn_event.is_set():
+                if holder["path"]:
+                    try:
+                        delete_audio(holder["path"])
+                    except Exception:
+                        pass
+                return None
+            if holder["exc"] is not None:
+                raise holder["exc"]
+            return holder["path"]
 
         try:
             clean_text = sanitize_for_speech(text) or text.strip()
@@ -419,16 +478,15 @@ class GenoBackgroundService:
                 if self._stop_event.is_set() or self._cancel_turn_event.is_set():
                     return False
                 try:
-                    audio_path = asyncio.run(_say_cancellable(clean_text))
+                    audio_path = _say_cancellable_sync(clean_text)
                     if audio_path:
                         break
                     if self._cancel_turn_event.is_set():
                         return False
                 except Exception as exc:
                     log.warning("tts failed: %s: %s", type(exc).__name__, exc)
-                if self._cancel_turn_event.is_set():
+                if self._cancel_turn_event.wait(timeout=0.5):
                     return False
-                time.sleep(0.5)
 
             if not audio_path or self._cancel_turn_event.is_set():
                 if not audio_path and not self._cancel_turn_event.is_set():
@@ -1539,6 +1597,10 @@ class GenoBackgroundService:
             return self._interrupt_current_turn()
 
         if cmd == "toggle_recording":
+            if self._busy_event.is_set() and self._cancel_turn_event.is_set():
+                wait_deadline = time.monotonic() + 0.6
+                while self._busy_event.is_set() and time.monotonic() < wait_deadline:
+                    time.sleep(0.02)
             if self._busy_event.is_set():
                 return {"ok": False, "error": "busy", "status": self._get_status()}
             if not self.enable_voice:

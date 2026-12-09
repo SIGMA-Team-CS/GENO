@@ -936,6 +936,14 @@ def toggle_listening():
                     _gui_event_queue.put({"event": "status", "status": "listening"})
                 elif action == "stop_recording":
                     _gui_event_queue.put({"event": "status", "status": "waiting"})
+            elif reply and reply.get("error") == "busy":
+                _gui_event_queue.put(
+                    {
+                        "event": "log",
+                        "level": "INFO",
+                        "message": "Still stopping the previous request — try again in a moment.",
+                    }
+                )
             else:
                 _gui_event_queue.put(
                     {

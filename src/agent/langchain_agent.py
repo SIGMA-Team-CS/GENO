@@ -42,6 +42,11 @@ from agent.tools import (
     shell_confirmation_granted,
 )
 from config import LLMConfig
+from safety.confirmation import (
+    ARABIC_LETTER_RE as _ARABIC_LETTER_RE,
+    LATIN_LETTER_RE as _LATIN_CHAR_RE,
+    detect_script_language,
+)
 from tools.run_shell import script_needs_confirmation
 from tools.system_power import DESTRUCTIVE_POWER_ACTIONS, normalize_power_action
 
@@ -787,10 +792,6 @@ def _clean_spoken_reply(text: str) -> str:
 
 
 _ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
-_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
-
-
-_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
 
 
 def _infer_reply_language(user_text: str, explicit_language: Optional[str] = None) -> Optional[str]:
@@ -798,22 +799,7 @@ def _infer_reply_language(user_text: str, explicit_language: Optional[str] = Non
     lang = (explicit_language or "").strip().lower()
     if lang in ("ar", "en"):
         return lang
-    text = (user_text or "").strip()
-    if not text:
-        return None
-    ar_count = len(_ARABIC_LETTER_RE.findall(text))
-    en_count = len(_LATIN_CHAR_RE.findall(text))
-    if ar_count == 0:
-        return "en" if en_count > 0 else None
-    if en_count == 0:
-        return "ar"
-    words = [w for w in re.split(r"\s+", text) if w]
-    ar_words = sum(1 for w in words if _ARABIC_LETTER_RE.search(w))
-    en_words = sum(1 for w in words if _LATIN_CHAR_RE.search(w) and not _ARABIC_LETTER_RE.search(w))
-    first_is_ar = bool(words and _ARABIC_LETTER_RE.search(words[0]))
-    if first_is_ar or ar_words >= en_words:
-        return "ar"
-    return "en"
+    return detect_script_language(user_text, default=None)
 
 
 def _build_language_directive(language: Optional[str]) -> Optional[SystemMessage]:
@@ -1133,10 +1119,10 @@ def _build_repeat_explore_guard_middleware():
                 eff_act = act or "search"
                 q_key = re.sub(r"\s+", " ", str(args.get("query") or args.get("url") or "").strip().lower())
                 sig = (tname, eff_act, q_key)
+                if tid not in seen_web_search_by_thread and len(seen_web_search_by_thread) >= 64:
+                    oldest_tid = next(iter(seen_web_search_by_thread))
+                    seen_web_search_by_thread.pop(oldest_tid, None)
                 seen_ws = seen_web_search_by_thread.setdefault(tid, set())
-                if len(seen_web_search_by_thread) > 64:
-                    seen_web_search_by_thread.clear()
-                    seen_ws = seen_web_search_by_thread.setdefault(tid, set())
                 if (eff_act, q_key) in seen_ws:
                     return ToolMessage(
                         content=(
@@ -1479,109 +1465,132 @@ def _build_gemini_http_client(*, timeout: float = 45.0, transport: Any = None) -
 
     Gemini 2.5 / 3 / 4 thinking models emit `extra_content.google.thought_signature` on
     assistant `tool_calls` and reject subsequent turns with HTTP 400 if it is stripped
-    (which `langchain-openai` currently does). This client transparently caches each
-    returned `extra_content` by `tool_call.id` and re-injects it on follow-up requests
-    (falling back to Google's documented `skip_thought_signature_validator` sentinel when
-    a tool call was synthesized or recovered without a prior signature).
+    (which `langchain-openai` currently does). This client wraps the underlying transport
+    using public httpx `BaseTransport` / `Request` APIs (without mutating private
+    `request._content`) and leaves streaming (`text/event-stream` / `stream=True`)
+    responses unbuffered.
     """
     try:
         import httpx2 as _httpx  # type: ignore[import-not-found]
     except ImportError:
         import httpx as _httpx
 
-    def _on_request(request: Any) -> None:
-        if request.method != "POST" or not str(request.url.path).endswith("/chat/completions"):
-            return
-        try:
-            raw = request.read()
-            body = json.loads(raw.decode("utf-8")) if raw else None
-        except Exception:
-            return
-        if not isinstance(body, dict):
-            return
+    class _GeminiThoughtSignatureTransport(_httpx.BaseTransport):
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
 
-        messages = body.get("messages")
-        if not isinstance(messages, list):
-            return
+        def _rewrite_request(self, request: Any) -> tuple[Any, bool]:
+            if request.method != "POST" or not str(request.url.path).endswith("/chat/completions"):
+                return request, False
+            try:
+                raw = request.read()
+                body = json.loads(raw.decode("utf-8")) if raw else None
+            except Exception:
+                return request, False
+            if not isinstance(body, dict):
+                return request, False
 
-        modified = False
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            role = msg.get("role")
-            if role == "assistant":
-                tcs = msg.get("tool_calls")
-                if isinstance(tcs, list) and tcs:
-                    for tc in tcs:
+            is_stream_req = bool(body.get("stream"))
+            messages = body.get("messages")
+            if not isinstance(messages, list):
+                return request, is_stream_req
+
+            modified = False
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                role = msg.get("role")
+                if role == "assistant":
+                    tcs = msg.get("tool_calls")
+                    if isinstance(tcs, list) and tcs:
+                        for tc in tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            ec = tc.get("extra_content")
+                            has_sig = (
+                                isinstance(ec, dict)
+                                and isinstance(ec.get("google"), dict)
+                                and bool(ec["google"].get("thought_signature"))
+                            )
+                            if not has_sig:
+                                tc_id = str(tc.get("id") or "").strip()
+                                cached = _get_gemini_thought_signature(tc_id)
+                                tc["extra_content"] = cached or {
+                                    "google": {"thought_signature": _GEMINI_SKIP_THOUGHT_SIG}
+                                }
+                                modified = True
+                elif role == "tool":
+                    if msg.get("content") is None or msg.get("content") == "":
+                        msg["content"] = "OK"
+                        modified = True
+
+            if not modified:
+                return request, is_stream_req
+
+            new_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers = _httpx.Headers(request.headers)
+            headers["content-length"] = str(len(new_bytes))
+            rebuilt = _httpx.Request(
+                method=request.method,
+                url=request.url,
+                headers=headers,
+                content=new_bytes,
+                extensions=dict(getattr(request, "extensions", None) or {}),
+            )
+            return rebuilt, is_stream_req
+
+        def handle_request(self, request: Any) -> Any:
+            out_request, is_stream_req = self._rewrite_request(request)
+            response = self._inner.handle_request(out_request)
+
+            if not str(out_request.url.path).endswith("/chat/completions"):
+                return response
+
+            ctype = str(response.headers.get("content-type") or "").lower()
+            # Never buffer streaming SSE responses
+            if (is_stream_req or "text/event-stream" in ctype) and response.status_code < 400:
+                return response
+            if "json" not in ctype and response.status_code < 400:
+                return response
+
+            try:
+                raw = response.read()
+            except Exception:
+                return response
+
+            if response.status_code >= 400:
+                snippet = raw.decode("utf-8", errors="replace").strip()[:500]
+                log.warning("Gemini API HTTP %d: %s", response.status_code, snippet)
+                return response
+
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception:
+                return response
+            if isinstance(data, dict):
+                for choice in data.get("choices") or []:
+                    if not isinstance(choice, dict):
+                        continue
+                    msg = choice.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    for tc in msg.get("tool_calls") or []:
                         if not isinstance(tc, dict):
                             continue
+                        tc_id = str(tc.get("id") or "").strip()
                         ec = tc.get("extra_content")
-                        has_sig = (
-                            isinstance(ec, dict)
-                            and isinstance(ec.get("google"), dict)
-                            and bool(ec["google"].get("thought_signature"))
-                        )
-                        if not has_sig:
-                            tc_id = str(tc.get("id") or "").strip()
-                            cached = _get_gemini_thought_signature(tc_id)
-                            tc["extra_content"] = cached or {
-                                "google": {"thought_signature": _GEMINI_SKIP_THOUGHT_SIG}
-                            }
-                            modified = True
-            elif role == "tool":
-                if msg.get("content") is None or msg.get("content") == "":
-                    msg["content"] = "OK"
-                    modified = True
+                        if tc_id and isinstance(ec, dict) and ec:
+                            _cache_gemini_thought_signature(tc_id, ec)
+            return response
 
-        if modified:
-            new_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
-            request._content = new_bytes
-            request.headers["content-length"] = str(len(new_bytes))
+        def close(self) -> None:
+            self._inner.close()
 
-    def _on_response(response: Any) -> None:
-        if not str(response.url.path).endswith("/chat/completions"):
-            return
-        ctype = str(response.headers.get("content-type") or "").lower()
-        if "json" not in ctype and response.status_code < 400:
-            return
-        try:
-            raw = response.read()
-        except Exception:
-            return
-        if response.status_code >= 400:
-            snippet = raw.decode("utf-8", errors="replace").strip()[:500]
-            log.warning("Gemini API HTTP %d: %s", response.status_code, snippet)
-            return
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except Exception:
-            return
-        if not isinstance(data, dict):
-            return
-        for choice in data.get("choices") or []:
-            if not isinstance(choice, dict):
-                continue
-            msg = choice.get("message")
-            if not isinstance(msg, dict):
-                continue
-            for tc in msg.get("tool_calls") or []:
-                if not isinstance(tc, dict):
-                    continue
-                tc_id = str(tc.get("id") or "").strip()
-                ec = tc.get("extra_content")
-                if tc_id and isinstance(ec, dict) and ec:
-                    _cache_gemini_thought_signature(tc_id, ec)
-
-    client_kwargs: Dict[str, Any] = {
-        "timeout": timeout,
-        "event_hooks": {
-            "request": [_on_request],
-            "response": [_on_response],
-        },
-    }
-    if transport is not None:
-        client_kwargs["transport"] = transport
-    return _httpx.Client(**client_kwargs)
+    inner_transport = transport if transport is not None else _httpx.HTTPTransport()
+    return _httpx.Client(
+        timeout=timeout,
+        transport=_GeminiThoughtSignatureTransport(inner_transport),
+    )
 
 
 def build_chat_model(config: LLMConfig) -> ChatOpenAI:

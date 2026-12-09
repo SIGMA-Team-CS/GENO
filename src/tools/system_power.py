@@ -101,14 +101,28 @@ def system_power(
 
         if act == "suspend":
             ok, out = _run_cmd(["systemctl", "suspend"])
+            if not ok and "inhibitor" in out.lower():
+                ok, out = _run_cmd(["systemctl", "suspend", "-i"])
             return "Suspending computer..." if ok else f"Error: {out}"
 
         if act == "reboot":
+            if shutil.which("gnome-session-quit"):
+                ok_g, _ = _run_cmd(["gnome-session-quit", "--reboot", "--no-prompt"])
+                if ok_g:
+                    return "Restarting computer..."
             ok, out = _run_cmd(["systemctl", "reboot"])
+            if not ok and "inhibitor" in out.lower():
+                ok, out = _run_cmd(["systemctl", "reboot", "-i"])
             return "Restarting computer..." if ok else f"Error: {out}"
 
         if act == "shutdown":
+            if shutil.which("gnome-session-quit"):
+                ok_g, _ = _run_cmd(["gnome-session-quit", "--power-off", "--no-prompt"])
+                if ok_g:
+                    return "Shutting down computer..."
             ok, out = _run_cmd(["systemctl", "poweroff"])
+            if not ok and "inhibitor" in out.lower():
+                ok, out = _run_cmd(["systemctl", "poweroff", "-i"])
             return "Shutting down computer..." if ok else f"Error: {out}"
 
         if act == "logout":

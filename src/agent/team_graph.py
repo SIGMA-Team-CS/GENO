@@ -1508,6 +1508,9 @@ class GenoAgentTeam:
                     return False
                 if all(str(r.get("tool") or "").strip().lower() == "delegate_subagent" for r in records):
                     return True
+                # Never retry destructive power actions automatically after a real OS error (avoids duplicate confirmations)
+                if any(str(r.get("tool") or "").strip().lower() == "system_power" for r in records):
+                    return False
                 last_failed = str(records[-1].get("status") or "").lower() == "failed"
                 last_res_low = str(records[-1].get("result") or "").lower()
                 return last_failed or "[executed: none]" in last_res_low or last_res_low.startswith("blocked ")
