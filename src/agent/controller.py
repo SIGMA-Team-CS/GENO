@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -83,10 +84,22 @@ class GenoController:
             # Fallback if a custom/older agent only accepts (user_text, assistant_text)
             save_fn(user_text, assistant_text)
         except Exception:
-            log.exception("Failed to record turn into agent memory")
+            log.warning("Failed to record turn into agent memory", exc_info=True)
 
-    def _resolve_active_language(self, text: str) -> str:
-        """Honor explicit `stt_language` ('ar'|'en') from Settings; fall back to auto-detection."""
+    def _resolve_active_language(self, text: str, *, is_typed: bool = False) -> str:
+        """Resolve active reply language.
+
+        - For typed text commands (`is_typed=True`), follow the actual script the user typed
+          (e.g. typing English replies in English even if voice STT is set to Arabic), falling
+          back to `stt_language` only when the text has no clear Arabic/Latin script.
+        - For voice commands, honor explicit `stt_language` ('ar'|'en') from Settings when set,
+          otherwise auto-detect from the transcript.
+        """
+        if is_typed:
+            has_ar = bool(re.search(r"[\u0621-\u064A\u0671-\u06D3]", text or ""))
+            has_en = bool(re.search(r"[A-Za-z]", text or ""))
+            if has_ar or has_en:
+                return self.confirm.detect_language(text)
         try:
             from database.db_manager import DatabaseManager
             from database.user_preference import UserPreferenceManager
@@ -100,7 +113,7 @@ class GenoController:
             pass
         return self.confirm.detect_language(text)
 
-    def handle_text(self, text: str) -> None:
+    def handle_text(self, text: str, *, is_typed: bool = False) -> None:
 
         if not text:
             return
@@ -117,7 +130,7 @@ class GenoController:
             return
 
         self.command_text = text
-        self.current_language = self._resolve_active_language(text)
+        self.current_language = self._resolve_active_language(text, is_typed=is_typed)
 
         self._execute_command()
 

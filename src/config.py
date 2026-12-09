@@ -36,7 +36,7 @@ class AgentConfig:
 @dataclass(frozen=True)
 class TTSConfig:
     provider: str = "tiny_voca"
-    voice: str = "arcs_female"
+    voice: str = "arcs_male"
     fallback_to_edge: bool = True
     model_dir: str = ""
     device: str = "cpu"
@@ -153,7 +153,7 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         raw_tts_provider = TTSConfig.provider
 
     raw_tts_voice = env.get("GENO_TINY_VOCA_VOICE", TTSConfig.voice).strip()
-    if raw_tts_voice not in ("arcs_female", "arcs_male"):
+    if raw_tts_voice not in ("arcs_male", "arcs_female"):
         raw_tts_voice = TTSConfig.voice
 
     tts_cfg = TTSConfig(

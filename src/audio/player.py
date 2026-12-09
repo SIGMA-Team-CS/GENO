@@ -35,15 +35,33 @@ class Player:
             cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(file_path)]
         if not cmd:
             return False
+        max_wait_s = 60.0
+        try:
+            info = sf.info(str(file_path))
+            if getattr(info, "duration", 0.0) and info.duration > 0:
+                max_wait_s = max(12.0, min(180.0, float(info.duration) + 10.0))
+        except Exception:
+            pass
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self._proc = proc
+            deadline = time.monotonic() + max_wait_s
             while proc.poll() is None:
                 if self._stop_event.is_set() or (stop_event is not None and stop_event.is_set()):
                     try:
                         proc.terminate()
                     except OSError:
                         pass
+                    return False
+                if time.monotonic() >= deadline:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                     return False
                 time.sleep(0.03)
             return proc.returncode == 0

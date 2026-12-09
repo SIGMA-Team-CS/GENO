@@ -221,6 +221,7 @@ def write_normalized_wav(
     target_sample_rate: Optional[int] = None,
     peak_limit: float = 0.95,
     target_rms: Optional[float] = DEFAULT_TARGET_ACTIVE_RMS,
+    max_gain: float = DEFAULT_MAX_GAIN,
 ) -> tuple[str, float, int]:
     """Normalize waveform and atomically write a mono 16-bit PCM WAV file.
 
@@ -234,6 +235,7 @@ def write_normalized_wav(
         target_sample_rate=target_sample_rate,
         peak_limit=peak_limit,
         target_rms=target_rms,
+        max_gain=max_gain,
     )
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -276,6 +276,7 @@ class LoginRenderer:
         self.google_connecting = False
         self.logging_in = False
         self.error_text = ""
+        self.error_is_info = False
         self._last_t = 0.0
 
         self._build_static()
@@ -597,7 +598,8 @@ class LoginRenderer:
             max_err_w = self.form_w - 4 * s
             while len(err_disp) > 8 and d.textlength(err_disp, font=f_font) > max_err_w:
                 err_disp = err_disp[:-4].rstrip() + "..."
-            d.text((self.cx, self.error_y), err_disp, font=f_font, fill=CORAL + (255,), anchor="mm")
+            err_color = (52, 211, 153, 255) if getattr(self, "error_is_info", False) else (CORAL + (255,))
+            d.text((self.cx, self.error_y), err_disp, font=f_font, fill=err_color, anchor="mm")
         else:
             f_col = LINK_RED_HOV if self.hover_target == "forgot" else LINK_RED
             d.text((self.fx1, self.forgot_y), "Forgot password?", font=f_font, fill=f_col + (245,), anchor="rm")
@@ -827,12 +829,22 @@ class LoginPage(ctk.CTkFrame):
     def show_error(self, message: str):
         """يعرض رسالة خطأ ناعمة تحت خانة الباسورد لو بيانات الدخول غلط."""
         if self._r:
+            self._r.error_is_info = False
+            self._r.error_text = message
+            self._r.logging_in = False
+            self._r.google_connecting = False
+
+    def show_info(self, message: str):
+        """يعرض رسالة تأكيد/معلومة خضراء تحت خانة الباسورد بدون لون خطأ أحمر."""
+        if self._r:
+            self._r.error_is_info = True
             self._r.error_text = message
             self._r.logging_in = False
             self._r.google_connecting = False
 
     def clear_error(self):
         if self._r:
+            self._r.error_is_info = False
             self._r.error_text = ""
 
     def set_loading(self, loading: bool):

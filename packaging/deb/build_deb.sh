@@ -238,6 +238,9 @@ apt-get -o DPkg::Lock::Timeout=180 install -y -qq \
     tesseract-ocr \
     tesseract-ocr-ara \
     wl-clipboard \
+    gstreamer1.0-tools \
+    gstreamer1.0-pipewire \
+    gstreamer1.0-plugins-good \
     xclip \
     playerctl \
     brightnessctl \
@@ -349,7 +352,7 @@ Installed-Size: ${INSTALLED_KB}
 Maintainer: SIGMA Team CS <sigma-team-cs@users.noreply.github.com>
 Homepage: https://github.com/SIGMA-Team-CS/GENO
 Depends: libc6
-Suggests: libxft2, libportaudio2, python3-gi, python3-pyatspi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1 | gir1.2-appindicator3-0.1, playerctl, brightnessctl, wl-clipboard, xclip, tesseract-ocr, tesseract-ocr-ara, gnome-screenshot, libnotify-bin, xdg-desktop-portal, xdg-utils, ydotool
+Suggests: libxft2, libportaudio2, python3-gi, python3-pyatspi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1 | gir1.2-appindicator3-0.1, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-good, playerctl, brightnessctl, wl-clipboard, xclip, tesseract-ocr, tesseract-ocr-ara, gnome-screenshot, libnotify-bin, xdg-desktop-portal, xdg-utils, ydotool
 Description: GENO - Hands-Free Bilingual AI Voice Assistant for Linux
  GENO is a smart voice assistant for Linux that understands both Arabic and
  English and lets you control your computer completely hands-free. Simply say

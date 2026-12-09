@@ -130,7 +130,14 @@ def _wait_for_human_captcha(driver: Any, timeout: float = DEFAULT_CAPTCHA_TIMEOU
     )
     deadline = time.monotonic() + float(timeout)
     while time.monotonic() < deadline:
-        time.sleep(1.0)
+        try:
+            from agent.langchain_agent import is_turn_cancelled
+
+            if is_turn_cancelled():
+                return False
+        except Exception:
+            pass
+        time.sleep(0.5)
         if not _driver_is_alive(driver):
             return False
         if not _is_captcha_page(driver):
@@ -276,9 +283,14 @@ def _get_or_launch_firefox(profile_dir: Optional[str | Path] = None) -> Any:
     service = Service(**service_kwargs)
     try:
         _driver = webdriver.Firefox(service=service, options=options)
+        try:
+            _driver.set_page_load_timeout(20)
+            _driver.set_script_timeout(20)
+        except Exception:
+            pass
     except Exception as exc:
         raise RuntimeError(
-            f"{exc} — NOTE: Do NOT retry firefox_browser again if the user already has a personal "
+            f"{exc} — NOTE: Do NOT retry browser again if the user already has a personal "
             f"Firefox window open on screen; switch immediately to screen_gui(action='inspect') "
             f"and screen_gui(action='click_text') to control the visible window."
         ) from exc

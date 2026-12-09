@@ -145,7 +145,7 @@ class GenoBackend:
             "speaking_speed": 45,           # 0 - 100
             "volume": 70,                   # 0 - 100
             "tts_provider": "tiny_voca",    # tiny_voca (local) | edge (cloud fallback)
-            "tts_voice": "arcs_female",     # arcs_female | arcs_male (Tiny-Voca voices)
+            "tts_voice": "arcs_male",       # arcs_male | arcs_female (Tiny-Voca voices)
             "tts_fallback_to_edge": True,   # Fall back to Edge TTS on Tiny-Voca failure
             "wake_word": True,              # True: require "GENO", False: record directly on speech
             "speak_responses": True,        # Enable/disable TTS playback
@@ -276,8 +276,8 @@ class GenoBackend:
             default_state["volume"] = 70
         raw_tts_prov = str(default_state.get("tts_provider") or "tiny_voca").strip().lower()
         default_state["tts_provider"] = raw_tts_prov if raw_tts_prov in ("tiny_voca", "edge") else "tiny_voca"
-        raw_tts_voice = str(default_state.get("tts_voice") or "arcs_female").strip()
-        default_state["tts_voice"] = raw_tts_voice if raw_tts_voice in ("arcs_female", "arcs_male") else "arcs_female"
+        raw_tts_voice = str(default_state.get("tts_voice") or "arcs_male").strip()
+        default_state["tts_voice"] = raw_tts_voice if raw_tts_voice in ("arcs_male", "arcs_female") else "arcs_male"
         default_state["tts_fallback_to_edge"] = bool(default_state.get("tts_fallback_to_edge", True))
         if default_state.get("ai_mode") not in ("provider", "subscription", "local"):
             default_state["ai_mode"] = "subscription"
@@ -834,7 +834,7 @@ class VoiceSegmentedControl(ctk.CTkFrame):
     def select(self, value, trigger=True):
         self.selected = value
         self._refresh_styles()
-        if trigger and self.command:
+        if trigger and self.command and value is not None:
             self.command(value)
 
     def _refresh_styles(self):
@@ -1878,11 +1878,19 @@ class GenoSettingsPage(ctk.CTkFrame):
         cur_style = str(self.backend.state.get("voice_style") or "Calm").strip().title()
         if cur_style not in ("Calm", "Clear", "Warm"):
             cur_style = "Calm"
+        cur_preset = VOICE_STYLE_PRESETS.get(cur_style)
+        cur_speed = int(self.backend.state.get("speaking_speed", 45))
+        cur_vol = int(self.backend.state.get("volume", 70))
+        init_voice_seg = (
+            cur_style
+            if (cur_preset and cur_speed == int(cur_preset["speaking_speed"]) and cur_vol == int(cur_preset["volume"]))
+            else self._matching_voice_preset(cur_speed, cur_vol)
+        )
 
         self.voice_seg = VoiceSegmentedControl(
             voice_card,
             values=["Calm", "Clear", "Warm"],
-            initial=cur_style,
+            initial=init_voice_seg,
             command=self._on_voice_style_selected,
         )
         self.voice_seg.pack(fill="x", padx=14, pady=(10, 18))
@@ -1935,19 +1943,19 @@ class GenoSettingsPage(ctk.CTkFrame):
         )
         self.tts_provider_seg.pack(fill="x", padx=14, pady=(2, 8))
 
-        _voice_to_lbl = {"arcs_female": "Female", "arcs_male": "Male"}
-        _lbl_to_voice = {"Female": "arcs_female", "Male": "arcs_male"}
-        cur_tts_voice = str(self.backend.state.get("tts_voice") or "arcs_female").strip()
-        init_voice_lbl = _voice_to_lbl.get(cur_tts_voice, "Female")
+        _voice_to_lbl = {"arcs_male": "Male", "arcs_female": "Female"}
+        _lbl_to_voice = {"Male": "arcs_male", "Female": "arcs_female"}
+        cur_tts_voice = str(self.backend.state.get("tts_voice") or "arcs_male").strip()
+        init_voice_lbl = _voice_to_lbl.get(cur_tts_voice, "Male")
 
         def _on_tts_voice_change(lbl_val: str):
-            code = _lbl_to_voice.get(lbl_val, "arcs_female")
+            code = _lbl_to_voice.get(lbl_val, "arcs_male")
             self.backend.update_setting("tts_voice", code, immediate=True)
             self.show_toast(f"Tiny-Voca voice: {lbl_val}", accent=TEXT_GREEN, duration_ms=2000)
 
         self.tts_voice_seg = VoiceSegmentedControl(
             voice_card,
-            values=["Female", "Male"],
+            values=["Male", "Female"],
             initial=init_voice_lbl,
             command=_on_tts_voice_change,
         )
@@ -2139,7 +2147,12 @@ class GenoSettingsPage(ctk.CTkFrame):
                         self.on_sys_deps_changed()
                     except Exception:
                         pass
-                self.show_toast(msg, accent=TEXT_GREEN if ok else ACCENT_RED, duration_ms=5500)
+                toast_acc = (
+                    TEXT_GREEN
+                    if ok
+                    else ("#F59E0B" if "cancelled" in str(msg).lower() else ACCENT_RED)
+                )
+                self.show_toast(msg, accent=toast_acc, duration_ms=5500)
 
             if self.winfo_exists():
                 self.after(0, _done)
@@ -2162,6 +2175,26 @@ class GenoSettingsPage(ctk.CTkFrame):
             font=(FONT_FAMILY, 10, "bold"),
             text_color=ACCENT_RED,
         ).pack(anchor="w", padx=18, pady=(16, 4))
+
+    def _matching_voice_preset(self, speed: int, volume: int):
+        """Return the matching Calm/Clear/Warm preset name iff both sliders match it, else None."""
+        for name, preset in VOICE_STYLE_PRESETS.items():
+            if int(preset["speaking_speed"]) == int(speed) and int(preset["volume"]) == int(volume):
+                return name
+        return None
+
+    def _sync_voice_seg_with_sliders(self, changed_key: str, changed_val: int):
+        """Clear Calm/Clear/Warm highlight when speed or volume diverges from the active preset."""
+        if changed_key not in ("speaking_speed", "volume"):
+            return
+        seg = getattr(self, "voice_seg", None)
+        if seg is None:
+            return
+        speed = int(changed_val) if changed_key == "speaking_speed" else int(self.backend.state.get("speaking_speed", 45))
+        vol = int(changed_val) if changed_key == "volume" else int(self.backend.state.get("volume", 70))
+        matched = self._matching_voice_preset(speed, vol)
+        if seg.selected != matched:
+            seg.select(matched, trigger=False)
 
     def _on_voice_style_selected(self, style: str):
         """Selecting Calm / Clear / Warm persists tone + applies its preset speed & volume atomically."""
@@ -2191,13 +2224,14 @@ class GenoSettingsPage(ctk.CTkFrame):
         def on_slide(v):
             iv = int(round(v))
             val_lbl.configure(text=f"{iv}%")
-            # Keep the user's chosen Calm/Clear/Warm tone active while saving custom speed/volume!
+            self._sync_voice_seg_with_sliders(key, iv)
             self.backend.update_setting(key, iv)
 
         def on_release(_e=None):
             try:
                 iv = int(round(slider.get()))
                 val_lbl.configure(text=f"{iv}%")
+                self._sync_voice_seg_with_sliders(key, iv)
                 self.backend.update_setting(key, iv, immediate=True)
             except Exception:
                 pass
@@ -5279,7 +5313,7 @@ class GenoSettingsPage(ctk.CTkFrame):
     # ==========================================================================
     #  BOTTOM-LEFT TOAST NOTIFICATION
     # ==========================================================================
-    def show_toast(self, message: str, accent=ACCENT_RED, duration_ms=3000):
+    def show_toast(self, message: str, accent=TEXT_SECONDARY, duration_ms=3000):
         if self.toast_timer:
             self.after_cancel(self.toast_timer)
         if self.toast_frame and self.toast_frame.winfo_exists():

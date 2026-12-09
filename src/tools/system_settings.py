@@ -42,23 +42,60 @@ except ImportError:
 
 
 def _run(cmd: list[str], timeout: int = 8, input_text: Optional[str] = None) -> tuple[bool, str]:
-    if not shutil.which(cmd[0]):
-        return False, f"Required command '{cmd[0]}' is not installed."
+    if not isinstance(cmd, (list, tuple)) or not cmd:
+        return False, "Error: Command must be a non-empty list."
+    exe = str(cmd[0] or "").strip()
+    if not exe:
+        return False, "Error: Executable name cannot be empty."
+    if not shutil.which(exe):
+        return False, f"Required command '{exe}' is not installed."
+    safe_cmd = [str(part) for part in cmd]
+    safe_timeout = max(1, int(timeout)) if isinstance(timeout, (int, float)) else 8
     try:
         proc = subprocess.run(
-            cmd,
+            safe_cmd,
             input=input_text,
             capture_output=True,
             text=True,
-            timeout=timeout,
+            timeout=safe_timeout,
             check=False,
         )
         out = (proc.stdout or proc.stderr or "").strip()
         return proc.returncode == 0, out
     except subprocess.TimeoutExpired:
-        return False, f"Command '{cmd[0]}' timed out."
+        return False, f"Command '{exe}' timed out after {safe_timeout}s."
+    except FileNotFoundError:
+        return False, f"Required command '{exe}' was not found."
+    except PermissionError:
+        return False, f"Permission denied while executing '{exe}'."
+    except OSError as exc:
+        return False, f"OS error running '{exe}': {exc}"
     except Exception as exc:
-        return False, str(exc)
+        return False, f"Unexpected error running '{exe}': {exc}"
+
+
+def _parse_int_value(
+    value: object,
+    *,
+    min_val: int = 0,
+    max_val: int = 100,
+    default: Optional[int] = None,
+) -> tuple[bool, int | str]:
+    """Safely parse an integer within `[min_val, max_val]` without crashing on bad inputs."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if default is not None:
+            return True, max(min_val, min(max_val, int(default)))
+        return False, f"Error: 'value' must be an integer between {min_val} and {max_val}."
+    if isinstance(value, bool):
+        return False, f"Error: 'value' must be an integer between {min_val} and {max_val}."
+    try:
+        cleaned = value.strip().rstrip("%").strip() if isinstance(value, str) else value
+        parsed = int(round(float(cleaned)))
+    except (TypeError, ValueError, OverflowError):
+        return False, f"Error: Invalid integer value {value!r}; expected {min_val}..{max_val}."
+    if not (min_val <= parsed <= max_val):
+        return False, f"Error: 'value' ({parsed}) must be between {min_val} and {max_val}."
+    return True, parsed
 
 
 def _gsettings_get(schema: str, key: str) -> tuple[bool, str]:
@@ -71,15 +108,123 @@ def _gsettings_set(schema: str, key: str, value: str) -> tuple[bool, str]:
 
 
 def _get_brightness_pct() -> tuple[bool, str]:
-    ok_cur, cur = _run(["brightnessctl", "get"])
-    ok_max, mx = _run(["brightnessctl", "max"])
-    if not (ok_cur and ok_max):
-        return False, cur or mx
-    try:
-        pct = round((int(cur) / max(int(mx), 1)) * 100)
-        return True, f"{pct}%"
-    except ValueError:
-        return False, "Unable to parse brightness value."
+    """Read real display brightness (NEVER keyboard/LAN LEDs).
+
+    Order:
+    1. `brightnessctl -c backlight` (laptop / built-in panels in `/sys/class/backlight`)
+    2. GNOME Settings Daemon Power Screen D-Bus property (returns >=0 when supported)
+    3. `ddcutil getvcp 10` (external desktop monitors supporting DDC/CI)
+    """
+    if shutil.which("brightnessctl"):
+        ok_cur, cur = _run(["brightnessctl", "-c", "backlight", "get"])
+        ok_max, mx = _run(["brightnessctl", "-c", "backlight", "max"])
+        if ok_cur and ok_max:
+            try:
+                pct = round((int(cur) / max(int(mx), 1)) * 100)
+                return True, f"{pct}%"
+            except ValueError:
+                pass
+
+    if shutil.which("gdbus"):
+        ok_g, out_g = _run(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.SettingsDaemon.Power",
+                "--object-path",
+                "/org/gnome/SettingsDaemon/Power",
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.gnome.SettingsDaemon.Power.Screen",
+                "Brightness",
+            ],
+            timeout=3,
+        )
+        if ok_g:
+            m = re.search(r"(-?\d+)", out_g)
+            if m:
+                val = int(m.group(1))
+                if 0 <= val <= 100:
+                    return True, f"{val}%"
+
+    if shutil.which("ddcutil"):
+        ok_d, out_d = _run(["ddcutil", "--terse", "getvcp", "10"], timeout=5)
+        if ok_d:
+            # Terse format: `VCP 10 C <current> <max>`
+            m = re.search(r"\bVCP\s+10\s+\S+\s+(\d+)\s+(\d+)", out_d)
+            if m:
+                cur_v, max_v = int(m.group(1)), max(int(m.group(2)), 1)
+                pct = round((cur_v / max_v) * 100)
+                return True, f"{pct}%"
+
+    return (
+        False,
+        "No controllable backlight device found (desktop/external monitor without DDC/CI; install `ddcutil` for external monitor brightness).",
+    )
+
+
+def _set_brightness_pct(value: Optional[int] = None, *, delta: Optional[int] = None) -> tuple[bool, str]:
+    """Set or adjust real display brightness (strictly `-c backlight`, GNOME D-Bus, or `ddcutil`)."""
+    if shutil.which("brightnessctl"):
+        ok_chk, _ = _run(["brightnessctl", "-c", "backlight", "max"])
+        if ok_chk:
+            if delta is not None:
+                arg = f"+{delta}%" if delta >= 0 else f"{abs(delta)}%-"
+            else:
+                arg = f"{int(value or 0)}%"
+            ok, out = _run(["brightnessctl", "-c", "backlight", "set", arg])
+            if ok:
+                _, cur = _get_brightness_pct()
+                return True, f"Brightness set to {cur}."
+            return False, out
+
+    if delta is not None:
+        ok_cur, cur_s = _get_brightness_pct()
+        if not ok_cur:
+            return False, cur_s
+        try:
+            base = int(cur_s.rstrip("%"))
+        except ValueError:
+            base = 50
+        target = max(0, min(100, base + int(delta)))
+    else:
+        target = max(0, min(100, int(value or 0)))
+
+    if shutil.which("gdbus"):
+        ok_g, _ = _run(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.SettingsDaemon.Power",
+                "--object-path",
+                "/org/gnome/SettingsDaemon/Power",
+                "--method",
+                "org.freedesktop.DBus.Properties.Set",
+                "org.gnome.SettingsDaemon.Power.Screen",
+                "Brightness",
+                f"<int32 {target}>",
+            ],
+            timeout=3,
+        )
+        if ok_g:
+            ok_chk, cur_s = _get_brightness_pct()
+            if ok_chk:
+                return True, f"Brightness set to {cur_s}."
+
+    if shutil.which("ddcutil"):
+        ok_d, out_d = _run(["ddcutil", "setvcp", "10", str(target)], timeout=5)
+        if ok_d:
+            return True, f"Brightness set to {target}%."
+        return False, out_d
+
+    return (
+        False,
+        "No controllable backlight device found (desktop/external monitor without DDC/CI; install `ddcutil` for external monitor brightness).",
+    )
 
 
 def _read_battery_summary() -> str:
@@ -162,18 +307,36 @@ def _bluetooth_connect(target: str) -> str:
         return "Error: 'bluetoothctl' is not installed."
 
     mac = target
+    matched_label = target
     if not re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", target):
         ok_d, devices = _run(["bluetoothctl", "devices"])
-        if ok_d:
-            low = target.lower()
-            for line in devices.splitlines():
-                if low in line.lower():
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        mac = parts[1]
-                        break
+        if not ok_d:
+            return f"Error: Could not list Bluetooth devices ({devices})."
+
+        parsed_devices: list[tuple[str, str]] = []
+        for line in devices.splitlines():
+            m = re.match(r"^\s*Device\s+((?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})\s+(.+?)\s*$", line)
+            if m:
+                parsed_devices.append((m.group(1), m.group(2).strip()))
+
+        low = target.lower()
+        exact = [(m_addr, name) for m_addr, name in parsed_devices if name.lower() == low]
+        prefix = [(m_addr, name) for m_addr, name in parsed_devices if name.lower().startswith(low)]
+        partial = [(m_addr, name) for m_addr, name in parsed_devices if low in name.lower()]
+
+        candidates = exact or prefix or partial
+        if not candidates:
+            return f"Error: No paired Bluetooth device matching '{target}'."
+        if len(candidates) > 1:
+            choices = ", ".join(f"{name} ({m_addr})" for m_addr, name in candidates[:5])
+            return (
+                f"Error: Multiple Bluetooth devices match '{target}': {choices}. "
+                "Please specify the exact device name or MAC address."
+            )
+        mac, matched_label = candidates[0]
+
     ok, out = _run(["bluetoothctl", "connect", mac], timeout=12)
-    return f"Bluetooth connected to {target} ({mac})." if ok else f"Error: {out}"
+    return f"Bluetooth connected to {matched_label} ({mac})." if ok else f"Error: {out}"
 
 
 def _clipboard_get() -> str:
@@ -230,25 +393,58 @@ def _take_screenshot(save_path: str = "") -> str:
         stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         target = shots_dir / f"GENO_Screenshot_{stamp}.png"
 
-    for cmd in (
-        ["gnome-screenshot", "-f", str(target)],
-        ["grim", str(target)],
-        ["scrot", str(target)],
-        ["import", "-window", "root", str(target)],
-    ):
+    is_wayland = (
+        bool(os.environ.get("WAYLAND_DISPLAY"))
+        or (os.environ.get("XDG_SESSION_TYPE") or "").strip().lower() == "wayland"
+    )
+
+    # On Wayland (Ubuntu GNOME / KDE / wlroots), prefer GENO's Wayland-native portal capture first
+    # because X11 tools (`scrot`, `import`, `PIL.ImageGrab`) fail or capture black screens on Wayland.
+    if is_wayland:
+        try:
+            try:
+                from .screen_gui import capture_screenshot as _wayland_capture
+            except ImportError:
+                from screen_gui import capture_screenshot as _wayland_capture  # type: ignore[no-redef]
+
+            saved, _dims = _wayland_capture(output_path=str(target))
+            if Path(saved).is_file() and Path(saved).stat().st_size > 0:
+                return f"Screenshot saved to {saved}"
+        except Exception:
+            pass
+
+    cmds = (
+        (
+            ["grim", str(target)],
+            ["spectacle", "-b", "-n", "-o", str(target)],
+            ["gnome-screenshot", "-f", str(target)],
+        )
+        if is_wayland
+        else (
+            ["gnome-screenshot", "-f", str(target)],
+            ["scrot", str(target)],
+            ["import", "-window", "root", str(target)],
+            ["grim", str(target)],
+        )
+    )
+    for cmd in cmds:
         if shutil.which(cmd[0]):
             ok, _ = _run(cmd, timeout=8)
-            if ok and target.exists():
+            if ok and target.is_file() and target.stat().st_size > 0:
                 return f"Screenshot saved to {target}"
 
-    try:
-        from PIL import ImageGrab
+    if not is_wayland:
+        try:
+            from PIL import ImageGrab
 
-        img = ImageGrab.grab()
-        img.save(target)
-        return f"Screenshot saved to {target}"
-    except Exception as exc:
-        return f"Error: Could not capture screenshot ({exc})."
+            img = ImageGrab.grab()
+            img.save(target)
+            if target.is_file() and target.stat().st_size > 0:
+                return f"Screenshot saved to {target}"
+        except Exception as exc:
+            return f"Error: Could not capture screenshot ({exc})."
+
+    return "Error: Could not capture screenshot (no compatible Wayland/X11 screenshot backend succeeded)."
 
 
 def _display_info() -> str:
@@ -276,26 +472,48 @@ def _display_info() -> str:
     return "Error: Unable to query connected displays."
 
 
+def _safe_status_call(fn, fallback: str = "unavailable"):
+    try:
+        return fn()
+    except Exception:
+        return fallback
+
+
 def _system_status() -> str:
-    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
-    battery = _read_battery_summary()
-    cpu = psutil.cpu_percent(interval=0.1)
-    mem = psutil.virtual_memory()
-    disk = psutil.disk_usage("/")
-    _, vol = _get_volume_state()
-    ok_b, bright = _get_brightness_pct()
-    wifi = _wifi_status()
-    bt = _bluetooth_status()
-    ok_t, theme = _gsettings_get("org.gnome.desktop.interface", "color-scheme")
-    theme_str = "Dark" if ok_t and theme == "prefer-dark" else "Light"
+    now = _safe_status_call(
+        lambda: datetime.datetime.now().strftime("%Y-%m-%d %H:%M (%A)"),
+        "unavailable",
+    )
+    battery = _safe_status_call(_read_battery_summary, "unavailable")
+    cpu_str = _safe_status_call(lambda: f"{psutil.cpu_percent(interval=0.1):.0f}%", "unavailable")
+    mem_str = _safe_status_call(
+        lambda: (
+            lambda m: f"{m.percent:.0f}% ({m.used / (1024**3):.1f}/{m.total / (1024**3):.1f} GB)"
+        )(psutil.virtual_memory()),
+        "unavailable",
+    )
+    disk_str = _safe_status_call(lambda: f"{psutil.disk_usage('/').percent:.0f}%", "unavailable")
+    vol = _safe_status_call(lambda: _get_volume_state()[1], "unavailable")
+    bright = _safe_status_call(
+        lambda: (lambda res: res[1] if res[0] else "unavailable")(_get_brightness_pct()),
+        "unavailable",
+    )
+    wifi = _safe_status_call(_wifi_status, "unavailable")
+    bt = _safe_status_call(_bluetooth_status, "unavailable")
+    theme_str = _safe_status_call(
+        lambda: (
+            lambda res: "Dark" if res[0] and res[1] == "prefer-dark" else "Light"
+        )(_gsettings_get("org.gnome.desktop.interface", "color-scheme")),
+        "unavailable",
+    )
 
     return "\n".join(
         [
             f"Time: {now}",
             f"Battery: {battery}",
-            f"CPU: {cpu:.0f}% | RAM: {mem.percent:.0f}% ({mem.used / (1024**3):.1f}/{mem.total / (1024**3):.1f} GB) | Disk: {disk.percent:.0f}%",
+            f"CPU: {cpu_str} | RAM: {mem_str} | Disk: {disk_str}",
             f"Audio: {vol}",
-            f"Brightness: {bright if ok_b else 'unavailable'} | Theme: {theme_str}",
+            f"Brightness: {bright} | Theme: {theme_str}",
             f"Wi-Fi: {wifi} | Bluetooth: {bt}",
         ]
     )
@@ -318,18 +536,18 @@ def system_settings(
         ok, res = _get_brightness_pct()
         return f"Current brightness: {res}" if ok else f"Error: {res}"
     if act == "brightness_set":
-        if value is None or not (0 <= int(value) <= 100):
-            return "Error: 'value' must be an integer between 0 and 100."
-        ok, out = _run(["brightnessctl", "set", f"{int(value)}%"])
-        return f"Brightness set to {int(value)}%." if ok else f"Error: {out}"
+        ok_v, parsed = _parse_int_value(value, min_val=0, max_val=100)
+        if not ok_v:
+            return str(parsed)
+        ok, out = _set_brightness_pct(value=int(parsed))
+        return out if ok else f"Error: {out}"
     if act in {"brightness_up", "brightness_down"}:
-        step = max(1, min(int(value if value is not None else 10), 100))
-        arg = f"+{step}%" if act == "brightness_up" else f"{step}%-"
-        ok, out = _run(["brightnessctl", "set", arg])
-        if not ok:
-            return f"Error: {out}"
-        _, cur = _get_brightness_pct()
-        return f"Brightness adjusted ({arg}). Current brightness: {cur}"
+        ok_v, parsed = _parse_int_value(value, min_val=1, max_val=100, default=10)
+        if not ok_v:
+            return str(parsed)
+        signed = int(parsed) if act == "brightness_up" else -int(parsed)
+        ok, out = _set_brightness_pct(delta=signed)
+        return out if ok else f"Error: {out}"
 
     # THEME
     if act == "theme_get":

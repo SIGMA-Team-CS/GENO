@@ -275,7 +275,7 @@ class GenoBackgroundService:
                 self._tts_provider = raw_tts_prov if raw_tts_prov in ("tiny_voca", "edge") else "tiny_voca"
             if (explicit_override and "tts_voice" in explicit_override) or not (os.environ.get("GENO_TINY_VOCA_VOICE") or "").strip():
                 raw_tts_voice = str(prefs.get("tts_voice", self.config.tts.voice) or self.config.tts.voice).strip()
-                self._tts_voice = raw_tts_voice if raw_tts_voice in ("arcs_female", "arcs_male") else "arcs_female"
+                self._tts_voice = raw_tts_voice if raw_tts_voice in ("arcs_male", "arcs_female") else "arcs_male"
             if (explicit_override and "tts_fallback_to_edge" in explicit_override) or "GENO_TTS_FALLBACK" not in os.environ:
                 self._tts_fallback_to_edge = bool(prefs.get("tts_fallback_to_edge", self.config.tts.fallback_to_edge))
             self._process_offline = bool(prefs.get("process_offline", False))
@@ -559,17 +559,26 @@ class GenoBackgroundService:
             for rec in result:
                 if isinstance(rec, dict):
                     executed_tools.append(rec)
-                    tname = rec.get("tool") or rec.get("action") or "tool"
-                    targs = rec.get("arguments") or {}
-                    tstatus = str(rec.get("status", "success")).lower()
-                    summary = f"{tname}({targs})" if targs else str(tname)
-                    self._emit_log("CMD", summary)
-                    if tstatus in ("failed", "error"):
-                        self._emit_log("ERR", f"{tname} failed")
-                    elif tstatus in ("rejected", "cancelled"):
-                        self._emit_log("INFO", f"{tname} cancelled by user")
+            any_tool_succeeded = any(
+                str(r.get("status", "success")).lower() not in ("failed", "error", "rejected", "cancelled")
+                for r in executed_tools
+            )
+            recovered_in_turn = (not error_code) and any_tool_succeeded
+            for rec in executed_tools:
+                tname = rec.get("tool") or rec.get("action") or "tool"
+                targs = rec.get("arguments") or {}
+                tstatus = str(rec.get("status", "success")).lower()
+                summary = f"{tname}({targs})" if targs else str(tname)
+                self._emit_log("CMD", summary)
+                if tstatus in ("failed", "error"):
+                    if recovered_in_turn:
+                        self._emit_log("INFO", f"{tname} retried with another approach")
                     else:
-                        self._emit_log("OK", f"{tname} completed")
+                        self._emit_log("ERR", f"{tname} failed")
+                elif tstatus in ("rejected", "cancelled"):
+                    self._emit_log("INFO", f"{tname} cancelled by user")
+                else:
+                    self._emit_log("OK", f"{tname} completed")
 
         if not message:
             log.warning(
@@ -707,7 +716,10 @@ class GenoBackgroundService:
                 return serialized
             except Exception as exc:
                 log.warning("External MCP sync (%s) failed: %s", reason, exc)
-                self._emit_log("ERR", f"MCP Client sync failed: {exc}")
+                if reason == "startup":
+                    self._emit_log("INFO", f"MCP Client sync deferred: {exc}")
+                else:
+                    self._emit_log("ERR", f"MCP Client sync failed: {exc}")
                 return {}
 
     def _shutdown_mcp(self) -> None:
@@ -1079,7 +1091,7 @@ class GenoBackgroundService:
             ).start()
 
             # Staged cold-boot startup ("one-by-one"):
-            #   Stage 1 (0s): IPC + SQLite + Vosk mic listener start immediately (smooth Ubuntu boot).
+            #   Stage 1 (0s): IPC + SQLite + Sherpa-ONNX mic listener start immediately (smooth Ubuntu boot).
             #   Stage 2 (+12s on GDM, or 0s if already logged in): LangChain + Ollama warm up gently in background.
             #   Stage 3 (on desktop login): Tray indicator + external MCP servers start after unlock.
             boot_locked = False
@@ -1092,7 +1104,7 @@ class GenoBackgroundService:
 
             if boot_locked:
                 self._booted_on_gdm = True
-                log.info("Booted on GDM: Vosk mic ready first; warming up LangChain/Ollama in 12s (MCP waits for login).")
+                log.info("Booted on GDM: Sherpa-ONNX mic ready first; warming up LangChain/Ollama in 12s (MCP waits for login).")
                 self._emit_log("INFO", "Pre-login mode active — warming up AI models gently after boot")
                 self._ensure_controller_init_started(reason="staged_boot", delay_seconds=12.0)
 
@@ -1296,7 +1308,7 @@ class GenoBackgroundService:
                             self._emit_log("ERR", "AI Agent is not initialized yet")
                             continue
                         self._emit_log("INFO", f"Thinking ({self._active_provider_name} · {self._active_llm_config.model})...")
-                        ctrl.handle_text(text)
+                        ctrl.handle_text(text, is_typed=True)
 
                 elif job_type == "reminder":
                     self._deliver_reminders(job.get("reminders") or [])
@@ -1463,9 +1475,10 @@ class GenoBackgroundService:
                 retry_delay = min(10.0, 3.0 + (attempt - 1) * 2.0)
                 if attempt <= 3:
                     log.warning("Audio listener error on attempt %d (retrying in %.0fs): %s", attempt, retry_delay, exc)
+                    self._emit_log("INFO", f"Waiting for audio device — retrying in {int(retry_delay)}s...")
                 else:
                     log.debug("Audio listener still waiting for audio device (attempt %d): %s", attempt, exc)
-                self._emit_log("ERR", f"Audio device not ready ({exc}) — retrying in {int(retry_delay)}s...")
+                    self._emit_log("ERR", f"Audio device not ready ({exc}) — retrying in {int(retry_delay)}s...")
                 self._audio_retry_wake.clear()
                 self._audio_retry_wake.wait(timeout=retry_delay)
         log.info("Audio listener thread stopped.")

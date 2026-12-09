@@ -26,6 +26,8 @@ VOICE_STYLE_PRESETS = {
 }
 
 _ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
+_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
 ARABIC_VOICES = (
     "ar-EG-ShakirNeural",
     "ar-SA-HamedNeural",
@@ -40,9 +42,12 @@ ENGLISH_VOICES = (
 
 
 def is_arabic_tts(text: str, language: str) -> bool:
-    """Route to Arabic voices whenever text contains Arabic script (or language is Arabic)."""
-    if text and _ARABIC_CHAR_RE.search(text):
+    """Route to Arabic voices when text contains Arabic letters, English voices when text is Latin-only."""
+    clean = str(text or "")
+    if _ARABIC_LETTER_RE.search(clean):
         return True
+    if _LATIN_LETTER_RE.search(clean):
+        return False
     return not str(language or "").startswith(("e", "E"))
 
 

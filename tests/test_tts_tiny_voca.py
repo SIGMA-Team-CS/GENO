@@ -127,6 +127,7 @@ class TestTinyVocaStartupAndParams(unittest.TestCase):
             "m = TTSManager(tiny_voca_provider=p)\n"
             "assert not p.is_loaded\n"
             "assert 'torch' not in sys.modules, 'torch must not be imported at startup'\n"
+            "assert 'onnxruntime' not in sys.modules, 'onnxruntime must not be imported at startup'\n"
             "assert 'edge_tts' not in sys.modules, 'edge_tts must not be imported at startup'\n"
             "assert 'catt_tashkeel' not in sys.modules, 'catt_tashkeel must not be imported at startup'\n"
             "print('OK')\n"
@@ -158,7 +159,7 @@ class TestTinyVocaStartupAndParams(unittest.TestCase):
 
         self.assertEqual(calm["voice"], "arcs_female")
         self.assertEqual(clear["voice"], "arcs_male")
-        self.assertEqual(slow["voice"], "arcs_female")
+        self.assertEqual(slow["voice"], "arcs_male")
         self.assertGreater(clear["speed"], calm["speed"])
         self.assertGreaterEqual(slow["speed"], 0.70)
         self.assertLessEqual(fast["speed"], 1.40)

@@ -851,10 +851,10 @@ def _transcribe_with_api_client(
             from concurrent.futures import ThreadPoolExecutor
 
             with ThreadPoolExecutor(max_workers=2) as pool:
-                fut_ar = pool.submit(_call_whisper_api, client, model_name, path_file, stt_prompt, "ar", wav_bytes)
-                fut_en = pool.submit(_call_whisper_api, client, model_name, path_file, stt_prompt, "en", wav_bytes)
-                ar_text, ar_score = _extract_groq_text_and_score(fut_ar.result(), stt_prompt)
-                en_text, en_score = _extract_groq_text_and_score(fut_en.result(), stt_prompt)
+                fut_ar = pool.submit(_call_whisper_api, client, model_name, path_file, DEFAULT_STT_PROMPT_AR, "ar", wav_bytes)
+                fut_en = pool.submit(_call_whisper_api, client, model_name, path_file, DEFAULT_STT_PROMPT_EN, "en", wav_bytes)
+                ar_text, ar_score = _extract_groq_text_and_score(fut_ar.result(), DEFAULT_STT_PROMPT_AR)
+                en_text, en_score = _extract_groq_text_and_score(fut_en.result(), DEFAULT_STT_PROMPT_EN)
 
             if ar_text and not en_text:
                 final_text = ar_text

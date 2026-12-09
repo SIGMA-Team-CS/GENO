@@ -57,7 +57,7 @@ class TestTTSConfigAndPreferences(unittest.TestCase):
     def test_config_tts_defaults_and_env_overrides(self) -> None:
         cfg_default = load_config({})
         self.assertEqual(cfg_default.tts.provider, "tiny_voca")
-        self.assertEqual(cfg_default.tts.voice, "arcs_female")
+        self.assertEqual(cfg_default.tts.voice, "arcs_male")
         self.assertTrue(cfg_default.tts.fallback_to_edge)
         self.assertEqual(cfg_default.tts.device, "cpu")
         self.assertFalse(cfg_default.tts.local_files_only)
@@ -81,7 +81,7 @@ class TestTTSConfigAndPreferences(unittest.TestCase):
 
     def test_sqlite_system_preferences_validation_for_tts(self) -> None:
         self.assertEqual(SYSTEM_PREFERENCE_SPECS["tts_provider"].default, "tiny_voca")
-        self.assertEqual(SYSTEM_PREFERENCE_SPECS["tts_voice"].default, "arcs_female")
+        self.assertEqual(SYSTEM_PREFERENCE_SPECS["tts_voice"].default, "arcs_male")
         self.assertTrue(SYSTEM_PREFERENCE_SPECS["tts_fallback_to_edge"].default)
 
         prev_db = DatabaseManager.get_db_path()
@@ -96,16 +96,16 @@ class TestTTSConfigAndPreferences(unittest.TestCase):
 
                 settings = UserPreferenceManager.get_all_system_settings()
                 self.assertEqual(settings["tts_provider"], "tiny_voca")
-                self.assertEqual(settings["tts_voice"], "arcs_female")
+                self.assertEqual(settings["tts_voice"], "arcs_male")
                 self.assertTrue(settings["tts_fallback_to_edge"])
 
                 UserPreferenceManager.update_preference("tts_provider", "edge")
-                UserPreferenceManager.update_preference("tts_voice", "arcs_male")
+                UserPreferenceManager.update_preference("tts_voice", "arcs_female")
                 UserPreferenceManager.update_preference("tts_fallback_to_edge", False)
 
                 updated = UserPreferenceManager.get_all_system_settings()
                 self.assertEqual(updated["tts_provider"], "edge")
-                self.assertEqual(updated["tts_voice"], "arcs_male")
+                self.assertEqual(updated["tts_voice"], "arcs_female")
                 self.assertFalse(updated["tts_fallback_to_edge"])
 
                 with self.assertRaises(ValueError):
@@ -231,7 +231,9 @@ class TestDaemonTTSIntegrationAndStartupSafety(unittest.TestCase):
             "cfg = load_config({})\n"
             "svc = GenoBackgroundService(cfg, enable_voice=False, enable_tray=False)\n"
             "assert svc._tts_provider == 'tiny_voca'\n"
+            "assert svc._tts_voice == 'arcs_male'\n"
             "assert 'torch' not in sys.modules, 'torch imported during daemon startup'\n"
+            "assert 'onnxruntime' not in sys.modules, 'onnxruntime imported during daemon startup'\n"
             "assert 'edge_tts' not in sys.modules, 'edge_tts imported during daemon startup'\n"
             "assert 'catt_tashkeel' not in sys.modules, 'catt_tashkeel imported during daemon startup'\n"
             "print('STARTUP_OK')\n"

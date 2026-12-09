@@ -776,13 +776,21 @@ def _clean_spoken_reply(text: str) -> str:
     cleaned = _MD_LINK_CLEAN_RE.sub(r"\1", cleaned)
     cleaned = _URL_CLEAN_RE.sub(" ", cleaned)
     cleaned = _CJK_HANGUL_CLEAN_RE.sub(" ", cleaned)
+    # Spell out percentage signs before punctuation cleanup so numbers keep their unit
+    pct_word = " بالمئة " if _ARABIC_LETTER_RE.search(cleaned) else " percent "
+    cleaned = re.sub(r"([\d\u0660-\u0669])\s*[%٪][\u064B-\u065F\u0670]*", r"\1" + pct_word, cleaned)
     cleaned = _PUNCT_CLEAN_RE.sub(" ", cleaned)
+    # Strip orphaned combining Arabic diacritics left behind after punctuation removal
+    cleaned = re.sub(r"(?:^|(?<=\s))[\u064B-\u065F\u0670]+", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return _dedupe_repeated_reply(cleaned)
 
 
 _ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+
+
+_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
 
 
 def _infer_reply_language(user_text: str, explicit_language: Optional[str] = None) -> Optional[str]:
@@ -793,14 +801,19 @@ def _infer_reply_language(user_text: str, explicit_language: Optional[str] = Non
     text = (user_text or "").strip()
     if not text:
         return None
-    ar_count = len(_ARABIC_CHAR_RE.findall(text))
+    ar_count = len(_ARABIC_LETTER_RE.findall(text))
     en_count = len(_LATIN_CHAR_RE.findall(text))
-    # Even mixed Arabic commands containing English brand names (e.g. "أسامة Zero") should reply in Arabic
-    if ar_count >= 3 or (ar_count > 0 and ar_count >= en_count):
+    if ar_count == 0:
+        return "en" if en_count > 0 else None
+    if en_count == 0:
         return "ar"
-    if en_count > 0:
-        return "en"
-    return None
+    words = [w for w in re.split(r"\s+", text) if w]
+    ar_words = sum(1 for w in words if _ARABIC_LETTER_RE.search(w))
+    en_words = sum(1 for w in words if _LATIN_CHAR_RE.search(w) and not _ARABIC_LETTER_RE.search(w))
+    first_is_ar = bool(words and _ARABIC_LETTER_RE.search(words[0]))
+    if first_is_ar or ar_words >= en_words:
+        return "ar"
+    return "en"
 
 
 def _build_language_directive(language: Optional[str]) -> Optional[SystemMessage]:
@@ -1070,6 +1083,7 @@ def _extract_short_rate_limit_wait(exc: Exception, max_wait_s: float = 5.0) -> O
 def _build_repeat_explore_guard_middleware():
     """Prevent models from looping on `explore`/`inspect`, repeated `web_search`, or repeated failed `click_text`."""
     last_explore_by_thread: Dict[str, Tuple[str, str, str]] = {}
+    seen_web_search_by_thread: Dict[str, set[Tuple[str, str]]] = {}
     failed_click_text_by_thread: Dict[str, int] = {}
 
     @wrap_tool_call
@@ -1116,8 +1130,23 @@ def _build_repeat_explore_guard_middleware():
             # Include a target URL or search query so genuinely different targets are allowed,
             # while identical repeated calls on the same page/query are stopped immediately!
             if tname == "web_search":
+                eff_act = act or "search"
                 q_key = re.sub(r"\s+", " ", str(args.get("query") or args.get("url") or "").strip().lower())
-                sig = (tname, act or "search", q_key)
+                sig = (tname, eff_act, q_key)
+                seen_ws = seen_web_search_by_thread.setdefault(tid, set())
+                if len(seen_web_search_by_thread) > 64:
+                    seen_web_search_by_thread.clear()
+                    seen_ws = seen_web_search_by_thread.setdefault(tid, set())
+                if (eff_act, q_key) in seen_ws:
+                    return ToolMessage(
+                        content=(
+                            f"Blocked repeated web_search({eff_act}, {q_key!r}): you already ran this exact query in this turn. "
+                            "STOP calling web_search so the browser stays on the opened page, and immediately return the exact results/summary to the Orchestrator!"
+                        ),
+                        tool_call_id=tc.get("id") or "call_repeat_web_search_blocked",
+                        name=tname,
+                    )
+                seen_ws.add((eff_act, q_key))
             else:
                 raw_u = str(args.get("url") or args.get("text_data") or "").strip()
                 url_key = raw_u if re.match(r"^(?:https?://|www\.)", raw_u, re.IGNORECASE) else ""
@@ -1146,7 +1175,7 @@ def _build_repeat_explore_guard_middleware():
     return guard_repeat_explore
 
 
-def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
+def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 45.0):
     """Patient outer retry middleware that honors Groq's exact `Retry-After` TPM delay.
 
     Sits OUTSIDE `ModelFallbackMiddleware` so it only sleeps & retries when BOTH the
@@ -1154,6 +1183,20 @@ def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
     429, it parses `Please try again in 14.0625s`, sleeps the exact reset window (up to
     `max_wait_s`), and retries cleanly up to `max_retries` times.
     """
+
+    def _cancellable_sleep(total_s: float) -> None:
+        remaining = max(0.0, float(total_s))
+        if remaining <= 0.0:
+            return
+        if _TURN_CANCEL_CHECKER is None:
+            time.sleep(remaining)
+            return
+        while remaining > 0.0:
+            raise_if_turn_cancelled()
+            step = min(0.25, remaining)
+            time.sleep(step)
+            remaining -= step
+        raise_if_turn_cancelled()
 
     @wrap_model_call
     def retry_on_tpm_and_transient(request: Any, handler: Any) -> Any:
@@ -1190,7 +1233,7 @@ def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
                         attempts,
                         max_retries,
                     )
-                    time.sleep(sleep_s)
+                    _cancellable_sleep(sleep_s)
                     continue
 
                 # Transient network / 5xx / generic 429 / Groq Harmony output_parse_failed
@@ -1221,7 +1264,7 @@ def _build_tpm_retry_middleware(max_retries: int = 3, max_wait_s: float = 28.0):
                     max_retries,
                     str(exc).splitlines()[0][:120],
                 )
-                time.sleep(sleep_s)
+                _cancellable_sleep(sleep_s)
 
     return retry_on_tpm_and_transient
 
@@ -1406,6 +1449,141 @@ def _build_inline_tool_call_recovery_middleware(valid_tool_names: set[str]):
     return recover_inline_tool_calls
 
 
+_GEMINI_THOUGHT_SIG_LOCK = threading.Lock()
+_GEMINI_THOUGHT_SIG_CACHE: Dict[str, Dict[str, Any]] = {}
+_GEMINI_THOUGHT_SIG_MAX = 512
+_GEMINI_SKIP_THOUGHT_SIG = "skip_thought_signature_validator"
+
+
+def _cache_gemini_thought_signature(tool_call_id: str, extra_content: Dict[str, Any]) -> None:
+    if not tool_call_id or not isinstance(extra_content, dict):
+        return
+    with _GEMINI_THOUGHT_SIG_LOCK:
+        _GEMINI_THOUGHT_SIG_CACHE.pop(tool_call_id, None)
+        _GEMINI_THOUGHT_SIG_CACHE[tool_call_id] = extra_content
+        while len(_GEMINI_THOUGHT_SIG_CACHE) > _GEMINI_THOUGHT_SIG_MAX:
+            oldest_key = next(iter(_GEMINI_THOUGHT_SIG_CACHE))
+            _GEMINI_THOUGHT_SIG_CACHE.pop(oldest_key, None)
+
+
+def _get_gemini_thought_signature(tool_call_id: str) -> Optional[Dict[str, Any]]:
+    if not tool_call_id:
+        return None
+    with _GEMINI_THOUGHT_SIG_LOCK:
+        val = _GEMINI_THOUGHT_SIG_CACHE.get(tool_call_id)
+        return dict(val) if isinstance(val, dict) else None
+
+
+def _build_gemini_http_client(*, timeout: float = 45.0, transport: Any = None) -> Any:
+    """Build an httpx2/httpx Client for Google Gemini's OpenAI-compatible API.
+
+    Gemini 2.5 / 3 / 4 thinking models emit `extra_content.google.thought_signature` on
+    assistant `tool_calls` and reject subsequent turns with HTTP 400 if it is stripped
+    (which `langchain-openai` currently does). This client transparently caches each
+    returned `extra_content` by `tool_call.id` and re-injects it on follow-up requests
+    (falling back to Google's documented `skip_thought_signature_validator` sentinel when
+    a tool call was synthesized or recovered without a prior signature).
+    """
+    try:
+        import httpx2 as _httpx  # type: ignore[import-not-found]
+    except ImportError:
+        import httpx as _httpx
+
+    def _on_request(request: Any) -> None:
+        if request.method != "POST" or not str(request.url.path).endswith("/chat/completions"):
+            return
+        try:
+            raw = request.read()
+            body = json.loads(raw.decode("utf-8")) if raw else None
+        except Exception:
+            return
+        if not isinstance(body, dict):
+            return
+
+        messages = body.get("messages")
+        if not isinstance(messages, list):
+            return
+
+        modified = False
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "assistant":
+                tcs = msg.get("tool_calls")
+                if isinstance(tcs, list) and tcs:
+                    for tc in tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        ec = tc.get("extra_content")
+                        has_sig = (
+                            isinstance(ec, dict)
+                            and isinstance(ec.get("google"), dict)
+                            and bool(ec["google"].get("thought_signature"))
+                        )
+                        if not has_sig:
+                            tc_id = str(tc.get("id") or "").strip()
+                            cached = _get_gemini_thought_signature(tc_id)
+                            tc["extra_content"] = cached or {
+                                "google": {"thought_signature": _GEMINI_SKIP_THOUGHT_SIG}
+                            }
+                            modified = True
+            elif role == "tool":
+                if msg.get("content") is None or msg.get("content") == "":
+                    msg["content"] = "OK"
+                    modified = True
+
+        if modified:
+            new_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            request._content = new_bytes
+            request.headers["content-length"] = str(len(new_bytes))
+
+    def _on_response(response: Any) -> None:
+        if not str(response.url.path).endswith("/chat/completions"):
+            return
+        ctype = str(response.headers.get("content-type") or "").lower()
+        if "json" not in ctype and response.status_code < 400:
+            return
+        try:
+            raw = response.read()
+        except Exception:
+            return
+        if response.status_code >= 400:
+            snippet = raw.decode("utf-8", errors="replace").strip()[:500]
+            log.warning("Gemini API HTTP %d: %s", response.status_code, snippet)
+            return
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        for choice in data.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            msg = choice.get("message")
+            if not isinstance(msg, dict):
+                continue
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc.get("id") or "").strip()
+                ec = tc.get("extra_content")
+                if tc_id and isinstance(ec, dict) and ec:
+                    _cache_gemini_thought_signature(tc_id, ec)
+
+    client_kwargs: Dict[str, Any] = {
+        "timeout": timeout,
+        "event_hooks": {
+            "request": [_on_request],
+            "response": [_on_response],
+        },
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+    return _httpx.Client(**client_kwargs)
+
+
 def build_chat_model(config: LLMConfig) -> ChatOpenAI:
     """Create the configured OpenAI-compatible chat model."""
     from llm_providers import (
@@ -1421,6 +1599,7 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
 
     is_groq = "groq.com" in base_url.lower()
     is_apps_script = "script.google.com" in base_url.lower()
+    is_gemini = "generativelanguage.googleapis.com" in base_url.lower()
     kwargs: Dict[str, Any] = {
         "model": config.model,
         "api_key": config.api_key or "not-configured",
@@ -1436,6 +1615,10 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
 
         kwargs["http_client"] = build_apps_script_http_client(
             base_url,
+            timeout=max(float(config.timeout or 45.0), 45.0),
+        )
+    elif is_gemini:
+        kwargs["http_client"] = _build_gemini_http_client(
             timeout=max(float(config.timeout or 45.0), 45.0),
         )
     if model_supports_temperature(base_url, config.model):
@@ -1697,7 +1880,7 @@ class GenoLangChainAgent:
                     run_limit=self._max_model_calls,
                     exit_behavior="end",
                 ),
-                _build_tpm_retry_middleware(max_retries=3, max_wait_s=28.0),
+                _build_tpm_retry_middleware(max_retries=3, max_wait_s=45.0),
             ]
             if fb_model is not None:
                 middleware.append(ModelFallbackMiddleware(fb_model))
@@ -1806,7 +1989,14 @@ class GenoLangChainAgent:
         language: Optional[str] = None,
     ) -> List[BaseMessage]:
         """Build the message list passed into `react_agent` for a new user turn."""
-        msgs: List[BaseMessage] = list(self.chat_history)
+        msgs: List[BaseMessage] = [
+            m
+            for m in self.chat_history
+            if not (
+                isinstance(m, SystemMessage)
+                and "STRICT OUTPUT LANGUAGE" in str(getattr(m, "content", "") or "")
+            )
+        ]
         resolved_lang = _infer_reply_language(user_text, language)
         lang_msg = _build_language_directive(resolved_lang)
         if lang_msg is not None:
@@ -1948,6 +2138,37 @@ class GenoLangChainAgent:
                     config={"configurable": {"thread_id": tid}},
                 )
                 parsed = self._parse_react_result(result, tid)
+                if not parsed.interrupted and parsed.text and resolved_lang in ("ar", "en"):
+                    has_ar_letters = bool(_ARABIC_LETTER_RE.search(parsed.text))
+                    wrong_lang = (
+                        (resolved_lang == "ar" and not has_ar_letters)
+                        or (resolved_lang == "en" and has_ar_letters)
+                    )
+                    if wrong_lang:
+                        log.warning("Solo reply violated language lock (%s); translating cleanly.", resolved_lang)
+                        target_lang_name = "Arabic with diacritics (العربية بالتشكيل)" if resolved_lang == "ar" else "English"
+                        try:
+                            tr_resp = self.model.invoke(
+                                [
+                                    SystemMessage(
+                                        content=(
+                                            f"Translate/rewrite the assistant's reply strictly into {target_lang_name}. "
+                                            "Keep the exact same facts, numbers, and names. Output ONLY the rewritten spoken reply (no markdown, no punctuation)."
+                                        )
+                                    ),
+                                    HumanMessage(content=parsed.text),
+                                ]
+                            )
+                            tr_txt = _clean_spoken_reply(self._extract_text_content(getattr(tr_resp, "content", tr_resp)))
+                            if tr_txt:
+                                parsed = AgentTurnResult(
+                                    text=tr_txt,
+                                    interrupted=False,
+                                    executed_records=parsed.executed_records,
+                                    thread_id=parsed.thread_id,
+                                )
+                        except Exception:
+                            pass
         finally:
             _ACTIVE_REACT_THREAD_ID.reset(tok)
         if not parsed.interrupted:
@@ -2007,7 +2228,7 @@ class GenoLangChainAgent:
         tool_obj = self._tool_map.get(tool_name)
 
         if tool_obj is None:
-            log.error(
+            log.warning(
                 "Unknown tool requested: %s",
                 tool_name,
             )
@@ -2018,9 +2239,10 @@ class GenoLangChainAgent:
             return str(result)
 
         except Exception:
-            log.exception(
+            log.warning(
                 "Tool execution failed: %s",
                 tool_name,
+                exc_info=True,
             )
             return None
 
@@ -2302,7 +2524,7 @@ class GenoLangChainAgent:
             return final_text
 
         except Exception:
-            log.exception("Agent processing failed")
+            log.warning("Agent tool loop hit error; falling back to direct response.", exc_info=True)
 
             result = self.generate_response(text)
 

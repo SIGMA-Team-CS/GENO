@@ -92,7 +92,7 @@ def resolve_tts_fallback_to_edge(explicit: Optional[bool] = None) -> bool:
 
 
 def resolve_tiny_voca_voice(explicit: Optional[str] = None) -> str:
-    """Resolve Tiny-Voca voice (`arcs_female` | `arcs_male`)."""
+    """Resolve Tiny-Voca voice (`arcs_male` | `arcs_female`)."""
     for candidate in (
         explicit,
         os.environ.get("GENO_TINY_VOCA_VOICE"),

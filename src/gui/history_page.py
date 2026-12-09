@@ -280,6 +280,11 @@ class HistoryBackend:
                     isinstance(t, dict) and str(t.get("status", "")).lower() in ("failed", "error")
                     for t in tools_used
                 )
+                any_succeeded = any(
+                    isinstance(t, dict)
+                    and str(t.get("status", "success")).lower() not in ("failed", "error", "rejected", "cancelled")
+                    for t in tools_used
+                )
                 if is_pending:
                     msg_status = "THINKING"
                     display_reply = (
@@ -288,7 +293,7 @@ class HistoryBackend:
                         else "Thinking and working on your request..."
                     )
                 else:
-                    msg_status = "FAILED" if any_failed else "DONE"
+                    msg_status = "FAILED" if (any_failed and not any_succeeded) else "DONE"
                     display_reply = raw_reply
                 grouped[group_key]["messages"].append(
                     {
@@ -1524,7 +1529,7 @@ class HistoryPage(ctk.CTkFrame):
             self._update_session_selection_visuals(None, new_sid)
             self._render_detail_panel(scroll_to_bottom=True)
 
-        self.show_toast("Session deleted", accent=ACCENT_RED)
+        self.show_toast("Session deleted", accent=TEXT_MUTED)
 
     def _handle_clear_all(self):
         if not self.backend.sessions:
@@ -1534,7 +1539,7 @@ class HistoryPage(ctk.CTkFrame):
         self.selected_session_id = None
         self.expanded_steps.clear()
         self._refresh_all()
-        self.show_toast("All sessions cleared", accent=ACCENT_RED)
+        self.show_toast("All sessions cleared", accent=TEXT_MUTED)
 
     def _refresh_all(self):
         has_any = len(self.backend.sessions) > 0
@@ -1548,7 +1553,7 @@ class HistoryPage(ctk.CTkFrame):
     # ==========================================================================
     #  BOTTOM-LEFT TOAST FEEDBACK
     # ==========================================================================
-    def show_toast(self, message: str, accent=ACCENT_RED, duration_ms=2600):
+    def show_toast(self, message: str, accent=TEXT_MUTED, duration_ms=2600):
         if self.toast_timer:
             self.after_cancel(self.toast_timer)
         if self.toast_frame and self.toast_frame.winfo_exists():

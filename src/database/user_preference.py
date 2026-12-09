@@ -92,14 +92,14 @@ SYSTEM_PREFERENCE_SPECS: dict[str, SystemPreferenceSpec] = {
         kind="enum",
         default="tiny_voca",
         choices=("tiny_voca", "edge"),
-        description="Active Text-to-Speech provider (tiny_voca = local PyTorch AR/EN code-switching, edge = Microsoft Edge TTS).",
+        description="Active Text-to-Speech provider (tiny_voca = local ONNX AR/EN code-switching, edge = Microsoft Edge TTS).",
     ),
     "tts_voice": SystemPreferenceSpec(
         key="tts_voice",
         kind="enum",
-        default="arcs_female",
-        choices=("arcs_female", "arcs_male"),
-        description="Tiny-Voca speaker voice (arcs_female or arcs_male).",
+        default="arcs_male",
+        choices=("arcs_male", "arcs_female"),
+        description="Tiny-Voca speaker voice (arcs_male or arcs_female).",
     ),
     "tts_fallback_to_edge": SystemPreferenceSpec(
         key="tts_fallback_to_edge",

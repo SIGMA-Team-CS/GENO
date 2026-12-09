@@ -111,6 +111,16 @@ _SPECS: Tuple[SystemDepSpec, ...] = (
         session_filter="wayland",
     ),
     SystemDepSpec(
+        binary="gst-launch-1.0",
+        label="PipeWire ScreenCast (GStreamer)",
+        feature="Silent Wayland screenshots via one-time portal permission",
+        apt_pkgs=("gstreamer1.0-tools", "gstreamer1.0-pipewire", "gstreamer1.0-plugins-good"),
+        dnf_pkgs=("gstreamer1", "pipewire-gstreamer", "gstreamer1-plugins-good"),
+        pacman_pkgs=("gstreamer", "gst-plugin-pipewire", "gst-plugins-good"),
+        zypper_pkgs=("gstreamer-utils", "pipewire-gstreamer", "gstreamer-plugins-good"),
+        session_filter="wayland",
+    ),
+    SystemDepSpec(
         binary="xclip",
         label="xclip",
         feature="Arabic/Unicode typing on X11",

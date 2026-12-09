@@ -692,9 +692,11 @@ class TestNewTools(unittest.TestCase):
 
             ready_evt = threading.Event()
             stop_evt = threading.Event()
+            clears = []
             with patch.object(sl, "is_login_or_lock_screen", side_effect=lambda: (locked_state["locked"], locked_state["mode"])), \
                  patch.object(sl, "ydotool_type", side_effect=lambda txt, delay_ms=35: typed.append(txt)), \
                  patch.object(sl, "ydotool_press_enter", side_effect=lambda: enters.append(1)), \
+                 patch.object(sl, "ydotool_clear_input", side_effect=lambda: clears.append(1)), \
                  patch.object(sl.time, "sleep", return_value=None):
                 t = threading.Thread(
                     target=sl.serve_login_helper,
@@ -716,13 +718,35 @@ class TestNewTools(unittest.TestCase):
                     self.assertIn("session_not_locked", err_u)
                     self.assertEqual(typed, [])
 
-                    # Must SUCCEED when on lock screen!
+                    # Must SUCCEED when on lock screen (no pre-Enter)!
                     locked_state["locked"] = True
                     locked_state["mode"] = "locked"
                     ok_l, msg_l = sl.send_system_login_password("1234", socket_path=sock_path)
                     self.assertTrue(ok_l, msg_l)
                     self.assertEqual(typed, ["1234"])
                     self.assertEqual(len(enters), 1)
+                    self.assertEqual(len(clears), 0)
+
+                    # GDM Attempt 1: opens password box (pre-Enter) + submits (2 Enters total)
+                    typed.clear()
+                    enters.clear()
+                    clears.clear()
+                    locked_state["mode"] = "gdm"
+                    ok_g1, msg_g1 = sl.send_system_login_password("wrong1", socket_path=sock_path)
+                    self.assertTrue(ok_g1, msg_g1)
+                    self.assertEqual(typed, ["wrong1"])
+                    self.assertEqual(len(enters), 2)
+                    self.assertEqual(len(clears), 0)
+
+                    # GDM Attempt 2 (retry after wrong password): NO extra pre-Enter (1 Enter only + Ctrl+A/Backspace clear!)
+                    typed.clear()
+                    enters.clear()
+                    clears.clear()
+                    ok_g2, msg_g2 = sl.send_system_login_password("right2", socket_path=sock_path)
+                    self.assertTrue(ok_g2, msg_g2)
+                    self.assertEqual(typed, ["right2"])
+                    self.assertEqual(len(enters), 1)
+                    self.assertEqual(len(clears), 1)
                 finally:
                     stop_evt.set()
                     t.join(timeout=2.0)
@@ -1120,6 +1144,106 @@ class TestNewTools(unittest.TestCase):
         )
         self.assertIn(gpu_24[0]["model_name"], ("qwen2.5:32b", "mistral-small3.1:24b"))
         self.assertEqual(gpu_24[0]["expected_execution_mode"], "Full GPU")
+
+    def test_gemini_thought_signature_and_typed_language_resolution(self) -> None:
+        import json as _json
+        import httpx2
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+        from langchain_openai import ChatOpenAI
+        from agent.controller import GenoController
+        from agent.langchain_agent import _build_gemini_http_client
+        from config import Config
+
+        seen_reqs = []
+
+        def _handler(req: httpx2.Request) -> httpx2.Response:
+            body = _json.loads(req.content.decode("utf-8"))
+            seen_reqs.append(body)
+            if len(seen_reqs) == 1:
+                return httpx2.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    json={
+                        "id": "cmpl-1",
+                        "object": "chat.completion",
+                        "created": 1700000000,
+                        "model": "gemini-3.5-flash-lite",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "finish_reason": "tool_calls",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_gem_01",
+                                            "type": "function",
+                                            "function": {"name": "browser", "arguments": '{"action":"open"}'},
+                                            "extra_content": {"google": {"thought_signature": "SIG_XYZ_777"}},
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                    },
+                )
+            return httpx2.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={
+                    "id": "cmpl-2",
+                    "object": "chat.completion",
+                    "created": 1700000001,
+                    "model": "gemini-3.5-flash-lite",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Done"}}],
+                },
+            )
+
+        client = _build_gemini_http_client(transport=httpx2.MockTransport(_handler))
+        llm = ChatOpenAI(
+            model="gemini-3.5-flash-lite",
+            api_key="test",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            http_client=client,
+        )
+        ai1 = llm.invoke([HumanMessage(content="Open YouTube")])
+        ai1_plus = AIMessage(
+            content="",
+            tool_calls=[
+                ai1.tool_calls[0],
+                {"id": "call_uncached_02", "name": "browser", "args": {"action": "explore"}, "type": "tool_call"},
+            ],
+        )
+        ai2 = llm.invoke(
+            [
+                HumanMessage(content="Open YouTube"),
+                ai1_plus,
+                ToolMessage(content="Opened", tool_call_id="call_gem_01", name="browser"),
+                ToolMessage(content="", tool_call_id="call_uncached_02", name="browser"),
+            ]
+        )
+        self.assertEqual(ai2.content, "Done")
+        asst_msg = [m for m in seen_reqs[1]["messages"] if m.get("role") == "assistant"][0]
+        self.assertEqual(asst_msg["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "SIG_XYZ_777")
+        self.assertEqual(
+            asst_msg["tool_calls"][1]["extra_content"]["google"]["thought_signature"],
+            "skip_thought_signature_validator",
+        )
+        tool_msgs = [m for m in seen_reqs[1]["messages"] if m.get("role") == "tool"]
+        self.assertEqual(tool_msgs[1]["content"], "OK")
+
+        # Typed English command must resolve to English even when voice STT preference is locked to Arabic
+        from unittest.mock import patch as _patch
+
+        ctrl = GenoController(Config(), parser=None, registry=None, on_result=lambda *a, **k: None)  # type: ignore[arg-type]
+        with _patch("database.db_manager.DatabaseManager.is_connected", return_value=True), _patch(
+            "database.user_preference.UserPreferenceManager.get_value", return_value="ar"
+        ):
+            self.assertEqual(ctrl._resolve_active_language("What time is it?", is_typed=True), "en")
+            self.assertEqual(ctrl._resolve_active_language("Read this screen", is_typed=True), "en")
+            self.assertEqual(ctrl._resolve_active_language("افتح كروم", is_typed=True), "ar")
+            self.assertEqual(ctrl._resolve_active_language("What time is it?", is_typed=False), "ar")
 
 
 if __name__ == "__main__":

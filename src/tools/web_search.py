@@ -185,9 +185,11 @@ def _open_geno_chromium_page(
         raise RuntimeError(err or f"Could not connect to local {app_name} browser.")
 
     with sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+        browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}", timeout=15000)
         ctx = browser.contexts[0] if browser.contexts else browser.new_context()
         page = ctx.new_page()
+        page.set_default_timeout(20000)
+        page.set_default_navigation_timeout(20000)
         page.bring_to_front()
         try:
             yield page
@@ -197,7 +199,10 @@ def _open_geno_chromium_page(
                     page.close()
                 except Exception:
                     pass
-            browser.close()
+            try:
+                browser.close()
+            except Exception:
+                pass
 
 
 def _extract_google_results_chromium(page: Page, max_results: int) -> dict[str, Any]:
@@ -306,7 +311,12 @@ def _search_via_firefox(
     timeout: int,
 ) -> str:
     driver = _get_or_launch_firefox()
-    driver.set_page_load_timeout(max(5, int(timeout)))
+    eff_t = max(5, int(timeout))
+    driver.set_page_load_timeout(eff_t)
+    try:
+        driver.set_script_timeout(eff_t)
+    except Exception:
+        pass
 
     orig_handles = list(driver.window_handles)
     new_handle = None

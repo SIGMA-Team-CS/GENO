@@ -33,7 +33,7 @@ jobs:
 
     steps:
       - name: Checkout repository (with full tag history)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -102,7 +102,7 @@ jobs:
           python3.14 -c "import _tkinter; print('Tkinter OK:', _tkinter.__file__)"
 
       - name: Cache pip packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-py314-${{ hashFiles('requirements.txt') }}
@@ -114,15 +114,19 @@ jobs:
           python3.14 -m venv venv
           ./venv/bin/pip install --upgrade pip
           ./venv/bin/pip install -r requirements.txt
+          ./venv/bin/pip install --no-deps catt-tashkeel==1.0.2
+          ./venv/bin/python -c "from catt_tashkeel import CATTEncoderDecoder; CATTEncoderDecoder()"
 
       - name: Run unit tests before building release
         run: |
           PYTHONPATH=src ./venv/bin/python -W error::SyntaxWarning -m unittest \
             tests/test_geno_core_suite.py \
-            tests/test_lazy_gui_imports.py -v
+            tests/test_lazy_gui_imports.py \
+            tests/test_tts_tiny_voca.py \
+            tests/test_tts_integration.py -v
 
       - name: Cache portable runtime assets
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: packaging/cache
           key: geno-runtime-cache-py314-tk86-v1

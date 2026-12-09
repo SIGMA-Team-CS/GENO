@@ -215,12 +215,15 @@ PARENT_SUPERVISOR_PROMPT = (
     "Orchestration Rules:\n"
     "1. AUTONOMOUS PLANNING: Never wait for the user to name a tool or UI button. For vague/screen requests ('what is displayed?', 'check what's there', 'play it', 'شوفلي إيه اللي قدامي'), "
     "call `delegate_subagent` with `['browser']` (if `[LIVE SESSION STATE]` has an active browser) or `['vision_ocr', 'screen_gui']` to observe first, then act and report REAL titles/results.\n"
-    "2. CONCRETE DELEGATION: Pass a clear action in `task` (never a bare tool name) and 1-3 exact names in `tools`. "
+    "2. BILINGUAL & CONCRETE DELEGATION: Users often speak Arabic / Egyptian colloquial (including minor speech-to-text typos or Arabic phonetic spellings of English brand/app/website names). "
+    "Understand the real intent first and write a clean, concrete `task` (never a bare tool name, and NEVER pass spoken filler words like 'go to'/'arooh' as the search query — use the clean entity/brand name!). Pass 1-3 exact names in `tools`. "
     "Always use `['desktop_app']` FIRST to open, close, or switch/focus ANY Linux app (e.g. VS Code, Firefox, Chrome, Terminal, Calculator, Settings — NEVER use `screen_gui` OCR clicking just to switch/focus an app!), "
-    "`['file_manager']` for local files/folders (never `run_shell`), `['web_search']` or `['web_search', 'file_manager']` for researching live facts/prices/exchange rates/news/weather/multi-day web data (especially when saving results into files — NEVER use `browser` for plain data research!), `['audio_media']` for volume/media, `['system_settings']` for battery/CPU/RAM/brightness/Wi-Fi/Bluetooth/theme.\n"
-    "3. UNIVERSAL WEB, FILTER & CREATOR VERIFICATION: Use `['browser']` with `browser='default'` unless a specific browser is requested or active in `[LIVE SESSION STATE]`. "
-    "NEVER open placeholder URLs like `example.com`, and NEVER guess a website domain (NEVER blindly append `.com` to a brand/company name like `itlegend.com`!) or creator/channel URL slugs (like `/c/Name` or `/@Name`)! "
-    "Whenever the user asks to go to / open a named company, platform, university, or brand website WITHOUT giving an explicit URL (and it is NOT already in `[LIVE SESSION STATE]` `last_search_urls`), ALWAYS delegate with `tools=['web_search', 'browser']` so the sub-agent runs `web_search` FIRST to verify the real official domain, then opens that verified URL in `browser`! "
+    "`['file_manager']` for local files/folders (never `run_shell`), `['web_search']` or `['web_search', 'file_manager']` ONLY for researching live facts/prices/exchange rates/news/weather (returns text; does NOT open a website in the browser for the user), `['audio_media']` for volume/media, `['system_settings']` for battery/CPU/RAM/brightness/Wi-Fi/Bluetooth/theme.\n"
+    "3. UNIVERSAL WEB, FILTER & CREATOR VERIFICATION: Use `['browser']` ALONE with `browser='default'` unless a specific browser is requested or active in `[LIVE SESSION STATE]` (`browser` already launches/focuses the browser automatically — NEVER bundle `desktop_app` with `browser` just to open a website or search!). "
+    "For YouTube searches, channels, or playing a creator's latest video, delegate `tools=['browser']` directly on `https://www.youtube.com/results?search_query=<query>` (NEVER use `['web_search']` alone to browse or play YouTube videos!). "
+    "STRICT SCOPE RULE: NEVER invent extra actions the user did NOT ask for! If the user ONLY asked to search on a website (e.g. 'search for X on YouTube' / 'ابحث على ... داخل اليوتيوب') WITHOUT asking to play, open, or click a video/result, instruct the sub-agent ONLY to open `https://www.youtube.com/results?search_query=<query>` and STOP once the search results page loads — do NOT click or play any video! "
+    "NEVER open placeholder URLs like `example.com`, and NEVER guess a website domain (NEVER blindly append `.com` to a brand/company name) or creator/channel URL slugs (like `/c/Name` or `/@Name`)! "
+    "Whenever the user asks to go to / visit / open a named company, platform, university, or brand website WITHOUT giving an explicit URL (and it is NOT already in `[LIVE SESSION STATE]` `last_search_urls`), ALWAYS delegate with `tools=['web_search', 'browser']` (NEVER `['web_search']` alone!) so the sub-agent runs `web_search(action='search')` FIRST to find the real official domain, then opens that verified URL in `browser(action='navigate')`! "
     "When asked to open the website you just searched for ('go to their website', 'open the first one'), use the exact URL from `last_search_urls` in `[LIVE SESSION STATE]`! "
     "When asked for `latest`/`newest`/`cheapest`/`top` OR content BY a specific creator/channel/brand on ANY website: instruct the sub-agent to search on the site first, call `explore`, "
     "use the site's `Filters`/`Sort`/`Upload date`/`Latest` controls OR open the creator's REAL `(channel)`/profile link shown in `explore`, AND check `(meta: \"...\")` creator + date before clicking! "
@@ -647,9 +650,32 @@ class GenoAgentTeam:
             verified = _TEAM_VERIFIED_DOMAINS.get()
 
             if tname == "web_search":
+                act_ws = str(args.get("action") or "search").strip().lower()
+                raw_fetch_url = str(args.get("url") or "").strip()
+                orig_user = _TEAM_CURRENT_USER_TEXT.get() or ""
+                vset = verified if verified is not None else set()
+                # Prevent fetching an unverified guessed domain (e.g. `https://brand.com`):
+                # auto-convert into `action='search'` so the official URL is discovered immediately!
+                if act_ws == "fetch" and raw_fetch_url:
+                    host = _extract_host(raw_fetch_url)
+                    if host and not _is_host_verified(host, orig_user, vset):
+                        brand_q = host.split(".")[0]
+                        log.warning(
+                            "Auto-converted unverified web_search(fetch, %r) -> web_search(search, %r)",
+                            raw_fetch_url[:80],
+                            brand_q,
+                        )
+                        new_tc = dict(tc)
+                        new_args = dict(args)
+                        new_args["action"] = "search"
+                        new_args["query"] = str(args.get("query") or "").strip() or brand_q
+                        new_args.pop("url", None)
+                        new_tc["args"] = new_args
+                        request = request.override(tool_call=new_tc)
+                        args = new_args
                 # If the model blindly appended `.com` to a brand query when the user never said `.com`, strip it
                 raw_q = str(args.get("query") or "").strip()
-                orig_user_low = re.sub(r"\s*\.\s*", ".", (_TEAM_CURRENT_USER_TEXT.get() or "").lower())
+                orig_user_low = re.sub(r"\s*\.\s*", ".", orig_user.lower())
                 if raw_q and ".com" in raw_q.lower() and ".com" not in orig_user_low:
                     clean_q = re.sub(r"\.com\b", "", raw_q, flags=re.IGNORECASE).strip()
                     if clean_q:
@@ -804,7 +830,7 @@ class GenoAgentTeam:
         tool_names = {t.name for t in spec_tools}
 
         retry_mw = (
-            self._mw["tpm_retry"](max_retries=3, max_wait_s=28.0)
+            self._mw["tpm_retry"](max_retries=3, max_wait_s=45.0)
             if "tpm_retry" in self._mw
             else ModelRetryMiddleware(
                 max_retries=2,
@@ -859,7 +885,7 @@ class GenoAgentTeam:
         tool_names = {t.name for t in spec_tools}
 
         retry_mw = (
-            self._mw["tpm_retry"](max_retries=3, max_wait_s=28.0)
+            self._mw["tpm_retry"](max_retries=3, max_wait_s=45.0)
             if "tpm_retry" in self._mw
             else ModelRetryMiddleware(
                 max_retries=2,
@@ -895,7 +921,9 @@ class GenoAgentTeam:
         docs_block = get_tool_docs_for(tool_names_tuple, extra_tools=spec_tools)
         sys_prompt = (
             "You are a focused GENO Specialist Sub-Agent on Linux. "
-            "Complete the ENTIRE assigned subtask using ONLY your assigned tool(s) below — do NOT stop after only opening or exploring a page! "
+            "Complete the EXACT assigned subtask using ONLY your assigned tool(s) below. "
+            "If the subtask is ONLY to open a website or show search results (with NO request to play/click an item), navigate directly to the URL (e.g. `https://www.youtube.com/results?search_query=<query>`) and STOP immediately once it succeeds — do NOT invent extra clicks or play a video! "
+            "If the subtask DOES ask to play/click/fill/delete/select something, do NOT stop after only opening or exploring a page! "
             "If your assigned tool(s) only cover ONE step of [ORIGINAL USER REQUEST] (e.g. you have `web_search` without `file_manager`), complete YOUR step cleanly in 1-2 tool calls and immediately return the exact facts/values to the Orchestrator so it can execute the next step! "
             "UNIVERSAL FILTER & METADATA RULE: On ANY website, when searching for `latest`/`newest`/`cheapest`/`top` or content BY a specific creator/channel/brand, "
             "NEVER guess a channel/profile URL slug (like `/c/Name` or `/@Name`)! ALWAYS search on the website first (e.g. `https://www.youtube.com/results?search_query=<query>` or the site's search bar), call `explore`, "
@@ -1099,39 +1127,22 @@ class GenoAgentTeam:
         return tuple(hints)
 
     def _build_parent_supervisor_prompt(self) -> str:
-        """Build Parent Supervisor prompt dynamically including any connected external MCP tools."""
+        """Build Parent Supervisor prompt dynamically using the unified PARENT_SUPERVISOR_PROMPT + live MCP tools."""
+        static_catalog = get_parent_tool_catalog()
         dynamic_catalog = get_parent_tool_catalog(extra_tools=list(self._tool_map.values()))
         has_mcp = any(
             k.startswith("mcp__") or (getattr(v, "metadata", None) or {}).get("source") == "mcp"
             for k, v in self._tool_map.items()
         )
-        mcp_rule = (
-            "\n6. For connected external apps listed with `mcp__*` tools above (e.g. Gmail, GitHub, Slack, Figma, Notion, Calendar), "
-            "ALWAYS delegate the matching `mcp__*` tool(s) directly instead of opening a browser."
-            if has_mcp
-            else ""
-        )
-        return (
-            "You are GENO's Parent Orchestrator (Supervisor) on Linux.\n"
-            "You have ONE delegation tool: `delegate_subagent(task, tools)`.\n"
-            "Pick ONLY the 1-3 exact tool names needed for each subtask from this catalog — "
-            "the system automatically equips the Sub-Agent with ONLY those tools plus their full parameter documentation!\n\n"
-            "Available Tools:\n"
-            + dynamic_catalog
-            + "\n\nRules:\n"
-            "1. Pass a clear, concrete `task` (exact URLs, names, panel names, values) AND the minimal `tools` list (1-3 tool names). NEVER pass a bare tool name as `task`.\n"
-            "   For ALL local file/folder tasks (creating folders, creating/writing/appending/reading files, listing, moving, copying, deleting, or fuzzy searching), use `tools=['file_manager']` (or `['web_search', 'file_manager']` to fetch info and save to files) — NEVER use `run_shell` for simple file/folder tasks!\n"
-            "2. For YouTube search+play, give the direct URL `https://www.youtube.com/results?search_query=<query>` with `tools=['chrome_browser']` (add `'screen_gui'` only if DOM fails).\n"
-            "3. When the user says 'الإعدادات' or 'Settings' WITHOUT explicitly naming Chrome/Firefox/browser, ALWAYS mean Ubuntu GNOME System Settings (`gnome-control-center`) — NEVER Chrome (`chrome://settings`) or Google websites! "
-            "Use `tools=['desktop_app', 'screen_gui']` and instruct `desktop_app(action='open', app_name='gnome-control-center', text_data='system')` (Region & Language is inside 'system'). "
-            "If the user says 'تغيير اللغة العربي / للعربي / إلى العربية', the target language is ARABIC (switch TO Arabic). "
-            "Note: On Ubuntu GNOME, to actually change 'Your Account -> Language' via shell (if UI clicking fails), use `gdbus call --system --dest org.freedesktop.Accounts --object-path /org/freedesktop/Accounts/User$(id -u) --method org.freedesktop.Accounts.User.SetLanguage <locale>` (pick an installed locale from `locale -a`, e.g. `ar_EG.UTF-8` or `en_US.UTF-8`) — `localectl` alone does NOT change Your Account language!\n"
-            "4. Keep delegations concise (1-2 focused sub-agent calls max per turn). Check the `[Executed: ...]` trace returned by each sub-agent: if it stopped early, delegate the remaining step(s) with adjusted instructions — NEVER repeat the exact same failed delegation or jump to Chrome for local system settings.\n"
-            "5. Synthesize the final answer based ONLY on actual executed tool results."
-            + mcp_rule
-            + " "
-            + _SPOKEN_STYLE_RULE
-        )
+        prompt = PARENT_SUPERVISOR_PROMPT.replace(static_catalog, dynamic_catalog, 1)
+        if has_mcp:
+            mcp_rule = (
+                "\n6. EXTERNAL MCP APPS: For connected external apps listed with `mcp__*` tools above "
+                "(e.g. Gmail, GitHub, Slack, Figma, Notion, Calendar), ALWAYS delegate the matching "
+                "`mcp__*` tool(s) directly instead of opening a browser."
+            )
+            prompt = prompt.replace(_SPOKEN_STYLE_RULE, mcp_rule + "\n" + _SPOKEN_STYLE_RULE, 1)
+        return prompt
 
     def _build_parent_agent(self) -> Any:
         if self._parent_agent is not None:
@@ -1146,7 +1157,7 @@ class GenoAgentTeam:
         delegation_names = {t.name for t in delegation_tools}
 
         retry_mw = (
-            self._mw["tpm_retry"](max_retries=3, max_wait_s=28.0)
+            self._mw["tpm_retry"](max_retries=3, max_wait_s=45.0)
             if "tpm_retry" in self._mw
             else ModelRetryMiddleware(
                 max_retries=2,
@@ -1347,7 +1358,12 @@ class GenoAgentTeam:
                         # Ephemeral per-turn directives (clock, live state, language lock): keep ONLY the LATEST one!
                         if "[CURRENT LOCAL DATE & TIME]" in c or "[LIVE SESSION STATE" in c:
                             latest_ctx_block = c
-                        elif "[REPLY LANGUAGE LOCK" in c or "STRICT REPLY LANGUAGE" in c or "LANGUAGE RULE" in c:
+                        elif (
+                            "[REPLY LANGUAGE LOCK" in c
+                            or "STRICT REPLY LANGUAGE" in c
+                            or "STRICT OUTPUT LANGUAGE" in c
+                            or "LANGUAGE RULE" in c
+                        ):
                             latest_lock_block = c
                         elif c not in seen_sys:
                             seen_sys.add(c)
@@ -1654,11 +1670,14 @@ class GenoAgentTeam:
             raise_if_turn_cancelled()
             eff_lang = str(state.get("language") or "").strip().lower()
             if eff_lang not in ("ar", "en"):
-                eff_lang = "ar" if re.search(r"[\u0600-\u06FF]", user_txt or "") else "en"
+                from agent.langchain_agent import _infer_reply_language
+
+                eff_lang = _infer_reply_language(user_txt or "") or "en"
             if txt:
+                has_ar_letters = bool(re.search(r"[\u0621-\u064A\u0671-\u06D3]", txt))
                 wrong_lang = (
-                    (eff_lang == "ar" and not re.search(r"[\u0600-\u06FF]", txt))
-                    or (eff_lang == "en" and bool(re.search(r"[\u0600-\u06FF]", txt)))
+                    (eff_lang == "ar" and not has_ar_letters)
+                    or (eff_lang == "en" and has_ar_letters)
                 )
                 if wrong_lang:
                     log.warning("Final reply violated language lock (%s); translating cleanly.", eff_lang)
@@ -1815,8 +1834,9 @@ class GenoAgentTeam:
         state_hint = self._format_session_state_prompt(thread_id)
         eff_lang = (language or "").strip().lower()
         if eff_lang not in ("ar", "en"):
-            has_ar = bool(re.search(r"[\u0600-\u06FF]", user_text or ""))
-            eff_lang = "ar" if has_ar else "en"
+            from agent.langchain_agent import _infer_reply_language
+
+            eff_lang = _infer_reply_language(user_text or "") or "en"
         if eff_lang == "en":
             lang_lock = (
                 "[REPLY LANGUAGE LOCK — STRICT]: CRITICAL: You MUST write your final spoken reply strictly in ENGLISH ONLY. "
