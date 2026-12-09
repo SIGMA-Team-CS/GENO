@@ -60,6 +60,15 @@ voice = [
     "noisereduce>=3.0.0",
     "scipy>=1.11.0",
     "webrtcvad-wheels>=2.0.14",
+    "onnxruntime>=1.20.0",
+    "huggingface_hub>=0.24.0",
+]
+tts-local = [
+    "torch>=2.2.0",
+    "onnxruntime>=1.20.0",
+    "catt-tashkeel==1.0.2",
+    "huggingface_hub>=0.24.0",
+    "soundfile>=0.12.1",
 ]
 all = [
     "geno[gui,ui,agent,voice,mcp]",

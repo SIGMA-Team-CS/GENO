@@ -13,6 +13,9 @@ GENO lets you control your Linux desktop completely hands-free using natural Ara
 - **Hands-Free Wake-Word & Voice Capture**
   - Always-on wake-word detection (`"Geno"`) via local offline wake-word models + spectral noise reduction (`noisereduce`), or direct speech mode without wake word.
   - Bundled PortAudio loader (`src/audio/portaudio_loader.py`) so microphone capture works out of the box even on minimal/offline installs.
+- **Local Arabic-English Code-Switching TTS (Tiny-Voca Default + Edge TTS Fallback)**
+  - Runs [`oddadmix/tiny-voca-arabic-code-switching`](https://huggingface.co/oddadmix/tiny-voca-arabic-code-switching) locally via PyTorch for natural Arabic + English mixed speech (`"اجتماع الـ team على Zoom"`), loaded once lazily on first utterance and reused across turns.
+  - Keeps Microsoft **Edge TTS** available as an optional provider or automatic fallback when local inference is unavailable.
 - **3-Tier AI & Voice Processing Modes**
   - **👑 GENO Membership (Default):** Managed AI & Voice transcription out of the box (Free & Echo plans).
   - **☁ Cloud Providers:** Bring your own OpenAI-compatible / Groq / OpenRouter / Gemini API keys stored securely in the OS Keyring (`secretstorage` / `keyring`).
@@ -81,6 +84,57 @@ geno --logs             # Follow live background daemon logs
 
 ---
 
+## Text-to-Speech (Tiny-Voca Local Default & Edge TTS Fallback)
+
+GENO defaults to local PyTorch inference using [`oddadmix/tiny-voca-arabic-code-switching`](https://huggingface.co/oddadmix/tiny-voca-arabic-code-switching) (4.54M parameters, 24 kHz mono, Arabic-English code-switching with `arcs_female` and `arcs_male` voices). Microsoft Edge TTS remains available as a configurable provider or automatic fallback.
+
+### 1. Install Local TTS Dependencies
+
+On **CPU-only Linux** machines, install the lightweight CPU PyTorch wheel and `onnxruntime` before `catt-tashkeel==1.0.2` (to avoid downloading heavyweight CUDA libraries):
+
+```bash
+source venv/bin/activate
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+python -m pip install onnxruntime huggingface_hub soundfile
+python -m pip install --no-deps catt-tashkeel==1.0.2
+```
+
+On machines with an NVIDIA GPU, you can install standard `torch` and `catt-tashkeel==1.0.2` directly (or `pip install -e ".[tts-local]"`).
+
+### 2. Pre-Download Model Weights (Optional, Recommended for Offline Use)
+
+GENO **never** downloads model weights during application startup. Weights are loaded lazily on first speech synthesis, or you can pre-download both Tiny-Voca (~24 MB) and the CATT Arabic diacritizer (~86 MB) once:
+
+```bash
+PYTHONPATH=src ./venv/bin/python -m audio.tts.tiny_voca --download --include-diacritizer
+```
+
+Test standalone synthesis from the CLI:
+
+```bash
+PYTHONPATH=src ./venv/bin/python -m audio.tts.tiny_voca \
+  --text "اجتماع الـ team سيكون غدا على Zoom، فلا تنس مراجعة الـ slides." \
+  --voice arcs_female \
+  --output /tmp/geno_test.wav
+```
+
+### 3. Configuration & Provider Switching
+
+Configure TTS via **Settings -> Voice** (`Speech engine`: `Tiny-Voca` / `Edge TTS`, voice: `Female` / `Male`), SQLite preferences (`tts_provider`, `tts_voice`, `tts_fallback_to_edge`), or `.env` / environment variables:
+
+```bash
+GENO_TTS_PROVIDER=tiny_voca          # tiny_voca (default) | edge
+GENO_TTS_FALLBACK=true               # Fallback to Edge TTS if Tiny-Voca fails
+GENO_TINY_VOCA_VOICE=arcs_female     # arcs_female | arcs_male
+GENO_TINY_VOCA_MODEL_DIR=            # Optional local path to Tiny-Voca snapshot
+GENO_TINY_VOCA_DEVICE=cpu            # cpu | cuda
+GENO_TINY_VOCA_LOCAL_ONLY=false      # true = strictly offline, never download on demand
+```
+
+> **Code-switching tip:** For Arabic definite articles attached to English words, Tiny-Voca recognizes tatweel notation such as `الـ team`, `بالـ email`, and `للـ app`, applying natural sun/moon assimilation.
+
+---
+
 ## Building Packages
 
 Both universal packaging scripts live under `packaging/`:
@@ -102,6 +156,7 @@ Both universal packaging scripts live under `packaging/`:
 
 ```bash
 PYTHONPATH=src ./venv/bin/python -m unittest tests/test_geno_core_suite.py -v
+PYTHONPATH=src ./venv/bin/python -m unittest tests/test_tts_tiny_voca.py tests/test_tts_integration.py tests/test_tts_e2e_phase4.py -v
 ```
 
 ---
@@ -115,7 +170,7 @@ GENO/
 │   ├── app.py                    # CLI & GUI Process launcher
 │   ├── daemon.py                 # Background Services Process (Audio, Agent, IPC, Tray)
 │   ├── ipc.py                    # Unix Domain Socket JSON-Lines IPC server & client
-│   ├── audio/                    # Listener, Wake-Word Engine, Faster-Whisper/Cloud/Membership STT, Edge-TTS, PortAudio loader
+│   ├── audio/                    # Listener, Wake-Word Engine, Faster-Whisper/Cloud/Membership STT, Tiny-Voca & Edge TTS, PortAudio loader
 │   ├── agent/                    # GenoController, LangChain ReAct Agent, LangGraph Agent Team, Tool Registry
 │   ├── tools/                    # Desktop, Firefox/Playwright, OCR/Screen, File Manager, Reminders, Shell, Voice Login Helper
 │   ├── database/                 # SQLite manager, History, Preferences, Tasks, Vector Memory

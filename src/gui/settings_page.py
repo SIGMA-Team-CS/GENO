@@ -88,6 +88,9 @@ class GenoBackend:
         "voice_style",
         "speaking_speed",
         "volume",
+        "tts_provider",
+        "tts_voice",
+        "tts_fallback_to_edge",
         "wake_word",
         "speak_responses",
         "confirmation_sounds",
@@ -141,6 +144,9 @@ class GenoBackend:
             "voice_style": "Calm",          # Calm | Clear | Warm
             "speaking_speed": 45,           # 0 - 100
             "volume": 70,                   # 0 - 100
+            "tts_provider": "tiny_voca",    # tiny_voca (local) | edge (cloud fallback)
+            "tts_voice": "arcs_female",     # arcs_female | arcs_male (Tiny-Voca voices)
+            "tts_fallback_to_edge": True,   # Fall back to Edge TTS on Tiny-Voca failure
             "wake_word": True,              # True: require "GENO", False: record directly on speech
             "speak_responses": True,        # Enable/disable TTS playback
             "confirmation_sounds": True,    # Start/stop listening chimes
@@ -268,6 +274,11 @@ class GenoBackend:
             default_state["volume"] = max(0, min(100, int(round(float(default_state.get("volume", 70))))))
         except (TypeError, ValueError):
             default_state["volume"] = 70
+        raw_tts_prov = str(default_state.get("tts_provider") or "tiny_voca").strip().lower()
+        default_state["tts_provider"] = raw_tts_prov if raw_tts_prov in ("tiny_voca", "edge") else "tiny_voca"
+        raw_tts_voice = str(default_state.get("tts_voice") or "arcs_female").strip()
+        default_state["tts_voice"] = raw_tts_voice if raw_tts_voice in ("arcs_female", "arcs_male") else "arcs_female"
+        default_state["tts_fallback_to_edge"] = bool(default_state.get("tts_fallback_to_edge", True))
         if default_state.get("ai_mode") not in ("provider", "subscription", "local"):
             default_state["ai_mode"] = "subscription"
         if default_state.get("stt_mode") not in ("subscription", "cloud", "local"):
@@ -1888,8 +1899,59 @@ class GenoSettingsPage(ctk.CTkFrame):
             label="Volume",
             key="volume",
             initial=self.backend.state["volume"],
-            bottom_pad=18,
+            bottom_pad=12,
         )
+
+        # TTS Provider selector: Tiny-Voca (local default) | Edge TTS (optional fallback)
+        tts_hdr = ctk.CTkFrame(voice_card, fg_color="transparent")
+        tts_hdr.pack(fill="x", padx=16, pady=(4, 4))
+        ctk.CTkLabel(
+            tts_hdr,
+            text="Speech engine",
+            font=(FONT_FAMILY, 11.5, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).pack(side="left")
+
+        _tts_to_lbl = {"tiny_voca": "Tiny-Voca", "edge": "Edge TTS"}
+        _lbl_to_tts = {"Tiny-Voca": "tiny_voca", "Edge TTS": "edge"}
+        cur_tts_prov = str(self.backend.state.get("tts_provider") or "tiny_voca").strip().lower()
+        init_tts_lbl = _tts_to_lbl.get(cur_tts_prov, "Tiny-Voca")
+
+        def _on_tts_provider_change(lbl_val: str):
+            code = _lbl_to_tts.get(lbl_val, "tiny_voca")
+            self.backend.update_setting("tts_provider", code, immediate=True)
+            self.show_toast(
+                f"Speech engine: {lbl_val}",
+                accent=TEXT_GREEN,
+                duration_ms=2200,
+            )
+
+        self.tts_provider_seg = VoiceSegmentedControl(
+            voice_card,
+            values=["Tiny-Voca", "Edge TTS"],
+            initial=init_tts_lbl,
+            command=_on_tts_provider_change,
+        )
+        self.tts_provider_seg.pack(fill="x", padx=14, pady=(2, 8))
+
+        _voice_to_lbl = {"arcs_female": "Female", "arcs_male": "Male"}
+        _lbl_to_voice = {"Female": "arcs_female", "Male": "arcs_male"}
+        cur_tts_voice = str(self.backend.state.get("tts_voice") or "arcs_female").strip()
+        init_voice_lbl = _voice_to_lbl.get(cur_tts_voice, "Female")
+
+        def _on_tts_voice_change(lbl_val: str):
+            code = _lbl_to_voice.get(lbl_val, "arcs_female")
+            self.backend.update_setting("tts_voice", code, immediate=True)
+            self.show_toast(f"Tiny-Voca voice: {lbl_val}", accent=TEXT_GREEN, duration_ms=2000)
+
+        self.tts_voice_seg = VoiceSegmentedControl(
+            voice_card,
+            values=["Female", "Male"],
+            initial=init_voice_lbl,
+            command=_on_tts_voice_change,
+        )
+        self.tts_voice_seg.pack(fill="x", padx=14, pady=(0, 14))
 
         # --- CARD 2: LISTENING ---
         listen_card = self._make_card(grid)
