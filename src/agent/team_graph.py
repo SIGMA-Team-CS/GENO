@@ -1242,7 +1242,10 @@ class GenoAgentTeam:
                 msgs = [SystemMessage(content=chat_sys), *list(state.get("messages") or [])]
                 try:
                     resp = mdl.invoke(msgs)
+                except TurnCancelledError:
+                    raise
                 except Exception:
+                    raise_if_turn_cancelled()
                     fb = self.parent_model if mdl is self.subagent_model else self.subagent_model
                     if fb is mdl:
                         raise
@@ -1700,6 +1703,8 @@ class GenoAgentTeam:
                         tr_txt = clean_fn(_msg_to_text(getattr(tr_resp, "content", tr_resp)))
                         if tr_txt:
                             txt = tr_txt
+                    except TurnCancelledError:
+                        raise
                     except Exception:
                         pass
 

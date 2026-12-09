@@ -327,6 +327,15 @@ class GenoBackgroundService:
         prev_status = self._get_status()
         self._cancel_turn_event.set()
 
+        # Immediately abort any in-flight LLM HTTP request (stops local Ollama CPU/GPU
+        # inference in <10 ms and unblocks remote Groq/Gemini/GAS requests cleanly).
+        try:
+            from agent.langchain_agent import abort_active_llm_requests
+
+            abort_active_llm_requests()
+        except Exception:
+            pass
+
         # Stop active TTS playback right away
         with self._active_player_lock:
             player = self._active_player
@@ -1597,10 +1606,19 @@ class GenoBackgroundService:
             return self._interrupt_current_turn()
 
         if cmd == "toggle_recording":
-            if self._busy_event.is_set() and self._cancel_turn_event.is_set():
-                wait_deadline = time.monotonic() + 0.6
-                while self._busy_event.is_set() and time.monotonic() < wait_deadline:
-                    time.sleep(0.02)
+            if self._busy_event.is_set():
+                if not self._cancel_turn_event.is_set() and self._get_status() in ("reasoning", "speaking"):
+                    return self._interrupt_current_turn()
+                if self._cancel_turn_event.is_set():
+                    try:
+                        from agent.langchain_agent import abort_active_llm_requests
+
+                        abort_active_llm_requests()
+                    except Exception:
+                        pass
+                    wait_deadline = time.monotonic() + 0.6
+                    while self._busy_event.is_set() and time.monotonic() < wait_deadline:
+                        time.sleep(0.02)
             if self._busy_event.is_set():
                 return {"ok": False, "error": "busy", "status": self._get_status()}
             if not self.enable_voice:
@@ -1714,6 +1732,12 @@ class GenoBackgroundService:
             log.info("Shutdown requested via IPC.")
             # Immediately abort any in-flight thinking/tools and active TTS playback
             self._cancel_turn_event.set()
+            try:
+                from agent.langchain_agent import abort_active_llm_requests
+
+                abort_active_llm_requests()
+            except Exception:
+                pass
             with self._active_player_lock:
                 player = self._active_player
             if player is not None:

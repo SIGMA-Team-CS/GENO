@@ -146,6 +146,115 @@ def raise_if_turn_cancelled() -> None:
     if is_turn_cancelled():
         raise TurnCancelledError("Turn cancelled by user.")
 
+
+_ACTIVE_LLM_TRANSPORTS_LOCK = threading.Lock()
+_ACTIVE_LLM_TRANSPORTS: set[Any] = set()
+
+
+def _abort_transport_sockets(transport: Any) -> int:
+    """Force-close any active TCP sockets inside an httpx/httpx2 transport pool.
+
+    Closing the client socket sends immediate TCP EOF (`context canceled`) to local
+    Ollama (halting CPU/GPU token generation in <10 ms) and unblocks `socket.recv()`
+    on remote providers (Groq/Gemini/Apps Script) immediately.
+    """
+    import socket
+
+    closed = 0
+    cur = transport
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        pool = getattr(cur, "_pool", None)
+        if pool is not None:
+            for conn in list(getattr(pool, "_connections", []) or []):
+                inner_conn = getattr(conn, "_connection", None)
+                ns = (
+                    getattr(inner_conn, "_network_stream", None)
+                    or getattr(conn, "_network_stream", None)
+                )
+                sock = getattr(ns, "_sock", None) if ns is not None else None
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                        closed += 1
+                    except OSError:
+                        pass
+                elif ns is not None and hasattr(ns, "close"):
+                    try:
+                        ns.close()
+                        closed += 1
+                    except Exception:
+                        pass
+        cur = getattr(cur, "_inner", None)
+    return closed
+
+
+def abort_active_llm_requests() -> int:
+    """Abort every in-flight LLM HTTP request immediately on user interrupt or shutdown."""
+    with _ACTIVE_LLM_TRANSPORTS_LOCK:
+        active = list(_ACTIVE_LLM_TRANSPORTS)
+    closed = 0
+    for tr in active:
+        try:
+            closed += _abort_transport_sockets(tr)
+        except Exception:
+            pass
+    return closed
+
+
+def _wrap_cancellable_transport(inner_transport: Any, httpx_mod: Any) -> Any:
+    """Wrap an httpx/httpx2 BaseTransport so active requests abort immediately on interrupt."""
+
+    class _CancellableLLMTransport(httpx_mod.BaseTransport):
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def handle_request(self, request: Any) -> Any:
+            raise_if_turn_cancelled()
+            with _ACTIVE_LLM_TRANSPORTS_LOCK:
+                _ACTIVE_LLM_TRANSPORTS.add(self)
+            try:
+                response = self._inner.handle_request(request)
+                raise_if_turn_cancelled()
+                return response
+            except TurnCancelledError:
+                raise
+            except Exception:
+                if is_turn_cancelled():
+                    raise TurnCancelledError("Turn cancelled by user.") from None
+                raise
+            finally:
+                with _ACTIVE_LLM_TRANSPORTS_LOCK:
+                    _ACTIVE_LLM_TRANSPORTS.discard(self)
+
+        def close(self) -> None:
+            try:
+                _abort_transport_sockets(self._inner)
+            except Exception:
+                pass
+            self._inner.close()
+
+    return _CancellableLLMTransport(inner_transport)
+
+
+def _build_cancellable_http_client(*, timeout: float = 45.0, transport: Any = None) -> Any:
+    """Build an httpx2/httpx Client whose in-flight requests abort immediately on interrupt."""
+    try:
+        import httpx2 as _httpx  # type: ignore[import-not-found]
+    except ImportError:
+        import httpx as _httpx
+
+    inner = transport if transport is not None else _httpx.HTTPTransport()
+    return _httpx.Client(
+        timeout=timeout,
+        transport=_wrap_cancellable_transport(inner, _httpx),
+    )
+
 _HIGH_RISK_SHELL_TOKENS = (
     "rm ", "rm\t", "rmdir ", "unlink ", "shred ", "sudo ", "su ", "kill ", "pkill ", "killall ",
     "chmod ", "chown ", "chgrp ", "shutdown", "reboot", "poweroff",
@@ -1589,7 +1698,10 @@ def _build_gemini_http_client(*, timeout: float = 45.0, transport: Any = None) -
     inner_transport = transport if transport is not None else _httpx.HTTPTransport()
     return _httpx.Client(
         timeout=timeout,
-        transport=_GeminiThoughtSignatureTransport(inner_transport),
+        transport=_wrap_cancellable_transport(
+            _GeminiThoughtSignatureTransport(inner_transport),
+            _httpx,
+        ),
     )
 
 
@@ -1609,26 +1721,37 @@ def build_chat_model(config: LLMConfig) -> ChatOpenAI:
     is_groq = "groq.com" in base_url.lower()
     is_apps_script = "script.google.com" in base_url.lower()
     is_gemini = "generativelanguage.googleapis.com" in base_url.lower()
+    effective_timeout = (
+        min(max(float(config.timeout or 150.0), 150.0), 180.0)
+        if is_local_ollama
+        else max(float(config.timeout or 45.0), 45.0)
+    )
     kwargs: Dict[str, Any] = {
         "model": config.model,
         "api_key": config.api_key or "not-configured",
         "base_url": base_url,
-        "timeout": max(float(config.timeout), 180.0) if is_local_ollama else config.timeout,
+        "timeout": effective_timeout if is_local_ollama else config.timeout,
         "max_tokens": config.max_tokens,
         # Disable SDK-level blocking Retry-After sleeps on Groq/Ollama/GAS so fallback & quota
         # errors respond immediately without multi-second stalls.
         "max_retries": 0 if (is_local_ollama or is_groq or is_apps_script) else 1,
     }
     if is_apps_script:
+        import httpx as _std_httpx
         from backend_client import build_apps_script_http_client
 
         kwargs["http_client"] = build_apps_script_http_client(
             base_url,
-            timeout=max(float(config.timeout or 45.0), 45.0),
+            timeout=effective_timeout,
+            transport=_wrap_cancellable_transport(_std_httpx.HTTPTransport(), _std_httpx),
         )
     elif is_gemini:
         kwargs["http_client"] = _build_gemini_http_client(
-            timeout=max(float(config.timeout or 45.0), 45.0),
+            timeout=effective_timeout,
+        )
+    else:
+        kwargs["http_client"] = _build_cancellable_http_client(
+            timeout=effective_timeout,
         )
     if model_supports_temperature(base_url, config.model):
         kwargs["temperature"] = config.temperature
