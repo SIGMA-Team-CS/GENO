@@ -87,6 +87,26 @@ SYSTEM_PREFERENCE_SPECS: dict[str, SystemPreferenceSpec] = {
         default=True,
         description="Enable or disable TTS voice responses.",
     ),
+    "tts_provider": SystemPreferenceSpec(
+        key="tts_provider",
+        kind="enum",
+        default="tiny_voca",
+        choices=("tiny_voca", "edge"),
+        description="Active Text-to-Speech provider (tiny_voca = local ONNX AR/EN code-switching, edge = Microsoft Edge TTS).",
+    ),
+    "tts_voice": SystemPreferenceSpec(
+        key="tts_voice",
+        kind="enum",
+        default="arcs_male",
+        choices=("arcs_male", "arcs_female"),
+        description="Tiny-Voca speaker voice (arcs_male or arcs_female).",
+    ),
+    "tts_fallback_to_edge": SystemPreferenceSpec(
+        key="tts_fallback_to_edge",
+        kind="bool",
+        default=True,
+        description="Automatically fall back to Edge TTS if local Tiny-Voca synthesis fails.",
+    ),
     "confirmation_sounds": SystemPreferenceSpec(
         key="confirmation_sounds",
         kind="bool",

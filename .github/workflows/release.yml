@@ -114,12 +114,16 @@ jobs:
           python3.14 -m venv venv
           ./venv/bin/pip install --upgrade pip
           ./venv/bin/pip install -r requirements.txt
+          ./venv/bin/pip install --no-deps catt-tashkeel==1.0.2
+          ./venv/bin/python -c "from catt_tashkeel import CATTEncoderDecoder; CATTEncoderDecoder()"
 
       - name: Run unit tests before building release
         run: |
           PYTHONPATH=src ./venv/bin/python -W error::SyntaxWarning -m unittest \
             tests/test_geno_core_suite.py \
-            tests/test_lazy_gui_imports.py -v
+            tests/test_lazy_gui_imports.py \
+            tests/test_tts_tiny_voca.py \
+            tests/test_tts_integration.py -v
 
       - name: Cache portable runtime assets
         uses: actions/cache@v6

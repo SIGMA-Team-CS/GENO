@@ -1145,6 +1145,106 @@ class TestNewTools(unittest.TestCase):
         self.assertIn(gpu_24[0]["model_name"], ("qwen2.5:32b", "mistral-small3.1:24b"))
         self.assertEqual(gpu_24[0]["expected_execution_mode"], "Full GPU")
 
+    def test_gemini_thought_signature_and_typed_language_resolution(self) -> None:
+        import json as _json
+        import httpx2
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+        from langchain_openai import ChatOpenAI
+        from agent.controller import GenoController
+        from agent.langchain_agent import _build_gemini_http_client
+        from config import Config
+
+        seen_reqs = []
+
+        def _handler(req: httpx2.Request) -> httpx2.Response:
+            body = _json.loads(req.content.decode("utf-8"))
+            seen_reqs.append(body)
+            if len(seen_reqs) == 1:
+                return httpx2.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    json={
+                        "id": "cmpl-1",
+                        "object": "chat.completion",
+                        "created": 1700000000,
+                        "model": "gemini-3.5-flash-lite",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "finish_reason": "tool_calls",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_gem_01",
+                                            "type": "function",
+                                            "function": {"name": "browser", "arguments": '{"action":"open"}'},
+                                            "extra_content": {"google": {"thought_signature": "SIG_XYZ_777"}},
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                    },
+                )
+            return httpx2.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={
+                    "id": "cmpl-2",
+                    "object": "chat.completion",
+                    "created": 1700000001,
+                    "model": "gemini-3.5-flash-lite",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Done"}}],
+                },
+            )
+
+        client = _build_gemini_http_client(transport=httpx2.MockTransport(_handler))
+        llm = ChatOpenAI(
+            model="gemini-3.5-flash-lite",
+            api_key="test",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            http_client=client,
+        )
+        ai1 = llm.invoke([HumanMessage(content="Open YouTube")])
+        ai1_plus = AIMessage(
+            content="",
+            tool_calls=[
+                ai1.tool_calls[0],
+                {"id": "call_uncached_02", "name": "browser", "args": {"action": "explore"}, "type": "tool_call"},
+            ],
+        )
+        ai2 = llm.invoke(
+            [
+                HumanMessage(content="Open YouTube"),
+                ai1_plus,
+                ToolMessage(content="Opened", tool_call_id="call_gem_01", name="browser"),
+                ToolMessage(content="", tool_call_id="call_uncached_02", name="browser"),
+            ]
+        )
+        self.assertEqual(ai2.content, "Done")
+        asst_msg = [m for m in seen_reqs[1]["messages"] if m.get("role") == "assistant"][0]
+        self.assertEqual(asst_msg["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "SIG_XYZ_777")
+        self.assertEqual(
+            asst_msg["tool_calls"][1]["extra_content"]["google"]["thought_signature"],
+            "skip_thought_signature_validator",
+        )
+        tool_msgs = [m for m in seen_reqs[1]["messages"] if m.get("role") == "tool"]
+        self.assertEqual(tool_msgs[1]["content"], "OK")
+
+        # Typed English command must resolve to English even when voice STT preference is locked to Arabic
+        from unittest.mock import patch as _patch
+
+        ctrl = GenoController(Config(), parser=None, registry=None, on_result=lambda *a, **k: None)  # type: ignore[arg-type]
+        with _patch("database.db_manager.DatabaseManager.is_connected", return_value=True), _patch(
+            "database.user_preference.UserPreferenceManager.get_value", return_value="ar"
+        ):
+            self.assertEqual(ctrl._resolve_active_language("What time is it?", is_typed=True), "en")
+            self.assertEqual(ctrl._resolve_active_language("Read this screen", is_typed=True), "en")
+            self.assertEqual(ctrl._resolve_active_language("افتح كروم", is_typed=True), "ar")
+            self.assertEqual(ctrl._resolve_active_language("What time is it?", is_typed=False), "ar")
+
 
 if __name__ == "__main__":
     unittest.main()

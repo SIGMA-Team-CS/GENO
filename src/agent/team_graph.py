@@ -219,8 +219,9 @@ PARENT_SUPERVISOR_PROMPT = (
     "Understand the real intent first and write a clean, concrete `task` (never a bare tool name, and NEVER pass spoken filler words like 'go to'/'arooh' as the search query — use the clean entity/brand name!). Pass 1-3 exact names in `tools`. "
     "Always use `['desktop_app']` FIRST to open, close, or switch/focus ANY Linux app (e.g. VS Code, Firefox, Chrome, Terminal, Calculator, Settings — NEVER use `screen_gui` OCR clicking just to switch/focus an app!), "
     "`['file_manager']` for local files/folders (never `run_shell`), `['web_search']` or `['web_search', 'file_manager']` ONLY for researching live facts/prices/exchange rates/news/weather (returns text; does NOT open a website in the browser for the user), `['audio_media']` for volume/media, `['system_settings']` for battery/CPU/RAM/brightness/Wi-Fi/Bluetooth/theme.\n"
-    "3. UNIVERSAL WEB, FILTER & CREATOR VERIFICATION: Use `['browser']` with `browser='default'` unless a specific browser is requested or active in `[LIVE SESSION STATE]`. "
+    "3. UNIVERSAL WEB, FILTER & CREATOR VERIFICATION: Use `['browser']` ALONE with `browser='default'` unless a specific browser is requested or active in `[LIVE SESSION STATE]` (`browser` already launches/focuses the browser automatically — NEVER bundle `desktop_app` with `browser` just to open a website or search!). "
     "For YouTube searches, channels, or playing a creator's latest video, delegate `tools=['browser']` directly on `https://www.youtube.com/results?search_query=<query>` (NEVER use `['web_search']` alone to browse or play YouTube videos!). "
+    "STRICT SCOPE RULE: NEVER invent extra actions the user did NOT ask for! If the user ONLY asked to search on a website (e.g. 'search for X on YouTube' / 'ابحث على ... داخل اليوتيوب') WITHOUT asking to play, open, or click a video/result, instruct the sub-agent ONLY to open `https://www.youtube.com/results?search_query=<query>` and STOP once the search results page loads — do NOT click or play any video! "
     "NEVER open placeholder URLs like `example.com`, and NEVER guess a website domain (NEVER blindly append `.com` to a brand/company name) or creator/channel URL slugs (like `/c/Name` or `/@Name`)! "
     "Whenever the user asks to go to / visit / open a named company, platform, university, or brand website WITHOUT giving an explicit URL (and it is NOT already in `[LIVE SESSION STATE]` `last_search_urls`), ALWAYS delegate with `tools=['web_search', 'browser']` (NEVER `['web_search']` alone!) so the sub-agent runs `web_search(action='search')` FIRST to find the real official domain, then opens that verified URL in `browser(action='navigate')`! "
     "When asked to open the website you just searched for ('go to their website', 'open the first one'), use the exact URL from `last_search_urls` in `[LIVE SESSION STATE]`! "
@@ -829,7 +830,7 @@ class GenoAgentTeam:
         tool_names = {t.name for t in spec_tools}
 
         retry_mw = (
-            self._mw["tpm_retry"](max_retries=3, max_wait_s=28.0)
+            self._mw["tpm_retry"](max_retries=3, max_wait_s=45.0)
             if "tpm_retry" in self._mw
             else ModelRetryMiddleware(
                 max_retries=2,
@@ -884,7 +885,7 @@ class GenoAgentTeam:
         tool_names = {t.name for t in spec_tools}
 
         retry_mw = (
-            self._mw["tpm_retry"](max_retries=3, max_wait_s=28.0)
+            self._mw["tpm_retry"](max_retries=3, max_wait_s=45.0)
             if "tpm_retry" in self._mw
             else ModelRetryMiddleware(
                 max_retries=2,
@@ -920,7 +921,9 @@ class GenoAgentTeam:
         docs_block = get_tool_docs_for(tool_names_tuple, extra_tools=spec_tools)
         sys_prompt = (
             "You are a focused GENO Specialist Sub-Agent on Linux. "
-            "Complete the ENTIRE assigned subtask using ONLY your assigned tool(s) below — do NOT stop after only opening or exploring a page! "
+            "Complete the EXACT assigned subtask using ONLY your assigned tool(s) below. "
+            "If the subtask is ONLY to open a website or show search results (with NO request to play/click an item), navigate directly to the URL (e.g. `https://www.youtube.com/results?search_query=<query>`) and STOP immediately once it succeeds — do NOT invent extra clicks or play a video! "
+            "If the subtask DOES ask to play/click/fill/delete/select something, do NOT stop after only opening or exploring a page! "
             "If your assigned tool(s) only cover ONE step of [ORIGINAL USER REQUEST] (e.g. you have `web_search` without `file_manager`), complete YOUR step cleanly in 1-2 tool calls and immediately return the exact facts/values to the Orchestrator so it can execute the next step! "
             "UNIVERSAL FILTER & METADATA RULE: On ANY website, when searching for `latest`/`newest`/`cheapest`/`top` or content BY a specific creator/channel/brand, "
             "NEVER guess a channel/profile URL slug (like `/c/Name` or `/@Name`)! ALWAYS search on the website first (e.g. `https://www.youtube.com/results?search_query=<query>` or the site's search bar), call `explore`, "
@@ -1154,7 +1157,7 @@ class GenoAgentTeam:
         delegation_names = {t.name for t in delegation_tools}
 
         retry_mw = (
-            self._mw["tpm_retry"](max_retries=3, max_wait_s=28.0)
+            self._mw["tpm_retry"](max_retries=3, max_wait_s=45.0)
             if "tpm_retry" in self._mw
             else ModelRetryMiddleware(
                 max_retries=2,

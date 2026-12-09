@@ -1,6 +1,5 @@
 from groq import Groq
 from dotenv import load_dotenv
-import edge_tts
 import array
 import difflib
 import io
@@ -1119,40 +1118,14 @@ def sound_to_text(
 
 
 # ------------------------ text to speech ---------------------------------
-# edge-tts supports `rate` (+/-%) and `pitch` (+/-Hz) natively (SSML express-as
-# emotional styles are not supported by Microsoft's free Edge TTS endpoint).
-_VOICE_STYLE_PRESETS = {
-    "calm": {"pitch": -20, "rate_offset": -6},
-    "clear": {"pitch": 6, "rate_offset": 0},
-    "warm": {"pitch": -6, "rate_offset": 0},
-}
-
-_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
-_ARABIC_VOICES = (
-    "ar-EG-ShakirNeural",
-    "ar-SA-HamedNeural",
-    "ar-AE-HamdanNeural",
-    "ar-EG-SalmaNeural",
+from audio.tts.base import TTSRequest, sanitize_speech_text
+from audio.tts.edge import (
+    ARABIC_VOICES as _ARABIC_VOICES,
+    ENGLISH_VOICES as _ENGLISH_VOICES,
+    VOICE_STYLE_PRESETS as _VOICE_STYLE_PRESETS,
+    build_edge_tts_params,
+    is_arabic_tts as _is_arabic_tts,
 )
-_ENGLISH_VOICES = (
-    "en-US-AndrewMultilingualNeural",
-    "en-US-GuyNeural",
-    "en-US-AriaNeural",
-)
-
-
-_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
-_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
-
-
-def _is_arabic_tts(text: str, language: str) -> bool:
-    """Route to Arabic voices when text contains Arabic letters, English voices when text is Latin-only."""
-    clean = str(text or "")
-    if _ARABIC_LETTER_RE.search(clean):
-        return True
-    if _LATIN_LETTER_RE.search(clean):
-        return False
-    return not str(language or "").startswith(("e", "E"))
 
 
 def build_tts_params(
@@ -1162,45 +1135,18 @@ def build_tts_params(
     speaking_speed: int = 45,
     text: str = "",
 ) -> dict:
-    """Compute edge-tts `(voice, rate, pitch)` from GENO system preferences."""
-    is_ar = _is_arabic_tts(text, language)
-    voice = _ARABIC_VOICES[0] if is_ar else _ENGLISH_VOICES[0]
-
-    preset = _VOICE_STYLE_PRESETS.get(str(voice_style or "Calm").strip().lower(), _VOICE_STYLE_PRESETS["calm"])
-    try:
-        speed_clamped = max(0, min(100, int(round(float(speaking_speed)))))
-    except (TypeError, ValueError):
-        speed_clamped = 45
-
-    # Map 0..100 -> -45%..+45%, then apply subtle style offset and clamp safely
-    base_rate = int(round((speed_clamped - 50) * 0.9))
-    total_rate = max(-50, min(60, base_rate + preset["rate_offset"]))
-    pitch_hz = preset["pitch"]
-
-    return {
-        "voice": voice,
-        "rate": f"{total_rate:+d}%",
-        "pitch": f"{pitch_hz:+d}Hz",
-        "fallback_voices": _ARABIC_VOICES[1:] if is_ar else _ENGLISH_VOICES[1:],
-    }
-
-
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?://|www\.)[^)]+\)", re.IGNORECASE)
-_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
-_SPEECH_STRIP_RE = re.compile(r"[^\w\s\u064B-\u065F\u0670]|_")
+    """Compute edge-tts `(voice, rate, pitch, fallback_voices)` from GENO system preferences."""
+    return build_edge_tts_params(
+        language,
+        voice_style=voice_style,
+        speaking_speed=speaking_speed,
+        text=text,
+    )
 
 
 def sanitize_for_speech(text: str) -> str:
-    """Strip URLs, markdown links, punctuation, and symbols so TTS sounds natural."""
-    cleaned = str(text or "")
-    # Keep visible text of markdown links, drop the URL
-    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
-    # Remove any bare URLs
-    cleaned = _URL_RE.sub(" ", cleaned)
-    # Remove all punctuation, brackets, quotes, underscores, and symbols (preserve letters, digits, Arabic Tashkeel)
-    cleaned = _SPEECH_STRIP_RE.sub(" ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    """Strip URLs, markdown syntax, and non-speech symbols while keeping natural punctuation & tatweel."""
+    return sanitize_speech_text(text)
 
 
 async def say(
@@ -1209,65 +1155,33 @@ async def say(
     *,
     voice_style: str = "Calm",
     speaking_speed: int = 45,
+    provider: str | None = None,
+    voice: str | None = None,
+    allow_fallback: bool | None = None,
 ) -> str:
-    import asyncio
+    """Synthesize speech using the configured TTS provider (Tiny-Voca by default, Edge TTS fallback).
+
+    Returns the path to a normalized audio file directly playable by `audio.player.Player.play_file`.
+    """
+    from audio.tts.manager import get_tts_manager
 
     clean_text = sanitize_for_speech(text) or (text or "").strip()
     if not clean_text:
         raise ValueError("Cannot synthesize empty text.")
 
-    params = build_tts_params(
-        language,
+    request = TTSRequest(
+        text=clean_text,
+        language=language,
         voice_style=voice_style,
         speaking_speed=speaking_speed,
-        text=clean_text,
+        voice=voice,
     )
-    output_file = str(get_cache_dir(create=True) / "audio.mp3")
-    tmp_file = f"{output_file}.tmp"
-
-    # Try primary voice ONCE with tight timeout, then immediately fall back to
-    # reliable alternative voices (handles Microsoft Edge TTS's intermittent
-    # NoAudioReceived / slow stalls on `ar-EG-ShakirNeural` without 20s+ delays).
-    # Scale timeout smoothly for longer sentences so valid long replies never hit TimeoutError.
-    extra_s = min(16.0, len(clean_text) / 110.0)
-    primary_t = round(7.0 + extra_s, 1)
-    fallback_t = round(8.0 + extra_s, 1)
-
-    attempts = [
-        {"voice": params["voice"], "rate": params["rate"], "pitch": params["pitch"], "timeout": primary_t},
-    ]
-    for fb_voice in params["fallback_voices"]:
-        attempts.append({"voice": fb_voice, "rate": params["rate"], "pitch": "+0Hz", "timeout": fallback_t})
-    attempts.append({"voice": params["fallback_voices"][0], "rate": "+0%", "pitch": "+0Hz", "timeout": fallback_t})
-
-    last_exc = None
-    for cfg in attempts:
-        try:
-            t_lim = float(cfg["timeout"])
-            tts = edge_tts.Communicate(
-                clean_text,
-                cfg["voice"],
-                rate=cfg["rate"],
-                pitch=cfg["pitch"],
-                connect_timeout=5,
-                receive_timeout=int(t_lim),
-            )
-            await asyncio.wait_for(tts.save(tmp_file), timeout=t_lim + 1.0)
-            if os.path.isfile(tmp_file) and os.path.getsize(tmp_file) > 0:
-                os.replace(tmp_file, output_file)
-                return output_file
-        except Exception as exc:
-            last_exc = exc
-            try:
-                if os.path.exists(tmp_file):
-                    os.remove(tmp_file)
-            except OSError:
-                pass
-            continue
-
-    if last_exc is not None:
-        raise last_exc
-    return output_file
+    result = await get_tts_manager().synthesize(
+        request,
+        provider=provider,
+        allow_fallback=allow_fallback,
+    )
+    return result.audio_path
 
 
 # ------------------------ audio cleanup ----------------------------------

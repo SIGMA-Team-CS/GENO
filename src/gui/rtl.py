@@ -122,11 +122,17 @@ def _reshape_arabic_pure(text: str) -> str:
     return "".join(out)
 
 
+_LTR_RUN_RE = re.compile(
+    r"[A-Za-z0-9\u0660-\u0669\u06F0-\u06F9][A-Za-z0-9\u0660-\u0669\u06F0-\u06F9._:/+,\u066B\u066C-]*"
+)
+
+
 def _visual_rtl_line(reshaped_line: str) -> str:
-    """Convert a reshaped logical RTL line to visual LTR order, preserving Latin/digit runs."""
+    """Convert a reshaped logical RTL line to visual LTR order, preserving Latin and digit runs."""
     # Reverse the entire line first (with mirrored brackets), then un-reverse contiguous LTR runs
+    # (including Western 0-9, Arabic-Indic ٠-٩, and Persian ۰-۹ numbers so 41/٤١ never flips to 14/١٤).
     rev = reshaped_line[::-1].translate(_MIRROR_PAIRS)
-    return re.sub(r"[A-Za-z0-9][A-Za-z0-9._:/+-]*", lambda m: m.group(0)[::-1], rev)
+    return _LTR_RUN_RE.sub(lambda m: m.group(0)[::-1], rev)
 
 
 def _shape_line(line: str) -> str:

@@ -133,6 +133,9 @@ class GenoBackgroundService:
         self._voice_style: str = "Calm"
         self._speaking_speed: int = 45
         self._volume: int = 70
+        self._tts_provider: str = config.tts.provider
+        self._tts_voice: str = config.tts.voice
+        self._tts_fallback_to_edge: bool = config.tts.fallback_to_edge
         self._wake_word_event = threading.Event()
         self._wake_word_event.set()  # True = require wake word 'GENO', False = direct speech recording
         self._confirmation_sounds_event = threading.Event()
@@ -267,6 +270,14 @@ class GenoBackgroundService:
             self._voice_style = str(prefs.get("voice_style", "Calm"))
             self._speaking_speed = int(prefs.get("speaking_speed", 45))
             self._volume = int(prefs.get("volume", 70))
+            if (explicit_override and "tts_provider" in explicit_override) or not (os.environ.get("GENO_TTS_PROVIDER") or "").strip():
+                raw_tts_prov = str(prefs.get("tts_provider", self.config.tts.provider) or self.config.tts.provider).strip().lower()
+                self._tts_provider = raw_tts_prov if raw_tts_prov in ("tiny_voca", "edge") else "tiny_voca"
+            if (explicit_override and "tts_voice" in explicit_override) or not (os.environ.get("GENO_TINY_VOCA_VOICE") or "").strip():
+                raw_tts_voice = str(prefs.get("tts_voice", self.config.tts.voice) or self.config.tts.voice).strip()
+                self._tts_voice = raw_tts_voice if raw_tts_voice in ("arcs_male", "arcs_female") else "arcs_male"
+            if (explicit_override and "tts_fallback_to_edge" in explicit_override) or "GENO_TTS_FALLBACK" not in os.environ:
+                self._tts_fallback_to_edge = bool(prefs.get("tts_fallback_to_edge", self.config.tts.fallback_to_edge))
             self._process_offline = bool(prefs.get("process_offline", False))
             raw_stt_mode = str(prefs.get("stt_mode", "subscription") or "subscription").strip().lower()
             if raw_stt_mode not in ("subscription", "cloud", "local"):
@@ -358,6 +369,9 @@ class GenoBackgroundService:
             voice_style = self._voice_style
             speaking_speed = self._speaking_speed
             volume = self._volume
+            tts_provider = self._tts_provider
+            tts_voice = self._tts_voice
+            tts_fallback = self._tts_fallback_to_edge
 
         if volume <= 0 and not force:
             return False
@@ -383,6 +397,9 @@ class GenoBackgroundService:
                     language,
                     voice_style=voice_style,
                     speaking_speed=speaking_speed,
+                    provider=tts_provider,
+                    voice=tts_voice,
+                    allow_fallback=tts_fallback,
                 )
             )
             while not task.done():
@@ -1074,7 +1091,7 @@ class GenoBackgroundService:
             ).start()
 
             # Staged cold-boot startup ("one-by-one"):
-            #   Stage 1 (0s): IPC + SQLite + Vosk mic listener start immediately (smooth Ubuntu boot).
+            #   Stage 1 (0s): IPC + SQLite + Sherpa-ONNX mic listener start immediately (smooth Ubuntu boot).
             #   Stage 2 (+12s on GDM, or 0s if already logged in): LangChain + Ollama warm up gently in background.
             #   Stage 3 (on desktop login): Tray indicator + external MCP servers start after unlock.
             boot_locked = False
@@ -1087,7 +1104,7 @@ class GenoBackgroundService:
 
             if boot_locked:
                 self._booted_on_gdm = True
-                log.info("Booted on GDM: Vosk mic ready first; warming up LangChain/Ollama in 12s (MCP waits for login).")
+                log.info("Booted on GDM: Sherpa-ONNX mic ready first; warming up LangChain/Ollama in 12s (MCP waits for login).")
                 self._emit_log("INFO", "Pre-login mode active — warming up AI models gently after boot")
                 self._ensure_controller_init_started(reason="staged_boot", delay_seconds=12.0)
 
@@ -1291,7 +1308,7 @@ class GenoBackgroundService:
                             self._emit_log("ERR", "AI Agent is not initialized yet")
                             continue
                         self._emit_log("INFO", f"Thinking ({self._active_provider_name} · {self._active_llm_config.model})...")
-                        ctrl.handle_text(text)
+                        ctrl.handle_text(text, is_typed=True)
 
                 elif job_type == "reminder":
                     self._deliver_reminders(job.get("reminders") or [])
